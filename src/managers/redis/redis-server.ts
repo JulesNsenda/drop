@@ -24,7 +24,6 @@
 
 import Docker from 'dockerode';
 import { spawn, ChildProcess } from 'child_process';
-import { Readable } from 'stream';
 import * as crypto from 'crypto';
 import * as fs from 'fs/promises';
 import * as path from 'path';
@@ -33,6 +32,7 @@ import {
   CONTAINER_SECURITY_OPT,
 } from '../runtime/container-config';
 import { REDIS_CONTAINER_NAME } from '../runtime/platform-containers';
+import { ensureImagePresent } from '../../utils/docker-pull';
 
 /** A container holds the platform Redis's name but is not the platform Redis. */
 class ForeignContainerError extends Error {
@@ -186,19 +186,7 @@ export class RedisServer {
   }
 
   private async ensureImage(docker: Docker): Promise<void> {
-    try {
-      await docker.getImage(this.image).inspect();
-    } catch {
-      await new Promise<void>((resolve, reject) => {
-        docker.pull(this.image, (err: Error | null, stream: Readable) => {
-          if (err) return reject(err);
-          docker.modem.followProgress(stream, (err2: Error | null) => {
-            if (err2) reject(err2);
-            else resolve();
-          });
-        });
-      });
-    }
+    await ensureImagePresent(docker, this.image, { log: (message) => this.log(message) });
   }
 
   private ensureDocker(): Docker {

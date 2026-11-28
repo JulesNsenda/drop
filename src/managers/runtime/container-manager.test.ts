@@ -536,10 +536,12 @@ describe('ContainerManager', () => {
     it('rejects when the pull fails, so a caller can stop before replacing anything', async () => {
       const docker = makeDockerMock() as any;
       docker.getImage().inspect.mockRejectedValueOnce(new Error('no such image'));
-      docker.pull.mockImplementation((_img: string, cb: (e: Error | null) => void) => cb(new Error('toomanyrequests')));
+      // Not a rate limit, which would be retried after a real backoff: that path,
+      // including giving up, is covered in utils/docker-pull.test.ts.
+      docker.pull.mockImplementation((_img: string, cb: (e: Error | null) => void) => cb(new Error('manifest unknown')));
       const mgr = new ContainerManager(docker);
 
-      await expect(mgr.prepareStart('static')).rejects.toThrow('toomanyrequests');
+      await expect(mgr.prepareStart('static')).rejects.toThrow('manifest unknown');
     });
   });
 
