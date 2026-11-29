@@ -22,6 +22,7 @@ import { Readable, Writable } from 'stream';
 import { AppType } from '../detector/detector.types';
 import { CommandResult } from './builder.types';
 import { filterBuildOverrides } from './strategies/base';
+import { ensureImagePresent } from '../../utils/docker-pull';
 import {
   DROP_NETWORK,
   CONTAINER_CAP_DROP,
@@ -75,7 +76,7 @@ export async function executeCommandInContainer(
   // The BUILD image, not the runtime one: a source SPA is served by nginx but
   // built with npm, and nginx:alpine has neither node nor npm.
   const image = selectBuildImage(appType);
-  await ensureBuildImage(docker, image);
+  await ensureImagePresent(docker, image, { log: (message) => onOutput?.(message + '\n', 'stderr') });
 
   // Unique name to avoid collisions in concurrent builds.
   const containerName = `drop-build-${appName}-${Date.now()}`;
@@ -356,21 +357,6 @@ export function containerBuildEnv(overrides: Record<string, string>): Record<str
   delete env.PATH;
   env.HOME = '/tmp';
   return env;
-}
-
-async function ensureBuildImage(docker: Docker, image: string): Promise<void> {
-  try {
-    await docker.getImage(image).inspect();
-  } catch {
-    await new Promise<void>((resolve, reject) => {
-      docker.pull(image, (err: Error | null, stream: Readable) => {
-        if (err) return reject(err);
-        docker.modem.followProgress(stream, (err2: Error | null) => {
-          if (err2) reject(err2); else resolve();
-        });
-      });
-    });
-  }
 }
 
 function timeoutPromise(ms: number, _containerName: string): Promise<never> {

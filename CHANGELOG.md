@@ -35,6 +35,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   image is now fetched first, also ahead of a rollback's restore or release switch and a
   promotion's release of its held build; a failed pull refuses the operation and the old
   version keeps serving.
+- **A rate-limited image pull is retried, and a failed pull is no longer reported as pulled** (#423).
+  The app runtime, the container build runner and the bundled Redis now share one pull
+  helper. A pull the registry rate-limits (Docker Hub `toomanyrequests`) is retried twice
+  with a jittered backoff, concurrent callers needing the same image share one pull, and a
+  pull whose error arrives in the daemon's progress stream (a layer download failure, a full
+  disk) now fails instead of counting as a success.
 
 ## [1.8.3] - 2026-11-27
 
