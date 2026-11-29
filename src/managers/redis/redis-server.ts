@@ -186,7 +186,8 @@ export class RedisServer {
   }
 
   private async ensureImage(docker: Docker): Promise<void> {
-    await ensureImagePresent(docker, this.image, { log: (message) => this.log(message) });
+    // Warn, not this.log (debug): a boot stalled on a rate limit must say why at the default level.
+    await ensureImagePresent(docker, this.image, { log: (message) => console.warn(`[Redis] ${message}`) });
   }
 
   private ensureDocker(): Docker {
