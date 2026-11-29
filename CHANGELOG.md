@@ -29,6 +29,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A failed image pull no longer takes an app down on a restart, rollback or promotion** (#423).
+  Under docker isolation a restart removed the running container before pulling the image
+  the new one needs, so a registry rate limit (Docker Hub 429) left nothing serving. The
+  image is now fetched first, also ahead of a rollback's restore or release switch and a
+  promotion's release of its held build; a failed pull refuses the operation and the old
+  version keeps serving.
 - **A rate-limited image pull is retried, and a failed pull is no longer reported as pulled** (#423).
   The app runtime, the container build runner and the bundled Redis now share one pull
   helper. A pull the registry rate-limits (Docker Hub `toomanyrequests`) is retried twice
