@@ -127,6 +127,7 @@ jest.mock('child_process', () => ({
   }),
 }));
 
+import { CREDENTIAL_HELPER_ARGS } from './git-client';
 import {
   getDeployBreaker,
   resetDeployBreaker,
@@ -1610,6 +1611,57 @@ describe('GitDeployService', () => {
       await expect(
         service.deploy({ repoUrl: 'https://github.com/acme/admins', branch: 'main', tokenId: a.id }, ADMIN)
       ).resolves.toBeDefined();
+    });
+
+    // #439: a first deploy of a private repo with a selected token must hand
+    // git the credential helper AND the token in the child env. Without both,
+    // git asks for a username and the clone fails with "could not read Username".
+    it('a FIRST deploy with a chosen token gives the clone the credential helper and the token env', async () => {
+      const value = 'github_pat_firstdeployvalue';
+      const a = await service.setToken('alice-pat', value, 'alice');
+      const execMock = execFile as unknown as jest.Mock;
+      execMock.mockClear();
+
+      await service.deploy(
+        { repoUrl: 'https://github.com/acme/private-first', branch: 'production', tokenId: a.id },
+        ALICE
+      );
+
+      const clone = execMock.mock.calls.find((c) => ((c[1] ?? []) as string[]).includes('clone'));
+      expect(clone).toBeDefined();
+      const args = clone![1] as string[];
+      const opts = clone![2] as { env?: NodeJS.ProcessEnv };
+      for (const arg of CREDENTIAL_HELPER_ARGS) expect(args).toContain(arg);
+      expect(args.indexOf(CREDENTIAL_HELPER_ARGS[3])).toBeLessThan(args.indexOf('clone'));
+      expect(opts.env?.GIT_ASKPASS_TOKEN).toBe(value);
+      expect(args.join(' ')).not.toContain(value);
+    });
+
+    it('a FIRST deploy with no token clones without the helper (the anonymous path is unchanged)', async () => {
+      const execMock = execFile as unknown as jest.Mock;
+      execMock.mockClear();
+
+      await service.deploy({ repoUrl: 'https://github.com/acme/public-first', branch: 'main' }, ALICE);
+
+      const clone = execMock.mock.calls.find((c) => ((c[1] ?? []) as string[]).includes('clone'));
+      expect(clone![1]).not.toContain(CREDENTIAL_HELPER_ARGS[3]);
+      expect((clone![2] as { env?: NodeJS.ProcessEnv }).env?.GIT_ASKPASS_TOKEN).toBeUndefined();
+    });
+
+    it('a chosen token whose stored value is empty is refused, never cloned anonymously', async () => {
+      const a = await service.setToken('alice-pat', 'ghp_willbeblanked', 'alice');
+      const key = getSecretManager()
+        .list('__drop_git_tokens')
+        .find((k) => k.startsWith(`${a.id}:`))!;
+      // Simulates a legacy/corrupt entry: setToken itself refuses an empty value.
+      await getSecretManager().set('__drop_git_tokens', key, '');
+      const execMock = execFile as unknown as jest.Mock;
+      execMock.mockClear();
+
+      await expect(
+        service.deploy({ repoUrl: 'https://github.com/acme/blank-token', branch: 'main', tokenId: a.id }, ALICE)
+      ).rejects.toThrow(`GitHub token '${a.id}' not found`);
+      expect(execMock.mock.calls.some((c) => ((c[1] ?? []) as string[]).includes('clone'))).toBe(false);
     });
 
     it('redeploy refuses to ATTACH a foreign or legacy token and persists nothing', async () => {

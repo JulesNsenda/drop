@@ -614,7 +614,11 @@ export class GitDeployService {
     this.beginClone(appName);
 
     // Clone into a platform-owned temp dir, then land the tracked files without .git.
-    logger.info(`Cloning ${repoUrl} (branch: ${branch}) into ${appName}`, 'GIT-DEPLOY');
+    // Whether a credential rides on the clone: the id only, never the value (#439).
+    logger.info(
+      `Cloning ${repoUrl} (branch: ${branch}) into ${appName}, ${token ? `with stored credential ${request.tokenId}` : 'anonymously (no credential)'}`,
+      'GIT-DEPLOY'
+    );
     let commitSha: string | undefined;
     // Whether THIS deploy created the folder: only then is it ours to remove.
     const landState = { created: false };
@@ -1044,7 +1048,10 @@ export class GitDeployService {
       }
     }
 
-    logger.info(`Redeploying ${appName} from ${cloneUrl} (branch: ${branch})`, 'GIT-DEPLOY');
+    logger.info(
+      `Redeploying ${appName} from ${cloneUrl} (branch: ${branch}), ${token ? `with stored credential ${effectiveTokenId}` : 'anonymously (no credential)'}`,
+      'GIT-DEPLOY'
+    );
 
     // Rollback snapshot of the tree that is SERVING, before it is replaced
     // (#296). Best-effort by contract: it never throws, and a skipped or
@@ -1246,7 +1253,9 @@ export class GitDeployService {
         return undefined;
       }
       const value = sm.get(GIT_TOKEN_APP_NAME, key);
-      return value === null ? undefined : { value };
+      // Empty counts as missing: the clone gates the credential helper on a
+      // truthy token, so '' would clone anonymously instead of failing (#439).
+      return value ? { value } : undefined;
     }
 
     const caller = source.caller;
@@ -1255,7 +1264,8 @@ export class GitDeployService {
     // session; an admin key or agent token may use only its own.
     if (owner !== caller.userId && !(caller.admin && caller.interactive)) return undefined;
     const value = sm.get(GIT_TOKEN_APP_NAME, key);
-    if (value === null) return undefined;
+    // Empty counts as missing, as above: a chosen token never degrades to an anonymous clone.
+    if (!value) return undefined;
     // An admin using a token that is someone else's on this app is recorded.
     const granting = caller.admin && owner !== undefined && owner !== source.appOwnerId;
     return {
