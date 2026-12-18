@@ -196,6 +196,8 @@ import { isValidAppName } from '../api/middleware/validate';
 import {
   IsolationMode,
   assertStartupConstraints,
+  DEFAULT_API_HOSTS,
+  parseApiHosts,
   reportDaemonHardening,
 } from './startup-constraints';
 import {
@@ -337,6 +339,12 @@ export interface PlatformConfig {
   enableApi: boolean;
   /** API server port */
   apiPort: number;
+  /**
+   * Addresses the API listens on, one listener each (`DROP_API_HOST`, a
+   * comma-separated list; default `0.0.0.0`). Validated at start by
+   * `assertApiHosts`.
+   */
+  apiHosts: string[];
   /** Enable API authentication */
   enableApiAuth: boolean;
   /**
@@ -501,6 +509,7 @@ const DEFAULT_CONFIG: PlatformConfig = {
   wildcardCert: false,
   enableApi: true,
   apiPort: 3000,
+  apiHosts: [...DEFAULT_API_HOSTS],
   enableApiAuth: process.env.DROP_DISABLE_AUTH !== 'true',
   enableAccessGate: process.env.DROP_FEATURE_ACCESS_GATE !== 'false',
   maxAppsPerUser: parseInt(process.env.DROP_MAX_APPS_PER_USER || '5', 10),
@@ -1247,6 +1256,9 @@ export class DropPlatform {
       apiPort: config?.apiPort ?? (process.env.DROP_API_PORT ? parseInt(process.env.DROP_API_PORT, 10) : DEFAULT_CONFIG.apiPort),
       enableApiAuth: config?.enableApiAuth ?? (process.env.DROP_ENABLE_API_AUTH !== undefined ? process.env.DROP_ENABLE_API_AUTH === 'true' : DEFAULT_CONFIG.enableApiAuth),
       ...config,
+      // After the spread: an explicit `apiHosts: undefined` must not erase
+      // the env-resolved list and silently fall back to every interface.
+      apiHosts: config?.apiHosts ?? parseApiHosts(process.env.DROP_API_HOST),
     };
     this.eventBus = eventBus;
 
@@ -1278,6 +1290,7 @@ export class DropPlatform {
         isolation: this.config.isolation,
         allowSignup: this.config.allowSignup,
         enableApiAuth: this.config.enableApiAuth,
+        apiHosts: this.config.enableApi ? this.config.apiHosts : undefined,
       });
 
       // Say plainly which Tier B controls the DAEMON is providing. Everything
@@ -2647,7 +2660,7 @@ backup:
 
     this.apiServer = createApiServer({
       port: this.config.apiPort,
-      host: '0.0.0.0',
+      hosts: this.config.apiHosts,
       credentialsPath,
       enableAuth: this.config.enableApiAuth,
       allowSignup: this.config.allowSignup,
@@ -2709,7 +2722,7 @@ backup:
       isQuiesced: () => this.isQuiesced(),
     });
 
-    this.logger.info(`API server running on port ${this.config.apiPort}`, 'API');
+    this.logger.info(`API server running on ${this.config.apiHosts.join(', ')} port ${this.config.apiPort}`, 'API');
     if (this.config.enableApiAuth) {
       this.logger.info('API authentication: ENABLED', 'API');
       await this.writeLocalCliKey();
