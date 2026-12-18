@@ -174,7 +174,7 @@ describe('OAuth 2.1 flow (PRD-041 integration)', () => {
 
     server = new ApiServer({
       port: PORT,
-      host: '127.0.0.1',
+      hosts: ['127.0.0.1'],
       enableAuth: true,
       credentialsPath,
     });

@@ -174,6 +174,32 @@ DROP_API_HOST=127.0.0.1
 Caddy and the CLI both run on the host, so nothing else needs the bridge. This
 is the strong form.
 
+`DROP_API_HOST` takes a comma-separated list, one listener per address, so a
+box can also listen on a private address without opening every interface:
+
+```
+DROP_API_HOST=127.0.0.1,10.99.0.2
+```
+
+DROP refuses to start unless the list follows these rules:
+
+- A narrowed list includes `127.0.0.1`, because the CLI and Caddy's
+  `forward_auth` both reach the API on loopback.
+- Each entry is a plain IP literal: no hostnames (not even `localhost`, which
+  Node may resolve to `::1` alone) and no `::ffff:` forms.
+- Each address is listed once.
+- `0.0.0.0` or `::` appears alone.
+- A variable that is set but lists nothing (such as a lone `,`) is refused
+  rather than read as "every interface".
+
+DROP also refuses to start if any address in the list cannot be bound.
+
+Releases before the #455 fix ignored `DROP_API_HOST` and always bound
+`0.0.0.0`. If you set it earlier, it now takes effect: an app holding
+control-plane capabilities on a box set to `127.0.0.1` can no longer reach the
+API at `drop-host`. Either unset the variable, or add the `drop-net` gateway
+address to the list. After upgrading, check what the startup log reports.
+
 If an app does need the API, leave the default. The origin gate refuses
 credential and browser-facing surfaces to any caller inside `drop-net`, which is
 defence in depth behind the ordinary authentication — not a substitute for the

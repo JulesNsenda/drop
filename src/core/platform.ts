@@ -196,6 +196,8 @@ import { isValidAppName } from '../api/middleware/validate';
 import {
   IsolationMode,
   assertStartupConstraints,
+  DEFAULT_API_HOSTS,
+  parseApiHosts,
   reportDaemonHardening,
 } from './startup-constraints';
 import {
@@ -337,6 +339,12 @@ export interface PlatformConfig {
   enableApi: boolean;
   /** API server port */
   apiPort: number;
+  /**
+   * Addresses the API listens on, one listener each (`DROP_API_HOST`, a
+   * comma-separated list; default `0.0.0.0`). Validated at start by
+   * `assertApiHosts`.
+   */
+  apiHosts: string[];
   /** Enable API authentication */
   enableApiAuth: boolean;
   /**
@@ -501,6 +509,7 @@ const DEFAULT_CONFIG: PlatformConfig = {
   wildcardCert: false,
   enableApi: true,
   apiPort: 3000,
+  apiHosts: [...DEFAULT_API_HOSTS],
   enableApiAuth: process.env.DROP_DISABLE_AUTH !== 'true',
   enableAccessGate: process.env.DROP_FEATURE_ACCESS_GATE !== 'false',
   maxAppsPerUser: parseInt(process.env.DROP_MAX_APPS_PER_USER || '5', 10),
@@ -1247,6 +1256,9 @@ export class DropPlatform {
       apiPort: config?.apiPort ?? (process.env.DROP_API_PORT ? parseInt(process.env.DROP_API_PORT, 10) : DEFAULT_CONFIG.apiPort),
       enableApiAuth: config?.enableApiAuth ?? (process.env.DROP_ENABLE_API_AUTH !== undefined ? process.env.DROP_ENABLE_API_AUTH === 'true' : DEFAULT_CONFIG.enableApiAuth),
       ...config,
+      // After the spread: an explicit `apiHosts: undefined` must not erase
+      // the env-resolved list and silently fall back to every interface.
+      apiHosts: config?.apiHosts ?? parseApiHosts(process.env.DROP_API_HOST),
     };
     this.eventBus = eventBus;
 
@@ -1278,6 +1290,7 @@ export class DropPlatform {
         isolation: this.config.isolation,
         allowSignup: this.config.allowSignup,
         enableApiAuth: this.config.enableApiAuth,
+        apiHosts: this.config.enableApi ? this.config.apiHosts : undefined,
       });
 
       // Say plainly which Tier B controls the DAEMON is providing. Everything
@@ -2647,7 +2660,7 @@ backup:
 
     this.apiServer = createApiServer({
       port: this.config.apiPort,
-      host: '0.0.0.0',
+      hosts: this.config.apiHosts,
       credentialsPath,
       enableAuth: this.config.enableApiAuth,
       allowSignup: this.config.allowSignup,
@@ -2709,7 +2722,7 @@ backup:
       isQuiesced: () => this.isQuiesced(),
     });
 
-    this.logger.info(`API server running on port ${this.config.apiPort}`, 'API');
+    this.logger.info(`API server running on ${this.config.apiHosts.join(', ')} port ${this.config.apiPort}`, 'API');
     if (this.config.enableApiAuth) {
       this.logger.info('API authentication: ENABLED', 'API');
       await this.writeLocalCliKey();
@@ -10028,6 +10041,11 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
         throw new StaleDependenciesError(appName);
       }
 
+      // Before restoreInto too: a failed pull refuses the rollback rather than
+      // leaving the restored tree under the old, still-running instance (#423).
+      // By recorded type: the tree on disk is not the one that will start.
+      await this.runtime?.prepareStart?.(this.appTypeOf(appName, config));
+
       const appPath = this.servingPathOf(appName, config, state);
       // Re-checked right before the irreversible step: the awaits above could
       // have outlived a suspension, and restoreInto empties the app directory.
@@ -10133,6 +10151,9 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
 
     // Not running, or not something traffic can be cut over for: serve the
     // previous release from the next start, as a snapshot rollback would.
+    // Fetched before the release is committed: a failed pull must not leave
+    // currentRelease naming a release that never started (#423).
+    await this.prepareStartAt(release.path);
     // Re-checked before the first write; a second check after it would leave
     // the outputDirectory written and the release not committed (a torn rollback).
     this.assertStartable(appName);
@@ -10145,6 +10166,19 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     await this.restoreGitCommit(appName, release.gitCommit);
     const info = await this.doRestart(appName);
     return { meta, info };
+  }
+
+  /**
+   * Fetch what a start from `appPath` needs (Docker: its runtime image) while the
+   * live version still serves. Callers run it before their first step that cannot
+   * be undone, so a failed pull (a registry 429) refuses the operation instead of
+   * leaving it half-done (#423). The image then sits in the local cache, so the
+   * start's own pull is cheap. A no-op for a runtime with nothing to fetch.
+   */
+  private async prepareStartAt(appPath: string): Promise<void> {
+    if (!this.detector || !this.runtime?.prepareStart) return;
+    const detection = await this.detector.detect(appPath, { silent: true });
+    await this.runtime.prepareStart(detection.type);
   }
 
   /**
@@ -10598,6 +10632,23 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     // Before the delete below: a refused restart leaves a running app running.
     await this.assertDependenciesCurrent(appName, appPath);
 
+    // Fetch what the new start needs (Docker: its runtime image) while the old
+    // version still serves, as buildAndSwap does: the delete below is what
+    // takes it away, and a failed pull after that left nothing serving (#423).
+    let detection: DetectionResult;
+    try {
+      detection = await this.detector.detect(appPath, { silent: true });
+      await this.runtime.prepareStart?.(detection.type);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to restart';
+      this.logger.appEvent('error', appName, message);
+      // Nothing was replaced: a running app keeps serving, and keeps its status.
+      if (!isRunning) await this.stateManager.setAppStatus(appName, 'errored', { error: message });
+      throw error;
+    }
+    // The pull can take minutes: re-checked before the delete, as buildAndSwap does.
+    this.assertStartable(appName);
+
     try {
       // Delete, not stop: PM2's env update on a bare restart/start is a
       // merge, so a removed secret would keep being injected; delete forces
@@ -10605,7 +10656,6 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
       // spec built below is what actually ends up running.
       await this.replaceLiveProcess(appName);
 
-      const detection = await this.detector.detect(appPath, { silent: true });
       const { spec, port } = await this.buildFreshStartSpec(appName, appPath, detection);
       // Also here, even though a plain restart opens no deploy episode and
       // the store will discard it — so that a start site is never the one
@@ -12515,6 +12565,9 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
       ? pending.releasePath
       : this.servingPathOf(appName, config, this.stateManager?.getApp(appName));
     await this.assertDependenciesCurrent(appName, heldPath);
+    // Also before the hold is cleared: a failed pull keeps the build held, rather
+    // than discarding it while the old version still serves (#423).
+    await this.prepareStartAt(heldPath);
 
     // Claimed BEFORE the held state is cleared, so a refusal keeps the build
     // held and nothing else can be writing this app while it swaps.

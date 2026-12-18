@@ -7,8 +7,105 @@
  */
 
 import { spawn } from 'child_process';
+import { isIP } from 'net';
 
 export type IsolationMode = 'none' | 'docker';
+
+/** What the API binds when `DROP_API_HOST` is unset: every interface (see server.ts for why). */
+export const DEFAULT_API_HOSTS: readonly string[] = ['0.0.0.0'];
+
+/**
+ * Parse `DROP_API_HOST` into the list of addresses the API listens on.
+ *
+ * A comma-separated list, so a node can listen on loopback AND a private
+ * address (`127.0.0.1,10.99.0.2`) without opening every interface. Only an
+ * unset or empty variable means the default: a value that is set but lists
+ * nothing (`,`, or an unset `${WG_ADDR}` in a template) parses to `[]`, which
+ * `assertApiHosts` refuses rather than widening to every interface. Parsing
+ * never throws: an unusable entry is kept as written so the startup error can
+ * name it.
+ */
+export function parseApiHosts(raw: string | undefined): string[] {
+  if (raw === undefined || raw.trim() === '') return [...DEFAULT_API_HOSTS];
+  return raw
+    .split(',')
+    .map(h => h.trim())
+    .filter(h => h.length > 0);
+}
+
+/**
+ * One spelling per address, or null when the entry is not a plain IP literal.
+ * `::0`, `0:0:0:0:0:0:0:0` and `::` are the same wildcard, and a set
+ * comparison on the raw strings would miss it.
+ */
+function canonicalHost(host: string): string | null {
+  const family = isIP(host);
+  if (family === 4) return host;
+  if (family !== 6) return null;
+  try {
+    // WHATWG URL serialises IPv6 canonically (RFC 5952); it throws on a zone id.
+    return new URL(`http://[${host}]`).hostname.slice(1, -1);
+  } catch {
+    return null;
+  }
+}
+
+const WILDCARD_HOSTS = new Set(['0.0.0.0', '::']);
+
+/**
+ * Refuse an API host list that would not bind exactly what it says.
+ *
+ * - Each entry is an IP literal. A name (`localhost` included) is resolved at
+ *   listen time to ONE address, so `/etc/hosts` would decide the bind:
+ *   `localhost` lands on `::1` under Node 22 and strands every
+ *   `127.0.0.1` consumer. IPv4-mapped IPv6 (`::ffff:…`) is refused too: use
+ *   the plain IPv4 form.
+ * - No duplicates: the second listener would fail with EADDRINUSE.
+ * - A wildcard stands alone. `0.0.0.0` (or `::`) already covers every other
+ *   address, so on Linux the next bind on the same port fails with EADDRINUSE.
+ *   A list containing a wildcard also means the narrowing the operator thought
+ *   they configured is not happening.
+ * - A narrowed list keeps `127.0.0.1`: the CLI and Caddy's `forward_auth`
+ *   reach the API there, and without it the platform would boot "healthy"
+ *   with gated apps answering 503.
+ */
+export function assertApiHosts(hosts: readonly string[]): void {
+  if (hosts.length === 0) {
+    throw new StartupConstraintError(
+      'DROP_API_HOST is set but lists no address. Unset it to listen on every interface.'
+    );
+  }
+  const canonical: string[] = [];
+  for (const host of hosts) {
+    const c = canonicalHost(host);
+    if (c === null || c.startsWith('::ffff:')) {
+      throw new StartupConstraintError(
+        `DROP_API_HOST entry '${host}' is not a plain IP address. ` +
+          `Use IP literals separated by commas (e.g. 127.0.0.1,10.99.0.2).`
+      );
+    }
+    if (canonical.includes(c)) {
+      throw new StartupConstraintError(`DROP_API_HOST lists '${host}' more than once.`);
+    }
+    canonical.push(c);
+  }
+  const wildcard = canonical.find(h => WILDCARD_HOSTS.has(h));
+  if (wildcard) {
+    if (canonical.length > 1) {
+      throw new StartupConstraintError(
+        `DROP_API_HOST combines '${wildcard}' with other addresses. '${wildcard}' already listens on ` +
+          `every interface: list it alone, or list only the specific addresses.`
+      );
+    }
+    return;
+  }
+  if (!canonical.includes('127.0.0.1')) {
+    throw new StartupConstraintError(
+      `DROP_API_HOST must include 127.0.0.1: the CLI and Caddy's forward_auth reach the API ` +
+        `there (e.g. 127.0.0.1,${hosts[0]}).`
+    );
+  }
+}
 
 const CADDY_INSTALL_URL = 'https://caddyserver.com/docs/install';
 
@@ -184,6 +281,8 @@ export interface StartupConstraintConfig {
   enableApiAuth: boolean;
   /** Whether Caddy is currently available (passed in from the platform after its own probe). */
   caddyAvailable?: boolean;
+  /** The addresses the API will listen on (`PlatformConfig.apiHosts`); unchecked when omitted. */
+  apiHosts?: readonly string[];
 }
 
 /**
@@ -193,6 +292,8 @@ export interface StartupConstraintConfig {
  * 1. docker mode requires a reachable Docker engine.
  * 2. signup requires docker mode (running user code on the host is code execution).
  * 3. signup requires auth enabled (open-access signup is unsafe).
+ *
+ * Plus, when `apiHosts` is given, `assertApiHosts` (checked first: it is pure).
  *
  * If any constraint is violated the function throws; the caller (`platform.start()`)
  * propagates the error and the process exits.
@@ -206,6 +307,10 @@ export async function assertStartupConstraints(
 ): Promise<void> {
   const checkDocker = opts?.checkDocker ?? checkDockerReachable;
   const checkCaddy = opts?.checkCaddy ?? checkCaddyAvailable;
+
+  if (config.apiHosts) {
+    assertApiHosts(config.apiHosts);
+  }
 
   if (config.isolation === 'docker') {
     await checkDocker();

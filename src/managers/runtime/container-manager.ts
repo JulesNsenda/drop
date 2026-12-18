@@ -49,6 +49,7 @@ import {
 } from './container-config';
 import { AppType } from '../../core/detector/detector.types';
 import { CONTAINER_NAME_PREFIX, isPlatformContainer } from './platform-containers';
+import { ensureImagePresent } from '../../utils/docker-pull';
 
 /** Prefix for all DROP-managed container names. */
 const NAME_PREFIX = CONTAINER_NAME_PREFIX;
@@ -693,18 +694,9 @@ export class ContainerManager implements AppRuntime {
   // ── Private helpers ────────────────────────────────────────────────────────
 
   private async ensureImage(image: string): Promise<void> {
-    try {
-      await this.docker.getImage(image).inspect();
-    } catch {
-      await new Promise<void>((resolve, reject) => {
-        this.docker.pull(image, (err: Error | null, stream: NodeJS.ReadableStream) => {
-          if (err) return reject(err);
-          this.docker.modem.followProgress(stream, (err2: Error | null) => {
-            if (err2) reject(err2); else resolve();
-          });
-        });
-      });
-    }
+    await ensureImagePresent(this.docker, image, {
+      log: (message) => console.warn(`[ContainerManager] ${message}`),
+    });
   }
 
   private async ensureNetwork(): Promise<void> {

@@ -5,6 +5,7 @@
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
+import * as net from 'net';
 import { ApiServer, createApiServer } from './server';
 import { isPathWithin } from '../utils/paths';
 
@@ -52,7 +53,7 @@ describe('ApiServer', () => {
     it('should create server with custom config', () => {
       server = new ApiServer({
         port: 3002,
-        host: '127.0.0.1',
+        hosts: ['127.0.0.1'],
         corsOrigins: ['http://localhost:3000'],
         enableAuth: false,
       });
@@ -306,6 +307,89 @@ describe('ApiServer', () => {
         headers: { 'content-length': String(5 * 1024 * 1024) },
       });
       expect(res.status).toBe(413);
+    });
+  });
+
+  describe('listen addresses (#455)', () => {
+    /** A port nothing is listening on right now, on the given address. */
+    async function freePort(host: string): Promise<number> {
+      const probe = net.createServer();
+      await new Promise<void>((resolve, reject) => {
+        probe.once('error', reject);
+        probe.listen(0, host, resolve);
+      });
+      const { port } = probe.address() as net.AddressInfo;
+      await new Promise<void>(resolve => probe.close(() => resolve()));
+      return port;
+    }
+
+    /** Whether this host can bind IPv6 loopback (absent on some CI runners). */
+    async function hasIpv6Loopback(): Promise<boolean> {
+      try {
+        await freePort('::1');
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    it('listens on exactly the configured address, not every interface', async () => {
+      const port = await freePort('127.0.0.1');
+      server = new ApiServer({ port, hosts: ['127.0.0.1'], enableAuth: false });
+      await server.start();
+
+      expect(server.listenAddresses().map(a => [a.address, a.port])).toEqual([['127.0.0.1', port]]);
+    });
+
+    it('opens one listener per address on the same port', async () => {
+      if (!(await hasIpv6Loopback())) return;
+      const port = await freePort('127.0.0.1');
+      server = new ApiServer({ port, hosts: ['127.0.0.1', '::1'], enableAuth: false });
+      await server.start();
+
+      expect(server.listenAddresses().map(a => [a.address, a.port])).toEqual([
+        ['127.0.0.1', port],
+        ['::1', port],
+      ]);
+      const res = await fetch(`http://[::1]:${port}/api/v1/health`);
+      expect(res.status).toBe(200);
+    });
+
+    it('rejects start and closes the listeners it opened when one address cannot bind', async () => {
+      if (!(await hasIpv6Loopback())) return;
+      const port = await freePort('127.0.0.1');
+      const squatter = net.createServer();
+      await new Promise<void>(resolve => squatter.listen(port, '127.0.0.1', resolve));
+      try {
+        server = new ApiServer({ port, hosts: ['::1', '127.0.0.1'], enableAuth: false });
+        await expect(server.start()).rejects.toThrow(/could not listen on 127\.0\.0\.1/);
+        expect(server.listenAddresses()).toEqual([]);
+        // The ::1 listener opened first was closed: the port is free there again.
+        await expect(
+          new Promise<void>((resolve, reject) => {
+            const again = net.createServer();
+            again.once('error', reject);
+            again.listen(port, '::1', () => again.close(() => resolve()));
+          })
+        ).resolves.toBeUndefined();
+      } finally {
+        await new Promise<void>(resolve => squatter.close(() => resolve()));
+      }
+    });
+
+    it('refuses to start with no address rather than widening to every interface', async () => {
+      server = new ApiServer({ port: 0, hosts: [], enableAuth: false });
+      await expect(server.start()).rejects.toThrow(/no address/);
+      expect(server.listenAddresses()).toEqual([]);
+    });
+
+    it('stop closes every listener', async () => {
+      const port = await freePort('127.0.0.1');
+      server = new ApiServer({ port, hosts: ['127.0.0.1'], enableAuth: false });
+      await server.start();
+      await server.stop();
+
+      expect(server.listenAddresses()).toEqual([]);
     });
   });
 
