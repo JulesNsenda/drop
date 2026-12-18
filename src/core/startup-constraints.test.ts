@@ -6,7 +6,10 @@
  */
 
 import {
+  assertApiHosts,
   assertStartupConstraints,
+  DEFAULT_API_HOSTS,
+  parseApiHosts,
   StartupConstraintError,
   IsolationMode,
 } from './startup-constraints';
@@ -182,5 +185,89 @@ describe('assertStartupConstraints', () => {
       const modes: IsolationMode[] = ['none', 'docker'];
       expect(modes).toHaveLength(2);
     });
+  });
+
+  describe('apiHosts (#455)', () => {
+    const base = { isolation: 'none' as IsolationMode, allowSignup: false, enableApiAuth: true };
+    const opts = { checkDocker: dockerOk, checkCaddy: caddyOk };
+
+    it('accepts a loopback-plus-private list', async () => {
+      await expect(
+        assertStartupConstraints({ ...base, apiHosts: ['127.0.0.1', '10.99.0.2'] }, opts)
+      ).resolves.toBeUndefined();
+    });
+
+    it('refuses a bad host before probing Docker', async () => {
+      await expect(
+        assertStartupConstraints(
+          { ...base, isolation: 'docker', apiHosts: ['api.example.com'] },
+          opts
+        )
+      ).rejects.toThrow(StartupConstraintError);
+      expect(dockerOk).not.toHaveBeenCalled();
+    });
+
+    it('does not check hosts when apiHosts is omitted (API disabled)', async () => {
+      await expect(assertStartupConstraints(base, opts)).resolves.toBeUndefined();
+    });
+  });
+});
+
+describe('parseApiHosts', () => {
+  it('defaults to every interface only when unset or empty', () => {
+    expect(parseApiHosts(undefined)).toEqual(['0.0.0.0']);
+    expect(parseApiHosts('')).toEqual(['0.0.0.0']);
+    expect(parseApiHosts('  ')).toEqual(['0.0.0.0']);
+  });
+
+  it('parses a set value that lists nothing to [], never the wide default', () => {
+    // e.g. a template's `${LO},${WG_ADDR}` with both variables unset.
+    expect(parseApiHosts(',')).toEqual([]);
+    expect(parseApiHosts(' , ')).toEqual([]);
+    expect(() => assertApiHosts(parseApiHosts(','))).toThrow(/lists no address/);
+  });
+
+  it('splits a comma list and trims each entry', () => {
+    expect(parseApiHosts('127.0.0.1')).toEqual(['127.0.0.1']);
+    expect(parseApiHosts(' 127.0.0.1 , 10.99.0.2,')).toEqual(['127.0.0.1', '10.99.0.2']);
+  });
+
+  it('returns a fresh array, never the shared default', () => {
+    const hosts = parseApiHosts(undefined);
+    hosts.push('127.0.0.1');
+    expect(DEFAULT_API_HOSTS).toEqual(['0.0.0.0']);
+  });
+});
+
+describe('assertApiHosts', () => {
+  it.each([
+    [['0.0.0.0']],
+    [['::']],
+    [['::0']],
+    [['127.0.0.1']],
+    [['::1', '127.0.0.1', '10.99.0.2']],
+  ])('accepts %j', hosts => {
+    expect(() => assertApiHosts(hosts)).not.toThrow();
+  });
+
+  it.each([
+    [[], /lists no address/],
+    [['localhost'], /'localhost' is not a plain IP address/],
+    [['api.example.com'], /'api\.example\.com' is not a plain IP address/],
+    [['127.0.0.1:3000'], /not a plain IP address/],
+    [['127.0.0.1', '::ffff:127.0.0.1'], /not a plain IP address/],
+    [['::ffff:0.0.0.0'], /not a plain IP address/],
+    [['127.0.0.1', 'fe80::1%eth0'], /not a plain IP address/],
+    [['127.0.0.1', '127.0.0.1'], /more than once/],
+    [['127.0.0.1', '::1', '0:0:0:0:0:0:0:1'], /'0:0:0:0:0:0:0:1' more than once/],
+    [['0.0.0.0', '127.0.0.1'], /combines '0\.0\.0\.0'/],
+    [['127.0.0.1', '::'], /combines '::'/],
+    [['127.0.0.1', '::0'], /combines '::'/],
+    [['127.0.0.1', '0:0:0:0:0:0:0:0'], /combines '::'/],
+    [['10.99.0.2'], /must include 127\.0\.0\.1/],
+    [['::1'], /must include 127\.0\.0\.1/],
+  ])('refuses %j', (hosts, message) => {
+    expect(() => assertApiHosts(hosts as string[])).toThrow(StartupConstraintError);
+    expect(() => assertApiHosts(hosts as string[])).toThrow(message as RegExp);
   });
 });

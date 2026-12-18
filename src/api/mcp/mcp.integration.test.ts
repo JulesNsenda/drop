@@ -59,7 +59,7 @@ describe('Hosted MCP endpoint (integration)', () => {
     await getStateManager().registerApp('demo-app', path.join(tempDir, 'demo-app'));
     setPlatformOps(makeOps());
 
-    server = new ApiServer({ port: PORT, host: '127.0.0.1', enableAuth: false });
+    server = new ApiServer({ port: PORT, hosts: ['127.0.0.1'], enableAuth: false });
     await server.start();
   });
 

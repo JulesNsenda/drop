@@ -9,6 +9,8 @@ import { cors } from 'hono/cors';
 import { logger } from 'hono/logger';
 import { serve } from '@hono/node-server';
 import * as path from 'path';
+import type { AddressInfo } from 'net';
+import { DEFAULT_API_HOSTS } from '../core/startup-constraints';
 import * as fs from 'fs';
 import * as fsp from 'fs/promises';
 import { errorHandler, HttpError } from './middleware/error';
@@ -75,7 +77,11 @@ const MCP_MAX_BODY_BYTES = 2 * 1024 * 1024;
 
 export interface ApiServerConfig {
   port: number;
-  host?: string;
+  /**
+   * Addresses to listen on, one listener each (`PlatformConfig.apiHosts`,
+   * from `DROP_API_HOST`). Validated by `assertApiHosts` at platform start.
+   */
+  hosts?: string[];
   corsOrigins?: string[];
   /** Path to store auth credentials */
   credentialsPath?: string;
@@ -132,7 +138,7 @@ export interface ApiServerConfig {
 export class ApiServer {
   private readonly app: Hono;
   private readonly config: ApiServerConfig;
-  private server: ReturnType<typeof serve> | null = null;
+  private servers: ReturnType<typeof serve>[] = [];
 
   constructor(config: ApiServerConfig) {
     this.config = {
@@ -147,7 +153,11 @@ export class ApiServer {
       // bridge, because Caddy and the CLI are both on the host. Operators who
       // cannot take it get `containerOriginGate()` (see container-origin.ts),
       // which is defence in depth, not a substitute for the bind.
-      host: process.env.DROP_API_HOST || '0.0.0.0',
+      //
+      // The platform resolves `DROP_API_HOST` once (`PlatformConfig.apiHosts`)
+      // and always passes `hosts`; this default only governs direct/test
+      // construction, and deliberately does not read the env a second time.
+      hosts: [...DEFAULT_API_HOSTS],
       // Auth is on by default (fail-safe). Disable explicitly with
       // DROP_DISABLE_AUTH=true. Callers (the platform) pass enableAuth
       // explicitly; this default only governs direct/test construction.
@@ -870,32 +880,67 @@ export class ApiServer {
       await this.initialize();
     }
 
-    return new Promise(resolve => {
-      this.server = serve(
+    const hosts = this.config.hosts ?? [];
+    if (hosts.length === 0) {
+      // Never widen to a default here: the constructor already supplied one,
+      // so an empty list is a caller bug, and every-interface is the unsafe guess.
+      throw new Error('API server has no address to listen on');
+    }
+    // One listener per address, opened in order. A bind failure (the port is
+    // taken, the address is not on this host) rejects start() and closes the
+    // listeners already open, so the platform never runs on part of the list.
+    try {
+      for (const host of hosts) {
+        this.servers.push(await this.listen(host));
+      }
+    } catch (err) {
+      this.closeListeners();
+      throw err;
+    }
+    if (this.config.enableAuth) {
+      console.log('Authentication: ENABLED');
+    } else {
+      console.log('Authentication: DISABLED (set NODE_ENV=production to enable)');
+    }
+  }
+
+  private listen(host: string): Promise<ReturnType<typeof serve>> {
+    return new Promise((resolve, reject) => {
+      const server = serve(
         {
           fetch: this.app.fetch,
           port: this.config.port,
-          hostname: this.config.host,
+          hostname: host,
         },
         info => {
+          server.off('error', onError);
           console.log(`API server running on http://${info.address}:${info.port}`);
-          if (this.config.enableAuth) {
-            console.log('Authentication: ENABLED');
-          } else {
-            console.log('Authentication: DISABLED (set NODE_ENV=production to enable)');
-          }
-          resolve();
+          resolve(server);
         }
       );
+      const onError = (err: Error): void => {
+        server.close();
+        reject(new Error(`API server could not listen on ${host}:${this.config.port}: ${err.message}`));
+      };
+      server.once('error', onError);
     });
+  }
+
+  /** The address of every open listener, in the order of `hosts`. */
+  listenAddresses(): AddressInfo[] {
+    return this.servers.map(s => s.address()).filter((a): a is AddressInfo => a !== null && typeof a === 'object');
+  }
+
+  private closeListeners(): void {
+    for (const server of this.servers) {
+      server.close();
+    }
+    this.servers = [];
   }
 
   async stop(): Promise<void> {
     closeAuditLog();
-    if (this.server) {
-      this.server.close();
-      this.server = null;
-    }
+    this.closeListeners();
   }
 
   getApp(): Hono {
