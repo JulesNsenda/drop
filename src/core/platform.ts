@@ -186,7 +186,14 @@ import {
   validateDomainFormat,
   isLocalhostDomain,
 } from '../utils/domain-validator';
-import { appProvisionKeyName, createApiKey, deleteApiKeysByName, isAdminPrincipalId } from '../api/middleware/auth';
+import {
+  appProvisionKeyName,
+  createApiKey,
+  deleteApiKeysByName,
+  deleteUngrantedProvisionKeys,
+  isAdminPrincipalId,
+} from '../api/middleware/auth';
+import { revokeAppProvisionKey } from '../api/middleware/provision-key';
 import { caseVariantsOf, isNameTaken } from './app-names';
 import { isReservedName } from '../managers/runtime/platform-containers';
 import { resetDeployReservations } from './deploy-reservations';
@@ -914,6 +921,15 @@ type UpdateRefused =
   | { refused: 'suspended'; suspension: SuspensionRefusal; via?: string; retryAfterSeconds?: undefined };
 
 /**
+ * The API scopes an app's config grants. The file can be edited by hand: anything
+ * but a list of strings grants nothing.
+ */
+function grantedScopesOf(config: AppConfig | undefined): string[] {
+  const stored: unknown = config?.grantedApiScopes;
+  return Array.isArray(stored) ? stored.filter((scope): scope is string => typeof scope === 'string') : [];
+}
+
+/**
  * The refusal a suspended app's update or redeploy meets, or null. FIRST at
  * every entry, ahead of the stale-tree and container exemptions (a stopped
  * app's stale marker is tenant-forgeable), and uncharged: no quota, no breaker.
@@ -1071,6 +1087,8 @@ export class DropPlatform {
   private suspensionAgain = false;
   /** Boot only: the credentials are not loaded yet, so the pass leaves key revocation to `revokeSuspendedKeys`. */
   private keyRevokeDeferred = false;
+  /** Apps whose revocation was asked for while it was deferred: made when the deferral ends. */
+  private readonly deferredRevocations = new Set<string>();
   /** A sweep was requested while one was running: go round once more, it may have missed the new work. */
   private storageSweepAgain = false;
   /** Set when `stop()` begins: the object-storage sweep starts nothing new and winds down. */
@@ -2702,6 +2720,7 @@ backup:
     // The credentials are loaded and nothing is listening yet: the one window in which a
     // suspended app's minted key can be revoked before any request can use it.
     await this.revokeSuspendedKeys();
+    await this.revokeUngrantedKeys();
     await this.apiServer.start();
 
     // Expose restart/start orchestration to the API routes via the
@@ -11836,6 +11855,15 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     // one a caller still wants to ask about. Hard-purging here would also run
     // BEFORE purgeAppArtifacts, so retention would find nothing left to copy.
 
+    // The app's key first: a worker's private door may open once the config is gone, and
+    // the key must not work by then. Not gated on `keepData`: a credential is not the
+    // owner's data.
+    try {
+      await this.revokeProvisionKey(name);
+    } catch (error) {
+      this.logger.warn(`Failed to revoke the API key of deleted app '${name}'`, 'CLEANUP', error);
+    }
+
     try {
       await this.appConfigService?.deleteConfig(name);
     } catch {
@@ -12883,33 +12911,57 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
   }
 
   /**
-   * Revoke an app's minted key. Throws when it could not be (the credentials are
-   * not loaded) unless no key can exist, or the boot has deferred revocation to
-   * `revokeSuspendedKeys`; the callers report the throw.
+   * Revoke an app's minted key. Throws when a usable key may remain (see
+   * `revokeAppProvisionKey`); the callers report the throw. While the boot defers
+   * revocation, the name is kept for `revokeSuspendedKeys`.
    */
   private async revokeProvisionKey(appName: string): Promise<void> {
-    if (this.keyRevokeDeferred) return;
-    const done = await deleteApiKeysByName(appProvisionKeyName(appName));
-    if (!done && this.keysCanExist()) throw new Error('revoke deferred (credentials not loaded)');
+    if (this.keyRevokeDeferred) {
+      this.deferredRevocations.add(appName);
+      return;
+    }
+    await revokeAppProvisionKey(appName, this.keysCanExist());
   }
 
   /**
    * Revoke the minted key of EVERY recorded name (record names, what runs under
-   * them, and names with no app behind them), after the API has loaded the
-   * credentials and before it listens. Needs no reservation and skips nobody for
+   * them, and names with no app behind them), and of every name deferred during boot,
+   * after the API has loaded the credentials and before it listens. Needs no
+   * reservation and skips nobody for
    * being busy: a revoke touches only the credential store. Best-effort per name.
    */
   private async revokeSuspendedKeys(): Promise<void> {
     this.keyRevokeDeferred = false;
-    for (const name of recordedNames()) {
+    const names = new Set([...recordedNames(), ...this.deferredRevocations]);
+    this.deferredRevocations.clear();
+    for (const name of names) {
       try {
         await this.revokeProvisionKey(name);
       } catch (err) {
         this.logger.warn(
-          `Could not revoke the key of suspended app '${name}': ${err instanceof Error ? err.message : String(err)}`,
+          `Could not revoke the key of app '${name}': ${err instanceof Error ? err.message : String(err)}`,
           'SUSPEND'
         );
       }
+    }
+  }
+
+  /**
+   * At boot, delete the minted key of every app that holds no grant: one whose scopes
+   * were cleared, or whose config went away, while the key could not be revoked. Never
+   * throws: a key that cannot be deleted must not stop the boot.
+   */
+  private async revokeUngrantedKeys(): Promise<void> {
+    const configs = this.appConfigService;
+    // Without the configs every app would read as holding no grant.
+    if (!configs) return;
+    try {
+      const apps = await deleteUngrantedProvisionKeys((name) => grantedScopesOf(configs.getConfig(name)).length > 0);
+      if (apps.length > 0) {
+        this.logger.info(`Revoked the API key of apps that hold no grant: ${apps.join(', ')}`, 'SECURITY');
+      }
+    } catch (err) {
+      this.logger.warn('Could not revoke the API keys of apps that hold no grant', 'SECURITY', err);
     }
   }
 
@@ -13465,7 +13517,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     // key minted and rotated on every start. Ungranted apps get no
     // DROP_API_KEY at all. Minting is best-effort: if auth isn't initialized
     // (e.g. DROP_DISABLE_AUTH), skip rather than fail the deploy.
-    const grantedScopes = this.appConfigService?.getConfig(appName)?.grantedApiScopes ?? [];
+    const grantedScopes = grantedScopesOf(this.appConfigService?.getConfig(appName));
     // M1 review item 8 (round-2 diff pass): delete the previous key
     // UNCONDITIONALLY, before the grant check — not just when re-minting.
     // Revoking a capability (PUT .../capabilities with an empty scope list)
@@ -13482,7 +13534,10 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     if (grantedScopes.length > 0) {
       try {
         const { key } = await createApiKey(appProvisionKeyName(appName), 'none', undefined, grantedScopes);
-        dropApiKey = key;
+        // A narrowing may have been written while the key was being minted: it must not keep it.
+        const current = grantedScopesOf(this.appConfigService?.getConfig(appName));
+        if (grantedScopes.every((scope) => current.includes(scope))) dropApiKey = key;
+        else await this.revokeProvisionKey(appName);
       } catch (err) {
         this.logger.warn(`Could not mint provisioning key for ${appName}`, 'SECURITY', err);
       }

@@ -555,12 +555,31 @@ async function quarantineCorruptCredentials(credentialsPath: string, err: unknow
   }
 }
 
+/** Writes of the store go one at a time, in the order they were asked for. */
+let saveTail: Promise<unknown> = Promise.resolve();
+/** How many saves have been asked for, and the newest of them whose changes are on disk. */
+let savesAsked = 0;
+let savesDone = 0;
+
+/** Whether memory holds a change that is not known to be on disk: a save is waiting, or failed. */
+const hasUnsavedChanges = (): boolean => savesDone !== savesAsked;
+
 /**
- * Save credentials to file
+ * Save credentials to file. The store is serialised when the write's turn comes, so
+ * an older save that is late cannot undo a newer one. A failure rejects only its own
+ * caller; the next save writes the whole store again.
  */
-async function saveCredentials(credentialsPath: string, store: CredentialsStore): Promise<void> {
-  await fs.mkdir(path.dirname(credentialsPath), { recursive: true });
-  await writeJsonAtomic(credentialsPath, store, { mode: 0o600 });
+function saveCredentials(credentialsPath: string, store: CredentialsStore): Promise<void> {
+  savesAsked++;
+  const write = saveTail.then(async () => {
+    await fs.mkdir(path.dirname(credentialsPath), { recursive: true });
+    // Every change made up to here is in what is written: nothing awaits in between.
+    const covers = savesAsked;
+    await writeJsonAtomic(credentialsPath, store, { mode: 0o600 });
+    savesDone = Math.max(savesDone, covers);
+  });
+  saveTail = write.catch(() => undefined);
+  return write;
 }
 
 /**
@@ -2607,6 +2626,8 @@ export async function deleteApiKey(keyId: string): Promise<boolean> {
 
   const index = credentials.apiKeys.findIndex((k) => k.id === keyId);
   if (index === -1) {
+    // A retry after a failed save: the key is gone here, but maybe not on disk yet.
+    if (hasUnsavedChanges()) await saveCredentials(config.credentialsPath, credentials);
     return false;
   }
 
@@ -2623,6 +2644,42 @@ export function appProvisionKeyName(appName: string): string {
   return `app:${appName}:provision`;
 }
 
+/** Apps whose key could not be revoked, until it is (see `provision-key.ts`). */
+export const owedKeyRevocations = new Set<string>();
+
+/**
+ * Delete every key that matches, with one write. They are gone from memory before this
+ * first awaits. Writes nothing when none matched and memory is not ahead of disk.
+ */
+async function deleteKeysWhere(matches: (key: ApiKey) => boolean): Promise<void> {
+  const kept = credentials!.apiKeys.filter((k) => !matches(k));
+  // Nothing to revoke: a converged caller (the suspension pass) must not rewrite the file.
+  // Unless a save is waiting or failed: then the key may still be on disk, and a retry
+  // must not report success.
+  if (kept.length === credentials!.apiKeys.length && !hasUnsavedChanges()) return;
+  credentials!.apiKeys = kept;
+  await saveCredentials(config!.credentialsPath, credentials!);
+}
+
+/** An app's minted key, by the whole of its name; an app name has no colon. */
+const PROVISION_KEY_NAME = /^app:([^:]+):provision$/;
+
+/**
+ * Delete the minted key of every app that `isGranted` says no to. Resolves their names;
+ * none while the credentials are not loaded.
+ */
+export async function deleteUngrantedProvisionKeys(isGranted: (appName: string) => boolean): Promise<string[]> {
+  if (!credentials || !config) return [];
+  const names = new Set<string>();
+  await deleteKeysWhere((key) => {
+    const appName = PROVISION_KEY_NAME.exec(key.name)?.[1];
+    if (appName === undefined || isGranted(appName)) return false;
+    names.add(appName);
+    return true;
+  });
+  return [...names];
+}
+
 /**
  * Delete all API keys with a given name (used to rotate the CLI local key on restart).
  *
@@ -2633,11 +2690,7 @@ export function appProvisionKeyName(appName: string): string {
  */
 export async function deleteApiKeysByName(name: string): Promise<boolean> {
   if (!credentials || !config) return false;
-  const kept = credentials.apiKeys.filter((k) => k.name !== name);
-  // Nothing to revoke: a converged caller (the suspension pass) must not rewrite the file.
-  if (kept.length === credentials.apiKeys.length) return true;
-  credentials.apiKeys = kept;
-  await saveCredentials(config.credentialsPath, credentials);
+  await deleteKeysWhere((k) => k.name === name);
   return true;
 }
 
@@ -2760,6 +2813,8 @@ export function resetAuth(): void {
   oauthTokenSecret = null;
   masterKey = null;
   signupEnabled = false;
+  savesDone = savesAsked;
+  owedKeyRevocations.clear();
   lastUsedFlushAt = 0;
   challengeAttempts.clear();
   revokedGrants.clear();

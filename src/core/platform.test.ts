@@ -1891,6 +1891,67 @@ describe('buildStartSpec — DROP_API_KEY provisioning grant (PR2)', () => {
     );
   });
 
+  it.each<[string, unknown]>([
+    ['cleared', []],
+    ['replaced by text', 'users:create'],
+  ])('drops a key whose grant was %s while it was being minted', async (_label, after) => {
+    platform = createPlatform({
+      dropRoot: tempDir,
+      logLevel: 'error',
+      apiPort: 4116,
+      isolation: 'none',
+    });
+    await platform.start();
+    let scopes: unknown = ['users:create'];
+    (platform as any).appConfigService = {
+      getConfig: jest.fn(() => ({ grantedApiScopes: scopes })),
+    };
+    (createApiKey as jest.Mock).mockImplementationOnce(async () => {
+      scopes = after;
+      return { key: 'drop_stalekey' };
+    });
+
+    const spec = await (platform as any).buildStartSpec(
+      'app-narrowed',
+      path.join(tempDir, 'app-narrowed'),
+      detection,
+      3010,
+      path.join(tempDir, 'data'),
+      {}
+    );
+
+    expect(createApiKey).toHaveBeenCalled();
+    expect(spec.env.DROP_API_KEY).toBeUndefined();
+    // Once to rotate out the previous key, once to revoke the one just minted.
+    expect(deleteApiKeysByName).toHaveBeenCalledTimes(2);
+  });
+
+  it('mints nothing, and does not throw, for a grant that is not a list', async () => {
+    platform = createPlatform({
+      dropRoot: tempDir,
+      logLevel: 'error',
+      apiPort: 4117,
+      isolation: 'none',
+    });
+    await platform.start();
+    (platform as any).appConfigService = {
+      getConfig: jest.fn(() => ({ grantedApiScopes: 'users:create' })),
+    };
+    (createApiKey as jest.Mock).mockClear();
+
+    const spec = await (platform as any).buildStartSpec(
+      'app-edited',
+      path.join(tempDir, 'app-edited'),
+      detection,
+      3011,
+      path.join(tempDir, 'data'),
+      {}
+    );
+
+    expect(createApiKey).not.toHaveBeenCalled();
+    expect(spec.env.DROP_API_KEY).toBeUndefined();
+  });
+
   it('omits DROP_API_KEY entirely when the app has no granted scopes', async () => {
     platform = createPlatform({
       dropRoot: tempDir,
