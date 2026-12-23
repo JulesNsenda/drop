@@ -27,6 +27,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **An app's database role can no longer connect to databases that are not its own.**
+  PostgreSQL lets every role connect to every database by default. DROP already closed
+  this on each app database, but not on `postgres`, `template1` or its own
+  `drop_internal`. It now revokes public `CONNECT` on every database it creates,
+  and on all others each time it starts, so existing installs are fixed on their
+  next restart. An app that opens the `postgres` database at boot, or a role you
+  added yourself, may have relied on the default: run
+  `GRANT CONNECT ON DATABASE postgres TO "<role>"` for it. A grant to `PUBLIC`
+  is removed again at the next start.
+
 ## [1.8.4] - 2026-12-18
 
 ### Fixed
