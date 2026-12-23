@@ -206,6 +206,7 @@ BIN=<dropRoot>/apps/drop-svc/pgsql/bin ; export PGPASSWORD="$(cat data/drop-svc/
 # 2. Recreate + restore each database, drop_internal included (--create makes the DB AND restores REVOKE CONNECT)
 "$BIN/pg_restore" -h 127.0.0.1 -p 5433 -U postgres --create -d postgres databases/drop_<app>.dump
 #    (re-run over existing DBs: add --clean --if-exists ; check exit codes, don't ignore stderr)
+# 3. Restart DROP: it closes any restored database that is still open to every role
 ```
 
 Use the bundled `pg_restore`/`psql` under `apps/drop-svc/pgsql/bin` — not a system Postgres client, since major-version mismatches can corrupt the restore. Backups are **same-platform only** (a Windows backup won't restore on Linux), and the DB restore round-trip is **not covered by automated tests** — validate on a non-production box first.
