@@ -27,6 +27,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Admins have no per-user limit on databases, Redis or object storage.** This goes
+  by who owns the app, so it includes apps deployed with an admin's API key or agent
+  token. The dashboard no longer shows a limit for an app an admin owns.
+
+### Fixed
+
+- **A redeploy no longer takes away an app's database when its owner is at the limit.**
+  With `DROP_MAX_DBS_PER_USER` reached, an app that already had a database was
+  started without its `DATABASE_URL`, and could crash. The limit now applies only
+  to new databases.
+
 ### Security
 
 - **An app's database role can no longer connect to databases that are not its own.**

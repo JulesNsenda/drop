@@ -4240,7 +4240,7 @@ backup:
 
     // Per-user quota (mirrors the Postgres DB quota).
     const ownerUserId = this.stateManager?.getApp(appName)?.userId;
-    const redisQuota = this.checkRedisQuota(ownerUserId);
+    const redisQuota = await this.checkRedisQuota(ownerUserId);
     if (!redisQuota.allowed) {
       this.logger.warn(
         `Redis quota reached for user ${ownerUserId} (${redisQuota.used}/${redisQuota.limit}), ` +
@@ -4261,11 +4261,23 @@ backup:
   }
 
   /**
+   * Whether an app's owner is an admin, whom no per-user service quota limits.
+   * The path covers a boot-time start, before the API has loaded the store.
+   */
+  private isAdminOwner(ownerUserId: string): Promise<boolean> {
+    return isAdminPrincipalId(ownerUserId, this.credentialsStorePath());
+  }
+
+  /**
    * Postgres per-user database quota. Extracted from what used to be an
    * inline branch in handleStartApp so a future attach route (DROP-151 Phase
    * 2) can refuse explicitly instead of the deploy path's own silent
    * warn-and-skip. Never throws; handleStartApp's behaviour on `allowed:
    * false` is unchanged — it still just skips provisioning and logs.
+   *
+   * The limit is on NEW databases: an app that already has one always passes,
+   * or a redeploy by an owner at the limit would start it without the
+   * `DATABASE_URL` of the database it is using.
    *
    * Deliberately a TRUTHY test on `ownerUserId`, not `!== undefined` — an
    * ownerless app (a `DROP_API_KEY`/`cli-local` deploy) skips this quota
@@ -4275,12 +4287,15 @@ backup:
    * Neither is a decision this change makes — see the extension-catalog
    * plan's open question 1. Preserve this divergence; do not normalise it.
    */
-  private checkDbQuota(
-    ownerUserId: string | undefined
-  ): { allowed: true } | { allowed: false; used: number; limit: number } {
+  private async checkDbQuota(
+    ownerUserId: string | undefined,
+    appName: string
+  ): Promise<{ allowed: true } | { allowed: false; used: number; limit: number }> {
     if (!ownerUserId || this.config.maxDbsPerUser <= 0 || !this.dbProvisioner) {
       return { allowed: true };
     }
+    if (this.dbProvisioner.isProvisioned(appName)) return { allowed: true };
+    if (await this.isAdminOwner(ownerUserId)) return { allowed: true };
     const used = (this.stateManager?.getAllApps() ?? []).filter(
       (a) => a.userId === ownerUserId && this.dbProvisioner!.isProvisioned(a.name)
     ).length;
@@ -4298,12 +4313,13 @@ backup:
    * quota (shared across every ownerless app on the box). Do not normalise
    * the two checks to agree.
    */
-  private checkRedisQuota(
+  private async checkRedisQuota(
     ownerUserId: string | undefined
-  ): { allowed: true } | { allowed: false; used: number; limit: number } {
+  ): Promise<{ allowed: true } | { allowed: false; used: number; limit: number }> {
     if (ownerUserId === undefined || this.config.maxRedisPerUser <= 0 || !this.redisProvisioner) {
       return { allowed: true };
     }
+    if (await this.isAdminOwner(ownerUserId)) return { allowed: true };
     const used = (this.stateManager?.getAllApps() ?? []).filter(
       (a) => a.userId === ownerUserId && this.redisProvisioner!.isProvisioned(a.name)
     ).length;
@@ -4327,6 +4343,7 @@ backup:
     if (!ownerUserId || this.config.maxObjectStoragePerUser <= 0 || !this.objectStorage) {
       return { allowed: true };
     }
+    if (await this.isAdminOwner(ownerUserId)) return { allowed: true };
     // The provisioner's own count, shared with the dashboard's display: it
     // includes buckets kept by a keepData delete, which no longer have an app
     // to be counted through but still bill the operator.
@@ -6561,7 +6578,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
 
         const appState = this.stateManager?.getApp(appName);
         const ownerUserId = appState?.userId;
-        const dbQuota = this.checkDbQuota(ownerUserId);
+        const dbQuota = await this.checkDbQuota(ownerUserId, appName);
         if (!dbQuota.allowed) {
           this.logger.warn(
             `DB quota reached for user ${ownerUserId} (${dbQuota.used}/${dbQuota.limit}), ` +
@@ -10932,9 +10949,9 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
       const ownerUserId = state?.userId;
       let quota: { allowed: true } | { allowed: false; used: number; limit: number };
       if (serviceId === 'postgres') {
-        quota = this.checkDbQuota(ownerUserId);
+        quota = await this.checkDbQuota(ownerUserId, appName);
       } else if (serviceId === 'redis') {
-        quota = this.checkRedisQuota(ownerUserId);
+        quota = await this.checkRedisQuota(ownerUserId);
       } else if (serviceId === 'object-storage') {
         quota = await this.checkObjectStorageQuota(ownerUserId);
       } else {

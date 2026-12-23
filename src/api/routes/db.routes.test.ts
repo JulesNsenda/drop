@@ -24,7 +24,7 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
 import { ApiServer } from '../server';
-import { createUser, createApiKey, resetAuth } from '../middleware/auth';
+import { createUser, createApiKey, resetAuth, updateUser } from '../middleware/auth';
 import { getTestToken } from '../__testutils__/auth';
 import { getStateManager, resetStateManager } from '../../managers/app/state-manager';
 import { getAppConfigService, resetAppConfigService } from '../../managers/app/app-config';
@@ -580,6 +580,29 @@ describe('database panel routes (DROP-120)', () => {
         limit: getMaxDbsPerUser(),
         constrained: true,
       });
+    });
+
+    it("reports no limit on any service for an admin's app", async () => {
+      mockGetOverview.mockResolvedValue({ provisioned: false });
+      const provisioner = { isProvisioned: jest.fn().mockReturnValue(true) };
+      mockGetDatabaseProvisioner.mockReturnValue(
+        provisioner as unknown as ReturnType<typeof getDatabaseProvisioner>
+      );
+      mockGetRedisProvisioner.mockReturnValue(
+        provisioner as unknown as ReturnType<typeof getRedisProvisioner>
+      );
+      await updateUser(aliceId, { role: 'admin' });
+      mockGetObjectStorageProvisioner.mockReturnValue(
+        objectStorageStub({ available: true, allocations: [], counts: { [aliceId]: 3 } })
+      );
+      const token = await getTestToken('alice', 'password123');
+
+      const res = await app.request('/api/v1/db/alice-app', {
+        headers: authHeader(token),
+      });
+      expect(res.status).toBe(200);
+      const json = (await res.json()) as { data: { quota: Record<string, { constrained: boolean }> } };
+      expect(Object.values(json.data.quota).map((q) => q.constrained)).toEqual([false, false, false]);
     });
 
     // The Detach confirm dialog needs to know an app is
