@@ -44,7 +44,7 @@ describe('writing the credential store', () => {
       key => key.name
     );
 
-  const mint = async (name: string): Promise<string> => (await createApiKey(name, 'readonly')).apiKey.id;
+  const mint = async (name: string): Promise<string> => (await createApiKey(name, 'none')).apiKey.id;
 
   const spyOnWrite = () => jest.spyOn(atomicWrite, 'writeJsonAtomic');
 
@@ -187,6 +187,15 @@ describe('writing the credential store', () => {
       expect(removed).toEqual(['shop', 'my.app']);
       expect(await namesOnDisk()).toEqual([...OTHERS, appProvisionKeyName('web')]);
       expect(write).toHaveBeenCalledTimes(1);
+    });
+
+    it('leaves a key that someone made and named the same way', async () => {
+      const name = appProvisionKeyName('ci');
+      await createApiKey(name, 'admin');
+      await createApiKey(name, 'none', undefined, ['users:create'], 'user-1');
+
+      expect(await deleteUngrantedProvisionKeys(() => false)).toEqual([]);
+      expect(await namesOnDisk()).toEqual([name, name]);
     });
 
     it('writes nothing when there is nothing to delete', async () => {

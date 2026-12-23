@@ -194,6 +194,7 @@ import {
   isAdminPrincipalId,
 } from '../api/middleware/auth';
 import { revokeAppProvisionKey } from '../api/middleware/provision-key';
+import { printableName } from '../utils/printable-name';
 import { caseVariantsOf, isNameTaken } from './app-names';
 import { isReservedName } from '../managers/runtime/platform-containers';
 import { resetDeployReservations } from './deploy-reservations';
@@ -12977,7 +12978,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     try {
       const apps = await deleteUngrantedProvisionKeys((name) => grantedScopesOf(configs.getConfig(name)).length > 0);
       if (apps.length > 0) {
-        this.logger.info(`Revoked the API key of apps that hold no grant: ${apps.join(', ')}`, 'SECURITY');
+        this.logger.info(`Revoked the API key of apps that hold no grant: ${apps.map(printableName).join(', ')}`, 'SECURITY');
       }
     } catch (err) {
       this.logger.warn('Could not revoke the API keys of apps that hold no grant', 'SECURITY', err);
