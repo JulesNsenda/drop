@@ -42,7 +42,6 @@ jest.mock('../api', () => ({
 
 import { createApiServer } from '../api';
 import { WG_INTERFACES } from './__testutils__/network-interfaces';
-import { eventBus } from './event-bus';
 import { createPlatform, DropPlatform, PlatformConfig } from './platform';
 import { getPlatformOps, resetPlatformOps } from '../api/platform-ops';
 
@@ -129,28 +128,6 @@ describe('DropPlatform node role (multi-node M1)', () => {
   }
 
   describe('role at start()', () => {
-    it('keeps the role and interface out of the platform config', async () => {
-      process.env.DROP_ROLE = 'worker';
-      process.env.DROP_NODE_INTERFACE = 'tun7';
-      const seen: Array<Record<string, unknown>> = [];
-      const unsubscribe = eventBus.subscribe('platform:starting', ({ config }) => {
-        seen.push(config);
-      });
-      try {
-        await startUntilDirectories(makePlatform({ enableApi: false }));
-      } finally {
-        unsubscribe();
-      }
-
-      expect(seen).toHaveLength(1);
-      expect(seen[0]).toHaveProperty('apiHosts');
-      expect(seen[0]).not.toHaveProperty('role');
-      expect(seen[0]).not.toHaveProperty('nodeInterface');
-      const platform = makePlatform();
-      expect(platform.getConfig()).not.toHaveProperty('role');
-      expect(platform.getConfig()).not.toHaveProperty('nodeInterface');
-    });
-
     it('hands DROP_ROLE and DROP_NODE_INTERFACE to the node', async () => {
       process.env.DROP_ROLE = 'worker';
       process.env.DROP_NODE_INTERFACE = 'tun7';

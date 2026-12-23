@@ -21,6 +21,9 @@ jest.mock('@hono/node-server', () => {
   return { ...actual, serve: jest.fn(actual.serve) };
 });
 
+// The module private-listener calls through, not an ES namespace copy of it, so it can be spied on.
+const ipAddress: typeof import('../utils/ip-address') = require('../utils/ip-address');
+
 /** Chosen synchronously, so the `it`/`it.skip` split is visible in the report. */
 function pickStandIn(): string | null {
   const addresses = Object.values(os.networkInterfaces()).flatMap(entries => (entries ?? []).map(e => e.address));
@@ -151,6 +154,21 @@ describe('ApiServer private listener', () => {
     expect(gate).toHaveBeenCalled();
     expect(server.getPrivateListenerStatus()).toMatchObject({ state: 'open', addresses: [privateHost] });
     expect(await reachable(privateHost, port)).toBe(true);
+  });
+
+  it('a reevaluate() made while start() is still binding loopback never runs the gate', async () => {
+    const port = await freePort('127.0.0.1');
+    const gate = jest.fn(() => []);
+    server = workerServer(port, gate);
+    // Initialised first, so start() gets to its bind without yielding.
+    await server.initialize();
+    const starting = server.start();
+    await server.reevaluate();
+    expect(server.listenAddresses()).toHaveLength(0); // still binding
+    await starting;
+
+    expect(gate).not.toHaveBeenCalled();
+    expect(server.getPrivateListenerStatus()!.state).toBe('closed');
   });
 
   itNet('reevaluate() before start() does nothing', async () => {
@@ -500,24 +518,15 @@ describe('ApiServer private listener', () => {
 
     itNet('refuses the peer, and does not crash, when the check throws', async () => {
       const port = await freePort('127.0.0.1');
-      // Sound while the listener opens, broken by the time a connection is judged.
-      let faulty = false;
-      const sound = gateVerdict([], LOOPBACK_PEERS);
-      server = workerServer(port, () => [], {
-        gate: () => ({
-          violations: [],
-          get peers(): ReturnType<typeof gateVerdict>['peers'] {
-            if (faulty) throw new Error('interface lookup failed');
-            return sound.peers;
-          },
-        }),
-        recheckMs: 60_000,
-      });
+      server = workerServer(port, () => [], { recheckMs: 60_000 });
       await server.start();
       await server.reevaluate();
       expect(server.getPrivateListenerStatus()!.state).toBe('open');
 
-      faulty = true;
+      // Sound while the listener opens, broken by the time a connection is judged.
+      jest.spyOn(ipAddress, 'subnetSetHas').mockImplementation(() => {
+        throw new Error('check failed');
+      });
       expect(await reachable(privateHost, port)).toBe(false);
       expect(server.getPrivateListenerStatus()!.state).toBe('open');
       expect(await reachable('127.0.0.1', port)).toBe(true);

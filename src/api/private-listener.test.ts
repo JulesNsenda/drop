@@ -9,6 +9,9 @@ import { PrivateListener, type GateVerdict } from './private-listener';
 
 type Listener = Awaited<ReturnType<ConstructorParameters<typeof PrivateListener>[0]['bind']>>;
 
+// The module private-listener calls through, not an ES namespace copy of it, so it can be spied on.
+const ipAddress: typeof import('../utils/ip-address') = require('../utils/ip-address');
+
 /** What `serve()` returns, as far as PrivateListener touches it. */
 class FakeServer extends EventEmitter {
   closeCalls = 0;
@@ -117,6 +120,16 @@ describe('PrivateListener', () => {
     const connection = socket(remote);
     guards.get(host)!(connection);
     return connection.destroy.mock.calls.length === 0;
+  }
+
+  /** An Error whose message throws when read; `onRead` sees the moment it is. */
+  function unreadableError(onRead: () => void = () => undefined): Error {
+    return Object.defineProperty(new Error(), 'message', {
+      get: () => {
+        onRead();
+        throw new Error('no message');
+      },
+    });
   }
 
   beforeEach(() => {
@@ -335,6 +348,22 @@ describe('PrivateListener', () => {
     pl.stop();
   });
 
+  it('with no host, warns once and leaves no timer pending, not even an earlier one', async () => {
+    violations = ['wg0 is down'];
+    const pl = make([]);
+    await pl.reevaluate();
+    expect(jest.getTimerCount()).toBe(1);
+
+    violations = [];
+    await pl.reevaluate();
+    await pl.reevaluate();
+    expect(jest.getTimerCount()).toBe(0);
+    expect(logs.filter(([, m]) => /no address/.test(m))).toEqual([
+      ['warn', 'Private API listener has no address to open'],
+    ]);
+    pl.stop();
+  });
+
   it('retries a failed bind with doubling backoff, capped, and opens when the address appears', async () => {
     bindFailures.set('10.99.0.2', 'listen EADDRNOTAVAIL');
     const pl = make(['10.99.0.2']);
@@ -367,7 +396,8 @@ describe('PrivateListener', () => {
     await pl.reevaluate();
     await jest.advanceTimersByTimeAsync(20_000);
     expect(bindCalls.length).toBeGreaterThan(3);
-    expect(logs.filter(([, m]) => /waiting to bind/.test(m))).toHaveLength(1);
+    // once at warn, and once at error when it has lasted to the cap
+    expect(logs.filter(([, m]) => /waiting to bind/.test(m)).map(([level]) => level)).toEqual(['warn', 'error']);
 
     bindFailures.clear();
     await jest.advanceTimersByTimeAsync(4_000);
@@ -392,6 +422,27 @@ describe('PrivateListener', () => {
     await taken.reevaluate();
     expect(logs.find(([, m]) => /waiting to bind/.test(m))![0]).toBe('error');
     taken.stop();
+
+    // One taken address is enough, whatever keeps the others shut.
+    logs = [];
+    bindFailures.set('10.99.0.2', new Error('listen EADDRNOTAVAIL', { cause: { code: 'EADDRNOTAVAIL' } }));
+    const mixed = make(['10.99.0.2', '10.99.0.3']);
+    await mixed.reevaluate();
+    expect(logs.find(([, m]) => /waiting to bind/.test(m))![0]).toBe('error');
+    mixed.stop();
+  });
+
+  it('logs a bind failure at error once it has lasted until the delay is at its cap', async () => {
+    bindFailures.set('10.99.0.2', 'listen EADDRNOTAVAIL');
+    const pl = make(['10.99.0.2']);
+    await pl.reevaluate();
+    await jest.advanceTimersByTimeAsync(1_000); // the delay is 2s
+    expect(logs.filter(([level]) => level === 'error')).toHaveLength(0);
+    await jest.advanceTimersByTimeAsync(2_000); // and now 4s, its cap
+    expect(logs.filter(([level]) => level === 'error')).toEqual([
+      ['error', expect.stringMatching(/waiting to bind.*EADDRNOTAVAIL/)],
+    ]);
+    pl.stop();
   });
 
   it('reads the level from the error’s code, not from its text', async () => {
@@ -450,6 +501,99 @@ describe('PrivateListener', () => {
     await jest.advanceTimersByTimeAsync(2_000);
     expect(pl.status()).toMatchObject({ state: 'open', addresses: ['10.99.0.2', '10.99.0.3'], bindErrors: [] });
     expect(bindCalls.filter(h => h === '10.99.0.2')).toHaveLength(1);
+    pl.stop();
+  });
+
+  it('names the open addresses and their peers while others are still binding', async () => {
+    bindFailures.set('10.99.0.3', 'listen EADDRNOTAVAIL');
+    const pl = make(['10.99.0.2', '10.99.0.3']);
+    await pl.reevaluate();
+    expect(logs).toEqual([
+      [
+        'warn',
+        'Private API listener is partly open on 10.99.0.2 (peers: 10.99.0.0/24), ' +
+          'waiting to bind (will keep retrying): 10.99.0.3: listen EADDRNOTAVAIL',
+      ],
+    ]);
+    pl.stop();
+  });
+
+  it('says it again when the same failure leaves a different set open', async () => {
+    const held = heldBind('10.99.0.4');
+    const pl = make(['10.99.0.2', '10.99.0.3', '10.99.0.4'], { bind: held.bind });
+    const pending = pl.reevaluate();
+    await jest.advanceTimersByTimeAsync(0);
+    servers.get('10.99.0.2')!.emit('error', new Error('accept EMFILE'));
+    held.fail(new Error('listen EADDRNOTAVAIL'));
+    await pending;
+
+    await jest.advanceTimersByTimeAsync(BACKOFF.initialMs); // 10.99.0.2 is back
+    held.fail(new Error('listen EADDRNOTAVAIL'));
+    await jest.advanceTimersByTimeAsync(0);
+
+    const waiting = logs.filter(([, m]) => /waiting to bind/.test(m));
+    expect(waiting).toEqual([
+      ['warn', expect.stringContaining('partly open on 10.99.0.3 (')],
+      ['warn', expect.stringContaining('partly open on 10.99.0.3, 10.99.0.2 (')],
+    ]);
+    pl.stop();
+  });
+
+  const unreadableCode = Object.defineProperty(new Error('no code to read'), 'code', {
+    get: () => {
+      throw new Error('no code');
+    },
+  });
+
+  it.each([
+    ['message', unreadableError(), 'an error that could not be read'],
+    ['code', unreadableCode, 'no code to read'],
+  ])('keeps the healthy address open when another cannot bind and its %s cannot be read', async (_label, thrown, shown) => {
+    bindFailures.set('10.99.0.3', thrown);
+    const pl = make(['10.99.0.2', '10.99.0.3']);
+    await pl.reevaluate();
+    await jest.advanceTimersByTimeAsync(3_000); // retries at 1s and 3s
+    expect(pl.status()).toMatchObject({
+      state: 'partial',
+      addresses: ['10.99.0.2'],
+      bindErrors: [{ address: '10.99.0.3', error: shown }],
+    });
+    expect(closed).toEqual([]);
+    await jest.advanceTimersByTimeAsync(3_999); // the delay has grown to 4s
+    expect(bindCalls.filter(h => h === '10.99.0.3')).toHaveLength(3);
+    expect(logs.filter(([, m]) => /waiting to bind/.test(m)).map(([level]) => level)).toEqual(['warn', 'error']);
+    pl.stop();
+  });
+
+  it('answers status() while a later bind is pending after one that cannot be read', async () => {
+    const held = heldBind('10.99.0.3');
+    const pl = make(['10.99.0.2', '10.99.0.3'], {
+      bind: host => (host === '10.99.0.2' ? Promise.reject(unreadableError()) : held.bind(host)),
+    });
+    const pending = pl.reevaluate();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(pl.status().bindErrors).toEqual([{ address: '10.99.0.2', error: 'an error that could not be read' }]);
+    held.open();
+    await pending;
+    expect(pl.status().state).toBe('partial');
+    pl.stop();
+  });
+
+  it('logs again when two addresses swap their causes', async () => {
+    const failure = (code: string): Error => Object.assign(new Error(`listen ${code}`), { code });
+    bindFailures.set('10.99.0.2', failure('EADDRNOTAVAIL'));
+    bindFailures.set('10.99.0.3', failure('EACCES'));
+    // a cap out of reach, so only the causes change the line
+    const pl = make(['10.99.0.2', '10.99.0.3'], { backoff: { initialMs: 1_000, maxMs: 64_000 } });
+    await pl.reevaluate();
+
+    bindFailures.set('10.99.0.2', failure('EACCES'));
+    bindFailures.set('10.99.0.3', failure('EADDRNOTAVAIL'));
+    await jest.advanceTimersByTimeAsync(1_000);
+    expect(logs.map(([, m]) => m.split('(will keep retrying): ')[1])).toEqual([
+      '10.99.0.2: listen EADDRNOTAVAIL | 10.99.0.3: listen EACCES',
+      '10.99.0.2: listen EACCES | 10.99.0.3: listen EADDRNOTAVAIL',
+    ]);
     pl.stop();
   });
 
@@ -531,24 +675,28 @@ describe('PrivateListener', () => {
     });
 
     it('refuses, without throwing, when a check throws', async () => {
-      // Sound while the listener opens, broken by the time a connection is judged.
-      let faulty = false;
-      const sound = gateVerdict([], peers);
-      const pl = make(['10.99.0.2'], {
-        gate: () => ({
-          violations: [],
-          get peers(): GateVerdict['peers'] {
-            if (faulty) throw new Error('interface lookup failed');
-            return sound.peers;
-          },
-        }),
-      });
+      const pl = make(['10.99.0.2']);
       await pl.reevaluate();
       expect(admits('10.99.0.7')).toBe(true);
 
-      faulty = true;
+      const check = jest.spyOn(ipAddress, 'subnetSetHas').mockImplementation(() => {
+        throw new Error('check failed');
+      });
       expect(admits('10.99.0.7')).toBe(false);
       expect(pl.status().state).toBe('open');
+      check.mockRestore();
+      pl.stop();
+    });
+
+    it('judges by the verdict as it was returned, whatever the gate does to it later', async () => {
+      const verdict = gateVerdict([], peers);
+      const pl = make(['10.99.0.2'], { gate: () => verdict });
+      await pl.reevaluate();
+
+      verdict.violations.push('signup is on');
+      verdict.peers = gateVerdict().peers;
+      expect(pl.status()).toMatchObject({ state: 'open', lastCheck: { violations: [] } });
+      expect(admits('10.99.0.7')).toBe(true);
       pl.stop();
     });
 
@@ -616,6 +764,18 @@ describe('PrivateListener', () => {
       pl.stop();
     });
 
+    it('says nothing of a new peer set on the first open after a violation', async () => {
+      violations = ['wg0 is down'];
+      // as the real gate: nobody is admitted while a violation stands
+      const pl = make(['10.99.0.2'], { gate: () => gateVerdict(violations, violations.length ? [] : peers) });
+      await pl.reevaluate();
+      violations = [];
+      await pl.reevaluate();
+      expect(pl.status().state).toBe('open');
+      expect(logs.filter(([, m]) => /now admits peers/.test(m))).toEqual([]);
+      pl.stop();
+    });
+
     it('names the peers in the line that says where it is open', async () => {
       const pl = make(['10.99.0.2']);
       await pl.reevaluate();
@@ -634,6 +794,19 @@ describe('PrivateListener', () => {
       await jest.advanceTimersByTimeAsync(BACKOFF.maxMs * 2);
       expect(cut('10.99.0.2')).toBe(0);
       expect(logs.filter(([, m]) => /now admits peers/.test(m))).toEqual([]);
+      pl.stop();
+    });
+
+    it('notices a change the gate made inside the object it returned before', async () => {
+      const verdict = gateVerdict([], peers);
+      const pl = make(['10.99.0.2'], { gate: () => verdict });
+      await pl.reevaluate();
+
+      verdict.peers.cidrs[0].address = '10.50.0.0';
+      await pl.reevaluate();
+      expect(cut('10.99.0.2')).toBe(1);
+      expect(logs).toContainEqual(['info', 'Private API listener now admits peers from: 10.50.0.0/24']);
+      expect(admits('10.50.0.7')).toBe(true);
       pl.stop();
     });
 
@@ -719,6 +892,37 @@ describe('PrivateListener', () => {
       pl.stop();
     });
 
+    it.each([
+      ['undefined', undefined, 'undefined'],
+      ['an error whose message cannot be read', 'unreadable', 'an error that could not be read'],
+      ['unprintable', Object.create(null), 'a thrown value that cannot be printed'],
+    ])('takes a server error that is %s without throwing', async (_label, value, shown) => {
+      const pl = make(['10.99.0.2']);
+      await pl.reevaluate();
+
+      const error = value === 'unreadable' ? unreadableError() : value;
+      expect(() => servers.get('10.99.0.2')!.emit('error', error)).not.toThrow();
+      expect(pl.status()).toMatchObject({ state: 'binding', bindErrors: [{ address: '10.99.0.2', error: shown }] });
+      expect(logs[logs.length - 1]).toEqual(['error', expect.stringContaining(`(will retry): ${shown}`)]);
+      await jest.advanceTimersByTimeAsync(BACKOFF.initialMs);
+      expect(pl.status().state).toBe('open');
+      pl.stop();
+    });
+
+    it('schedules the retry before it logs a server error', async () => {
+      const log = jest.fn();
+      const pl = make(['10.99.0.2'], { log });
+      await pl.reevaluate();
+      const scheduled = jest.spyOn(global, 'setTimeout');
+      log.mockClear();
+
+      servers.get('10.99.0.2')!.emit('error', new Error('accept EMFILE'));
+      expect(scheduled).toHaveBeenCalledTimes(1);
+      expect(scheduled.mock.invocationCallOrder[0]).toBeLessThan(log.mock.invocationCallOrder[0]);
+      scheduled.mockRestore();
+      pl.stop();
+    });
+
     it('an error on one open server while another is still binding is not wiped by the late success', async () => {
       const held = heldBind('10.99.0.3');
       const pl = make(['10.99.0.2', '10.99.0.3'], { bind: held.bind });
@@ -734,7 +938,14 @@ describe('PrivateListener', () => {
         addresses: ['10.99.0.3'],
         bindErrors: [{ address: '10.99.0.2', error: 'read ECONNRESET' }],
       });
-      expect(logs.filter(([, m]) => /waiting to bind/.test(m))).toHaveLength(0);
+      // no bind failed in this pass, and the door is still left partly open
+      expect(logs.filter(([, m]) => /waiting to bind/.test(m))).toEqual([
+        [
+          'warn',
+          'Private API listener is partly open on 10.99.0.3 (peers: 10.99.0.0/24), ' +
+            'waiting to bind (will keep retrying): 10.99.0.2: read ECONNRESET',
+        ],
+      ]);
 
       // ... and the retry brings the lost one back.
       await jest.advanceTimersByTimeAsync(1_000);
@@ -775,7 +986,7 @@ describe('PrivateListener', () => {
       pl.stop();
     });
 
-    it('retries a server error at the initial delay even when another host has grown the backoff', async () => {
+    it('retries a server error on a partly open door when the pending retry was due', async () => {
       const pl = make(['10.99.0.2', '10.99.0.3']);
       bindFailures.set('10.99.0.3', 'listen EADDRNOTAVAIL');
       await pl.reevaluate();
@@ -783,10 +994,13 @@ describe('PrivateListener', () => {
       await jest.advanceTimersByTimeAsync(1_000 + 2_000 + 4_000);
       expect(pl.status().state).toBe('partial');
 
+      await jest.advanceTimersByTimeAsync(2_000); // the next retry is 2s away
       const before = bindCalls.filter(h => h === '10.99.0.2').length;
       servers.get('10.99.0.2')!.emit('error', new Error('accept EMFILE'));
-      await jest.advanceTimersByTimeAsync(1_000);
-      expect(bindCalls.filter(h => h === '10.99.0.2').length).toBe(before + 1);
+      await jest.advanceTimersByTimeAsync(1_999);
+      expect(bindCalls.filter(h => h === '10.99.0.2')).toHaveLength(before);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(bindCalls.filter(h => h === '10.99.0.2')).toHaveLength(before + 1);
       pl.stop();
     });
 
@@ -809,18 +1023,49 @@ describe('PrivateListener', () => {
   });
 
   describe('backoff', () => {
+    /** Fail the open server and expect the next bind exactly `delay` later. */
+    async function failServerAndExpectBindIn(delay: number): Promise<void> {
+      servers.get('10.99.0.2')!.emit('error', new Error('accept EMFILE'));
+      const before = bindCalls.length;
+      await jest.advanceTimersByTimeAsync(delay - 1);
+      expect(bindCalls).toHaveLength(before);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(bindCalls).toHaveLength(before + 1);
+    }
+
+    it('backs off to the cap when the server fails each time it opens', async () => {
+      const pl = make(['10.99.0.2']);
+      await pl.reevaluate();
+      for (const delay of [1_000, 2_000, 4_000, 4_000]) await failServerAndExpectBindIn(delay);
+      pl.stop();
+    });
+
+    it.each([
+      ['a full re-check: the retry is back at the initial delay', BACKOFF.maxMs, 1_000],
+      ['just short of one: the delay it had reached stands', BACKOFF.maxMs - 1, 4_000],
+    ])('a door that stayed open for %s', async (_label, openFor, delay) => {
+      const pl = make(['10.99.0.2']);
+      await pl.reevaluate();
+      for (const earlier of [1_000, 2_000]) await failServerAndExpectBindIn(earlier);
+      await jest.advanceTimersByTimeAsync(openFor);
+      await failServerAndExpectBindIn(delay);
+      pl.stop();
+    });
+
     it('does not escalate at once when a violation appears after bind failures had grown the delay to its cap', async () => {
       bindFailures.set('10.99.0.2', 'listen EADDRNOTAVAIL');
       const pl = make(['10.99.0.2']);
       await pl.reevaluate();
       await jest.advanceTimersByTimeAsync(15_000); // the retry delay is at its 4s cap
       expect(pl.status().state).toBe('binding');
-      expect(logs.filter(([level]) => level === 'error')).toHaveLength(0);
+      // the bind failure's own line, for having lasted to the cap
+      const bindError = [['error', expect.stringMatching(/waiting to bind/)]];
+      expect(logs.filter(([level]) => level === 'error')).toEqual(bindError);
 
       violations = ['signup is on'];
       await jest.advanceTimersByTimeAsync(4_000);
       expect(pl.status().state).toBe('closed');
-      expect(logs.filter(([level]) => level === 'error')).toHaveLength(0);
+      expect(logs.filter(([level]) => level === 'error')).toEqual(bindError);
       expect(logs.filter(([level, m]) => level === 'warn' && /signup is on/.test(m))).toHaveLength(1);
 
       // The violation is escalated only after it has itself outlasted the backoff.
@@ -1122,7 +1367,8 @@ describe('PrivateListener', () => {
     it('logs a bind failure again when its error code changes, not when only its text does', async () => {
       const failure = (text: string, code: string): Error => Object.assign(new Error(text), { code });
       bindFailures.set('10.99.0.2', failure('no address yet', 'EADDRNOTAVAIL'));
-      const pl = make(['10.99.0.2']);
+      // a cap out of reach, so only the code changes the line
+      const pl = make(['10.99.0.2'], { backoff: { initialMs: 1_000, maxMs: 64_000 } });
       await pl.reevaluate();
       bindFailures.set('10.99.0.2', failure('still no address', 'EADDRNOTAVAIL'));
       await jest.advanceTimersByTimeAsync(1_000);
@@ -1205,15 +1451,9 @@ describe('PrivateListener', () => {
       pl.stop();
     });
 
-    const unreadable = Object.defineProperty(new Error(), 'message', {
-      get: () => {
-        throw new Error('no message');
-      },
-    });
-
     it.each([
       ['cannot be printed', Object.create(null), 'Private listener error: a thrown value that cannot be printed'],
-      ['is an error whose message throws', unreadable, 'Private listener error'],
+      ['is an error whose message throws', unreadableError(), 'Private listener error'],
     ])('shuts the door, with a retry pending, when the thrown value %s', async (_label, thrown, reason) => {
       const pl = make(['10.99.0.2'], {
         gate: () => {
@@ -1233,6 +1473,54 @@ describe('PrivateListener', () => {
       broken = false;
       await jest.advanceTimersByTimeAsync(BACKOFF.initialMs);
       expect(pl.status().state).toBe('open');
+      pl.stop();
+    });
+
+    it('logs a fault whose message cannot be read, once at warn and once at error', async () => {
+      const pl = make(['10.99.0.2'], {
+        gate: () => {
+          throw unreadableError();
+        },
+      });
+      await pl.reevaluate();
+      await jest.advanceTimersByTimeAsync(20_000);
+      const line = 'Private API listener is closed: Private listener error';
+      expect(logs).toEqual([
+        ['warn', line],
+        ['error', line],
+      ]);
+      pl.stop();
+    });
+
+    it('starts a fresh backoff on a door nothing had shut, though bind failures had grown the delay', async () => {
+      bindFailures.set('10.99.0.2', 'listen EADDRNOTAVAIL');
+      const timed = timedGate(gate);
+      const pl = make(['10.99.0.2'], { gate: timed.gate });
+      await pl.reevaluate();
+      await jest.advanceTimersByTimeAsync(3_000); // the delay has reached its 4s cap
+
+      broken = true;
+      await pl.reevaluate();
+      expect(logs[logs.length - 1]).toEqual([
+        'warn',
+        expect.stringMatching(/is closed: Private listener error/),
+      ]);
+      timed.at.length = 0;
+      await jest.advanceTimersByTimeAsync(BACKOFF.initialMs);
+      expect(timed.at).toEqual([3_000 + BACKOFF.initialMs]);
+      pl.stop();
+    });
+
+    it('keeps the backoff for a fault on a door a violation had already shut', async () => {
+      violations = ['signup is on'];
+      const timed = timedGate(gate);
+      const pl = make(['10.99.0.2'], { gate: timed.gate });
+      await pl.reevaluate();
+      await jest.advanceTimersByTimeAsync(3_000); // at the cap
+
+      broken = true;
+      await pl.reevaluate();
+      expect(logs[logs.length - 1]).toEqual(['error', expect.stringMatching(/is closed: Private listener error/)]);
       pl.stop();
     });
 
@@ -1269,12 +1557,16 @@ describe('PrivateListener', () => {
     it.each([
       ['missing', undefined],
       ['without their list', {}],
+      ['a list holding no subnet', { cidrs: [null] }],
     ])('never opens on a verdict whose peers are %s, and backs off', async (_label, value) => {
       const { gate, at } = timedGate(() => ({ violations: [], peers: value as unknown as GateVerdict['peers'] }));
       const pl = make(['10.99.0.2'], { gate });
       await pl.reevaluate();
       await jest.advanceTimersByTimeAsync(7_000);
       expect(pl.status().state).toBe('closed');
+      expect(pl.status().lastCheck!.violations).toEqual([
+        'Private listener error: the gate returned no list of violations or of peers',
+      ]);
       expect(bindCalls).toEqual([]);
       expect(at).toEqual([0, 1_000, 3_000, 7_000]);
       pl.stop();

@@ -39,6 +39,12 @@ export interface GateVerdict {
   peers: SubnetSet;
 }
 
+/** Why one address is not open, read out of the thrown value once, so nothing touches that again. */
+interface Failure {
+  message: string;
+  code?: string;
+}
+
 export interface PrivateListenerStatus {
   state: PrivateListenerState;
   /** The private addresses currently listening. */
@@ -57,8 +63,8 @@ export interface PrivateListenerOptions {
   /** The addresses to open, in order. */
   hosts: string[];
   /**
-   * Judge the node now. Required: a default that returned no violations would
-   * fail open.
+   * Judge the node now. It should return violations rather than throw. Required:
+   * a default that returned no violations would fail open.
    */
   gate: () => GateVerdict;
   /** Opens one listener, handing each accepted socket to `onConnection`; rejects when the address cannot bind. */
@@ -70,7 +76,10 @@ export interface PrivateListenerOptions {
   /**
    * Retry delay while closed or binding: starts at `initialMs` and doubles up to
    * `maxMs` with each of the timer's own retries; a `reevaluate()` call does not
-   * advance it.
+   * advance it. It starts over when the gate goes from clear to violated or back
+   * (a failed pass counts as violated), and once the door has stayed fully open
+   * for one re-check. A server error does not restart it, so an address lost
+   * before that can wait up to `maxMs`.
    */
   backoff?: { initialMs: number; maxMs: number };
   /** How often the gate is re-run while the listener is open (default 60s). Separate from the bind backoff. */
@@ -89,10 +98,13 @@ export class PrivateListener {
   private readonly backoff: { initialMs: number; maxMs: number };
   private readonly recheckMs: number;
 
-  /** The verdict of the last pass; null before the first. The state and the peer guard are read from it. */
+  /**
+   * The verdict of the last pass, written by `setVerdict`; null before the first.
+   * The state and the peer guard are read from it.
+   */
   private verdict: GateVerdict | null = null;
   /** Keyed by address. */
-  private readonly bindErrors = new Map<string, Error>();
+  private readonly bindErrors = new Map<string, Failure>();
   private readonly open = new Map<string, Listener>();
   private chain: Promise<void> = Promise.resolve();
   /** A `reevaluate()` pass that is queued and has not started: later calls join it. */
@@ -121,10 +133,7 @@ export class PrivateListener {
       state: this.state(),
       addresses: [...this.open.keys()],
       lastCheck: this.verdict ? { violations: [...this.verdict.violations] } : null,
-      bindErrors: this.hosts.flatMap(address => {
-        const failure = this.bindErrors.get(address);
-        return failure ? [{ address, error: failure.message }] : [];
-      }),
+      bindErrors: this.failures().map(({ address, message }) => ({ address, error: message })),
     };
   }
 
@@ -165,6 +174,31 @@ export class PrivateListener {
     this.bindErrors.clear();
   }
 
+  /** The addresses with a failure on record, in the order they are listed. */
+  private failures(): Array<Failure & { address: string }> {
+    return this.hosts.flatMap(address => {
+      const failure = this.bindErrors.get(address);
+      return failure ? [{ address, ...failure }] : [];
+    });
+  }
+
+  /**
+   * Make `next` what the door acts on, as a copy: the state and the peer guard
+   * must not move when the gate later changes the object it returned. Going from
+   * clear to violated or back starts the backoff afresh, since whatever it had
+   * grown to was spent on a different trouble.
+   */
+  private setVerdict(next: GateVerdict): GateVerdict {
+    const wasViolated = (this.verdict?.violations.length ?? 0) > 0;
+    const stored: GateVerdict = {
+      violations: [...next.violations],
+      peers: subnetSetOf(next.peers.cidrs.map(cidr => ({ ...cidr }))),
+    };
+    if (stored.violations.length > 0 !== wasViolated) this.resetBackoff();
+    this.verdict = stored;
+    return stored;
+  }
+
   private state(): PrivateListenerState {
     if (this.stopped || this.verdict === null || this.verdict.violations.length > 0) return 'closed';
     if (this.open.size === 0) return 'binding';
@@ -174,22 +208,19 @@ export class PrivateListener {
   private async evaluate(): Promise<void> {
     if (this.stopped || !this.armed) return;
     const verdict = this.gate();
-    // Checked before the verdict is stored: anything but two lists fails closed (a string has a `length` too).
-    if (!Array.isArray(verdict.violations) || !Array.isArray(verdict.peers?.cidrs)) {
+    // Checked before the verdict is stored: anything but a list of violations and one of
+    // subnets fails closed (a string has a `length` too).
+    const cidrs = verdict.peers?.cidrs;
+    if (!Array.isArray(verdict.violations) || !Array.isArray(cidrs) || !cidrs.every(c => typeof c?.address === 'string')) {
       throw new Error('the gate returned no list of violations or of peers');
     }
-    const violated = verdict.violations.length > 0;
     const previous = this.verdict;
-    const wasViolated = (previous?.violations.length ?? 0) > 0;
-    this.verdict = verdict;
-    // A new episode, or a fixed cause, starts the backoff afresh: whatever it
-    // had grown to was spent on a different trouble.
-    if (violated !== wasViolated) this.resetBackoff();
+    const next = this.setVerdict(verdict);
 
-    if (violated) {
+    if (next.violations.length > 0) {
       this.closeAll();
       this.bindErrors.clear();
-      this.reportClosed(verdict.violations.join(' | '));
+      this.reportClosed(next.violations.join(' | '));
       // Re-run the gate on the same backoff: a violation such as "the address is
       // not on wg0 yet" clears by itself when the tunnel comes up, and nothing
       // else would notice. A violation only the operator can fix just costs one
@@ -198,18 +229,18 @@ export class PrivateListener {
       return;
     }
     if (this.hosts.length === 0) {
-      this.verdict = closedVerdict('No private address is configured to open.');
+      this.setVerdict(closedVerdict('No private address is configured to open.'));
       this.clearTimer();
       this.transition('Private API listener has no address to open', 'warn');
       return;
     }
-    this.applyPeerChange(previous, verdict);
+    this.applyPeerChange(previous, next);
     if (this.open.size === this.hosts.length) {
       this.schedule();
       return;
     }
 
-    const failures = await this.bindMissing();
+    await this.bindMissing();
     // Stopped mid-bind: there is nothing left to report or to retry.
     if (this.stopped) return;
 
@@ -217,28 +248,31 @@ export class PrivateListener {
     // errored while a later host was still binding is no longer open.
     if (this.open.size === this.hosts.length) {
       this.bindErrors.clear();
-      this.resetBackoff();
       this.transition(
-        `Private API listener is open on ${[...this.open.keys()].join(', ')} (peers: ${describePeers(verdict.peers)})`,
+        `Private API listener is open on ${[...this.open.keys()].join(', ')} (peers: ${describePeers(next.peers)})`,
         'info'
       );
       this.schedule();
       return;
     }
-    // No failures means an open server was lost mid-pass: its error is already
-    // in bindErrors.
-    if (failures.length > 0) {
-      // An address already in use is a second process (or a second DROP) holding
-      // it: that will not clear by waiting for a tunnel, so it is an error.
-      const codes = failures.map(f => errorCode(f) ?? '').sort();
-      this.transition(
-        `Private API listener is waiting to bind (will keep retrying): ${failures.map(f => f.message).join(' | ')}`,
-        codes.includes('EADDRINUSE') ? 'error' : 'warn',
-        codes.join(',')
-      );
-    }
+    this.reportWaiting(next.peers);
     // A server lost during this pass has its own retry pending: it keeps its delay.
     this.schedule();
+  }
+
+  /** Say which addresses are not open and why, one lost during the pass included, and which are. */
+  private reportWaiting(peers: SubnetSet): void {
+    const failed = this.failures();
+    const open = [...this.open.keys()];
+    const partly = open.length ? `partly open on ${open.join(', ')} (peers: ${describePeers(peers)}), ` : '';
+    // An address already in use is a second process (or a second DROP) holding
+    // it: that will not clear by waiting for a tunnel, so it is an error at once.
+    const inUse = failed.some(f => f.code === 'EADDRINUSE');
+    this.transition(
+      `Private API listener is ${partly}waiting to bind (will keep retrying): ${failed.map(f => `${f.address}: ${f.message}`).join(' | ')}`,
+      inUse ? 'error' : this.levelForDelay(),
+      `${failed.map(f => `${f.address}=${f.code ?? ''}`).join(',')}|${open.join(',')}`
+    );
   }
 
   /** Report a changed peer set to whoever reads the log, and cut off anyone it may have left out. */
@@ -256,9 +290,8 @@ export class PrivateListener {
     }
   }
 
-  /** Bind every address that is not open yet; resolves to why the others could not. Gives up once stopped. */
-  private async bindMissing(): Promise<Error[]> {
-    const failures: Error[] = [];
+  /** Bind every address that is not open yet, recording why the others could not. Gives up once stopped. */
+  private async bindMissing(): Promise<void> {
     for (const host of this.hosts) {
       if (this.stopped) break;
       if (this.open.has(host)) continue;
@@ -275,12 +308,9 @@ export class PrivateListener {
       } catch (err) {
         // `stop()` has dropped the bind errors: nothing may refill them.
         if (this.stopped) break;
-        const failure = asError(err);
-        failures.push(failure);
-        this.bindErrors.set(host, failure);
+        this.bindErrors.set(host, failureOf(err));
       }
     }
-    return failures;
   }
 
   /**
@@ -316,13 +346,13 @@ export class PrivateListener {
   /** Last resort for an evaluation that threw: shut the door and try again later. */
   private failClosed(err: unknown): void {
     try {
-      // Shut, with a retry pending, before the thrown value is read: describing it could throw.
-      this.verdict = closedVerdict('Private listener error');
+      // Reading the thrown value first is safe: `messageOf` cannot throw.
+      const message = messageOf(err);
+      const reason = message === undefined ? 'Private listener error' : `Private listener error: ${message}`;
+      this.setVerdict(closedVerdict(reason));
       this.closeAll();
       this.bindErrors.clear();
       this.schedule();
-      const reason = `Private listener error: ${asError(err).message}`;
-      this.verdict = closedVerdict(reason);
       this.reportClosed(reason);
     } catch {
       // nothing more can be done, and nothing here may reject
@@ -330,19 +360,20 @@ export class PrivateListener {
   }
 
   /** A listener that failed after it opened: drop that one and re-evaluate on the retry timer. */
-  private onServerError(host: string, listener: Listener, err: Error): void {
+  private onServerError(host: string, listener: Listener, err: unknown): void {
     if (this.open.get(host) !== listener) return;
     this.open.delete(host);
     this.closeServer(listener);
     if (this.stopped) return;
-    this.bindErrors.set(host, err);
-    this.log('error', `Private API listener on ${host} failed and was closed (will retry): ${err.message}`);
+    const failure = failureOf(err);
+    this.bindErrors.set(host, failure);
+    // The backoff is left as it is: a server that fails each time it opens must
+    // still reach the cap, and a door that had stayed fully open has already
+    // started it over.
+    this.schedule();
+    this.log('error', `Private API listener on ${host} failed and was closed (will retry): ${failure.message}`);
     // So the reopening is logged even when its message matches the last one.
     this.lastLogged = '';
-    // A new fault: whatever was pending gives way to a retry at the initial delay.
-    this.clearTimer();
-    this.resetBackoff();
-    this.schedule();
   }
 
   private resetBackoff(): void {
@@ -366,8 +397,10 @@ export class PrivateListener {
     const timer = setTimeout(
       () => {
         this.pending = null;
-        // A retry is spent by waiting it out, not by a caller asking again.
-        if (outcome !== 'open') this.delayMs = Math.min(this.delayMs * 2, this.backoff.maxMs);
+        // A door still open when its re-check comes has held, so the backoff starts
+        // over. A retry is spent by waiting it out, not by a caller asking again.
+        if (outcome === 'open') this.resetBackoff();
+        else this.delayMs = Math.min(this.delayMs * 2, this.backoff.maxMs);
         void this.reevaluate();
       },
       outcome === 'open' ? this.recheckMs : this.delayMs
@@ -411,12 +444,16 @@ export class PrivateListener {
   }
 
   /**
-   * Say why the door is shut: at `error` once the delay is at its cap, which is
-   * no longer a tunnel that is merely late.
+   * `error` once the backoff is at its cap: no longer a tunnel that is merely
+   * late. That can include the first failure after a slow start.
    */
+  private levelForDelay(): ListenerLogLevel {
+    return this.delayMs >= this.backoff.maxMs ? 'error' : 'warn';
+  }
+
+  /** Say why the door is shut. */
   private reportClosed(reason: string): void {
-    const level = this.delayMs >= this.backoff.maxMs ? 'error' : 'warn';
-    this.transition(`Private API listener is closed: ${reason}`, level);
+    this.transition(`Private API listener is closed: ${reason}`, this.levelForDelay());
   }
 
   /**
@@ -460,7 +497,27 @@ function asError(err: unknown): Error {
   }
 }
 
-/** The system error code of a failed bind, whether thrown as it is or wrapped with a `cause`. */
-function errorCode(err: Error): string | undefined {
-  return ((err.cause ?? err) as NodeJS.ErrnoException).code;
+/** What a thrown value says, or undefined when that cannot be read; never throws. */
+function messageOf(err: unknown): string | undefined {
+  try {
+    return String(asError(err).message);
+  } catch {
+    return undefined;
+  }
+}
+
+/** The system error code of a failure, whether thrown as it is or wrapped with a `cause`; never throws. */
+function codeOf(err: unknown): string | undefined {
+  try {
+    const error = asError(err);
+    const { code } = (error.cause ?? error) as NodeJS.ErrnoException;
+    return typeof code === 'string' ? code : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Never throws. */
+function failureOf(err: unknown): Failure {
+  return { message: messageOf(err) ?? 'an error that could not be read', code: codeOf(err) };
 }
