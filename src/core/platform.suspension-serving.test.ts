@@ -24,6 +24,7 @@ jest.mock('../api', () => ({
     initialize: jest.fn().mockResolvedValue(undefined),
     start: jest.fn().mockResolvedValue(undefined),
     stop: jest.fn().mockResolvedValue(undefined),
+    reevaluate: jest.fn().mockResolvedValue(undefined),
   })),
   ApiServer: jest.fn(),
 }));
@@ -548,6 +549,7 @@ describe('app suspension (platform, Item 3: serving)', () => {
           atListen = keyNames();
         },
         stop: async () => undefined,
+        reevaluate: async () => undefined,
       }));
       platform = makePlatform({ enableApi: true });
 

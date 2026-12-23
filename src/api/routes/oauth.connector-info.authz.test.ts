@@ -108,7 +108,7 @@ describe('GET /oauth/connector-info (DROP-131 Item 4)', () => {
 
     server = new ApiServer({
       port: PORT,
-      hosts: ['127.0.0.1'],
+      listen: { role: 'standalone', hosts: ['127.0.0.1'] },
       enableAuth: true,
       credentialsPath,
     });

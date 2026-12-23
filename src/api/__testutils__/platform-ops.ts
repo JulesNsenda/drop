@@ -23,8 +23,10 @@ import type {
   AttachServiceResult,
   DetachServiceResult,
   RedeployStart,
+  NodeStatus,
 } from '../platform-ops';
 import type { AccessGateVerdict } from '../../managers/guardrail/access-gate';
+import { notApplicableStatus } from '../private-listener';
 
 export function makePlatformOpsStub(overrides?: Partial<PlatformOps>): PlatformOps {
   return {
@@ -37,6 +39,11 @@ export function makePlatformOpsStub(overrides?: Partial<PlatformOps>): PlatformO
     quiesce: jest.fn().mockResolvedValue({ drained: true, until: 0 }),
     resumeFromQuiesce: jest.fn(),
     isQuiesced: jest.fn().mockReturnValue(false),
+    nodeStatus: jest.fn().mockReturnValue({
+      role: 'standalone',
+      roleKnown: true,
+      privateListener: notApplicableStatus(),
+    } satisfies NodeStatus),
     attachService: jest.fn().mockResolvedValue({
       attached: true,
       envVarNames: [],

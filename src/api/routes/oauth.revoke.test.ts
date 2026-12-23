@@ -136,7 +136,7 @@ describe('POST /oauth/revoke (RFC 7009, DROP-131)', () => {
 
     server = new ApiServer({
       port: PORT,
-      hosts: ['127.0.0.1'],
+      listen: { role: 'standalone', hosts: ['127.0.0.1'] },
       enableAuth: true,
       credentialsPath,
     });
