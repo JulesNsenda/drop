@@ -400,6 +400,33 @@ describe('DELETE /api/v1/apps/:name — group-aware (M4)', () => {
     expect(removeGroup).not.toHaveBeenCalled();
   });
 
+  it('hands ?keepData=true on to the group delete', async () => {
+    setPlatformOps(makeOps({ removeGroup }));
+
+    const res = await hono.request('/api/v1/apps/grp?keepData=true', {
+      method: 'DELETE',
+      headers: authHeader(ownerToken),
+    });
+
+    expect(res.status).toBe(200);
+    expect(removeGroup).toHaveBeenCalledWith('grp', { keepData: true });
+  });
+
+  it("tears the container down through the platform when its last app is deleted", async () => {
+    // What the teardown removes is covered end to end (apps.delete.reserved-names).
+    const teardownApp = jest.fn().mockResolvedValue(undefined);
+    setPlatformOps(makeOps({ removeGroup, teardownApp }));
+    const sm = getStateManager();
+    await sm.registerApp('grp-repo', path.join(tempDir, 'webapps', 'grp-repo'));
+    await sm.updateApp('grp-repo', { userId: ownerId, group: 'grp', isGroupContainer: true });
+
+    for (const name of ['grp-backend', 'grp-frontend']) {
+      await hono.request(`/api/v1/apps/${name}`, { method: 'DELETE', headers: authHeader(ownerToken) });
+    }
+
+    expect(teardownApp.mock.calls).toEqual([['grp-repo', { keepData: false }]]);
+  });
+
   it('removes the group container folder when the deleted app was the LAST remaining child', async () => {
     setPlatformOps(makeOps({ removeGroup }));
     // `fs/promises` is a built-in ESM namespace here — its properties aren't
@@ -496,15 +523,16 @@ describe('DELETE /api/v1/apps/:name — group-aware (M4)', () => {
       expect(names).toEqual(['grp-backend', 'grp-frontend']);
     });
 
-    it('deleting the LAST real child also removes the container state entry', async () => {
-      setPlatformOps(makeOps({ removeGroup }));
+    it('deleting the LAST real child also tears down the container', async () => {
+      const teardownApp = jest.fn().mockResolvedValue(undefined);
+      setPlatformOps(makeOps({ removeGroup, teardownApp }));
 
       await hono.request('/api/v1/apps/grp-backend', {
         method: 'DELETE',
         headers: authHeader(ownerToken),
       });
       // Container survives while a sibling remains.
-      expect(getStateManager().getApp('grp-repo')).toBeDefined();
+      expect(teardownApp).not.toHaveBeenCalled();
 
       const res = await hono.request('/api/v1/apps/grp-frontend', {
         method: 'DELETE',
@@ -512,7 +540,7 @@ describe('DELETE /api/v1/apps/:name — group-aware (M4)', () => {
       });
 
       expect(res.status).toBe(200);
-      expect(getStateManager().getApp('grp-repo')).toBeUndefined();
+      expect(teardownApp).toHaveBeenCalledWith('grp-repo', { keepData: false });
     });
 
     // IDOR guards: group tags are tenant-influenced (drop.yaml group:/name:),
@@ -534,7 +562,8 @@ describe('DELETE /api/v1/apps/:name — group-aware (M4)', () => {
     });
 
     it("last-child delete does NOT cascade into another user's colliding container", async () => {
-      setPlatformOps(makeOps({ removeGroup }));
+      const teardownApp = jest.fn().mockResolvedValue(undefined);
+      setPlatformOps(makeOps({ removeGroup, teardownApp }));
       const victim = await createUser({ username: 'victim-owner2', role: 'user', credential: { password: 'password123' } });
       const sm = getStateManager();
       await sm.updateApp('grp-repo', { userId: victim.id });
@@ -551,6 +580,7 @@ describe('DELETE /api/v1/apps/:name — group-aware (M4)', () => {
       // The requester's own children are gone, but the foreign container survives.
       expect(res.status).toBe(200);
       expect(getStateManager().getApp('grp-repo')).toBeDefined();
+      expect(teardownApp).not.toHaveBeenCalled();
     });
   });
 });

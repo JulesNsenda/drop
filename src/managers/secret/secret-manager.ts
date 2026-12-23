@@ -269,18 +269,8 @@ export class SecretManager {
    */
   async delete(appName: string, key: string): Promise<boolean> {
     this.ensureInitialized();
-
-    const appSecrets = this.store!.secrets[appName];
-    if (!appSecrets || !appSecrets[key]) return false;
-
-    delete appSecrets[key];
-
-    // Clean up empty app entries
-    if (Object.keys(appSecrets).length === 0) {
-      delete this.store!.secrets[appName];
-    }
-
-    await this.saveStore(this.store!);
+    if (!this.store!.secrets[appName]?.[key]) return false;
+    await this.removeSecrets(appName, [key]);
     return true;
   }
 
@@ -289,12 +279,33 @@ export class SecretManager {
    */
   async deleteAll(appName: string): Promise<boolean> {
     this.ensureInitialized();
-
-    if (!this.store!.secrets[appName]) return false;
-
-    delete this.store!.secrets[appName];
-    await this.saveStore(this.store!);
+    const appSecrets = this.store!.secrets[appName];
+    if (!appSecrets) return false;
+    await this.removeSecrets(appName, Object.keys(appSecrets));
     return true;
+  }
+
+  /**
+   * Remove these secrets: the file first, then memory, in one step of the write
+   * chain. A failed write throws and changes nothing. Only the values held when
+   * this was called are removed, so one set during the write stays.
+   */
+  private removeSecrets(appName: string, keys: string[]): Promise<void> {
+    const doomed = keys.map((key) => [key, this.store!.secrets[appName][key]] as const);
+    const without = (all: SecretStore['secrets']): SecretStore['secrets'] => {
+      const kept = { ...all[appName] };
+      for (const [key, value] of doomed) if (kept[key] === value) delete kept[key];
+      const next = { ...all, [appName]: kept };
+      if (Object.keys(kept).length === 0) delete next[appName];
+      return next;
+    };
+    const run = this.writeChain.then(async () => {
+      const next = { ...this.store!, secrets: without(this.store!.secrets) };
+      await writeJsonAtomic(this.config.storePath, next, { mode: 0o600 });
+      this.store!.secrets = without(this.store!.secrets);
+    });
+    this.writeChain = run.catch(() => undefined);
+    return run;
   }
 
   /**

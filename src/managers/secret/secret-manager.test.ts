@@ -45,6 +45,71 @@ describe('SecretManager', () => {
     expect(onDisk.list('myapp')).toHaveLength(12);
   });
 
+  it('keeps an app\'s secrets when deleteAll cannot save, so a retry still removes them', async () => {
+    await sm.set('myapp', 'KEY', 'value');
+    const spy = jest.spyOn(atomicWrite, 'writeJsonAtomic').mockRejectedValueOnce(new Error('disk full'));
+
+    await expect(sm.deleteAll('myapp')).rejects.toThrow('disk full');
+    expect(sm.list('myapp')).toEqual(['KEY']);
+
+    expect(await sm.deleteAll('myapp')).toBe(true);
+    spy.mockRestore();
+    const onDisk = new SecretManager({ storePath, masterKey: 'test-master-key' });
+    await onDisk.initialize();
+    expect(onDisk.list('myapp')).toEqual([]);
+  });
+
+  const reread = async () => {
+    const other = new SecretManager({ storePath, masterKey: 'test-master-key' });
+    await other.initialize();
+    return other;
+  };
+
+  /** The next write saves what it was given, but only after a pause. */
+  function slowNextWrite(): void {
+    const real = atomicWrite.writeJsonAtomic;
+    jest.spyOn(atomicWrite, 'writeJsonAtomic').mockImplementationOnce(async (file, data, options) => {
+      const copy = JSON.parse(JSON.stringify(data));
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      return real(file, copy, options);
+    });
+  }
+
+  it('keeps a secret whose removal cannot be saved', async () => {
+    await sm.set('myapp', 'KEY', 'value');
+    jest.spyOn(atomicWrite, 'writeJsonAtomic').mockRejectedValueOnce(new Error('disk full'));
+
+    await expect(sm.delete('myapp', 'KEY')).rejects.toThrow('disk full');
+
+    expect(sm.get('myapp', 'KEY')).toBe('value');
+  });
+
+  it.each<[string, () => Promise<boolean>]>([
+    ['delete', () => sm.delete('myapp', 'KEY')],
+    ['deleteAll', () => sm.deleteAll('myapp')],
+  ])('keeps a value set while %s is being saved', async (_case, remove) => {
+    await sm.set('myapp', 'KEY', 'old');
+    slowNextWrite();
+
+    const removing = remove();
+    await new Promise((resolve) => setImmediate(resolve));
+    await Promise.all([removing, sm.set('myapp', 'KEY', 'new'), sm.set('myapp', 'OTHER', 'x')]);
+
+    expect(sm.get('myapp', 'KEY')).toBe('new');
+    const disk = await reread();
+    expect(disk.get('myapp', 'KEY')).toBe('new');
+    expect(disk.get('myapp', 'OTHER')).toBe('x');
+  });
+
+  it('removes a secret whose set is still being saved when deleteAll is called', async () => {
+    slowNextWrite();
+
+    const setting = sm.set('myapp', 'KEY', 'value');
+    await Promise.all([setting, sm.deleteAll('myapp')]);
+
+    expect((await reread()).list('myapp')).toEqual([]);
+  });
+
   it('should set and get a secret', async () => {
     await sm.set('myapp', 'DATABASE_URL', 'postgres://localhost/mydb');
     const value = sm.get('myapp', 'DATABASE_URL');

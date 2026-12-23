@@ -819,6 +819,8 @@ export class GitDeployService {
       // tree. (A first deploy is exempt above: it also runs in the CLI, which
       // never loads the store.)
       this.assertNotSuspended(appName);
+      // Likewise a delete: the folder of an app no longer on record is not written.
+      if (!getStateManager().getApp(appName)) throw new Error(`Application '${appName}' not found`);
       const landed = await landTracked({
         cloneDir,
         appDir: destPath,

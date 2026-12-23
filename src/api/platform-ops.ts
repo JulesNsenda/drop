@@ -426,9 +426,18 @@ export interface PlatformOps {
    * then remove the group's container folder so deleted children don't
    * regenerate on the watcher's next scan. Per-child failures are isolated
    * (one bad child doesn't abort the rest). Resolves with the names of the
-   * children that were successfully removed.
+   * children that were successfully removed. `keepData` keeps each app's
+   * database, Redis, appdata and bucket, as on a single app's delete. Every app
+   * of the group is held for the length of the teardown; rejects with
+   * AppInProgressError, before anything is removed, when one is busy.
    */
-  removeGroup(groupName: string): Promise<{ removed: string[] }>;
+  removeGroup(groupName: string, opts?: { keepData?: boolean }): Promise<{ removed: string[] }>;
+
+  /**
+   * The platform's own teardown of one app, for a group container that goes
+   * with its last app. The caller holds it (`tryReserveApp`).
+   */
+  teardownApp(appName: string, opts?: { keepData?: boolean }): Promise<void>;
 
   /**
    * Remove the name-keyed artifacts a deleted app leaves outside its own

@@ -284,6 +284,18 @@ describe('destroying a bucket needs an interactive session and a confirmation (#
       expect(removeGroup).toHaveBeenCalledWith('mono');
     });
 
+    it('needs nothing extra for a group delete with keepData, which keeps the buckets', async () => {
+      const sm = getStateManager();
+      const owner = (await sm.getApp('site'))!.userId;
+      await sm.registerApp('mono-web', path.join(tempDir, 'mono-web'));
+      await sm.updateApp('mono-web', { userId: owner, group: 'mono' });
+      const removeGroup = jest.fn().mockResolvedValue({ removed: ['mono-web'] });
+      ops({ removeGroup, objectStorageDeleteRisk: jest.fn().mockResolvedValue('bucket') });
+
+      expect((await del('/api/v1/apps/mono?keepData=true', { 'X-API-Key': ownerApiKey })).status).toBe(200);
+      expect(removeGroup).toHaveBeenCalledWith('mono', { keepData: true });
+    });
+
     it('refuses the CLI\'s own key for a bucket-destroying group delete too', async () => {
       const sm = getStateManager();
       const owner = (await sm.getApp('site'))!.userId;

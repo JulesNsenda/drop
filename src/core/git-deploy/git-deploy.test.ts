@@ -887,6 +887,26 @@ describe('GitDeployService', () => {
         expect(cloned).toBe(false);
       });
 
+      it('does not write the folder of an app removed while the clone ran', async () => {
+        const appName = 'gone-during-clone';
+        await service.deploy({ repoUrl: `https://github.com/user/${appName}`, branch: 'main' });
+        let release!: () => void;
+        mockCloneGate = new Promise<void>((r) => {
+          release = r;
+        });
+
+        const run = service.redeploy(appName);
+        const outcome = expect(run).rejects.toThrow(`Application '${appName}' not found`);
+        await new Promise((r) => setTimeout(r, 50));
+        await getStateManager().removeApp(appName);
+        await fs.rm(appDir(appName), { recursive: true });
+        release();
+        mockCloneGate = null;
+
+        await outcome;
+        expect(await exists(appDir(appName))).toBe(false);
+      });
+
       it('serialises two redeploys of one app: their clone-and-land never overlap, and isCloning holds until the last ends', async () => {
         const appName = 'land-serial';
         await service.deploy({ repoUrl: `https://github.com/user/${appName}`, branch: 'main' });

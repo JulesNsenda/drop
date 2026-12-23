@@ -861,19 +861,31 @@ apps.delete('/:name', async c => {
       );
     }
 
-    // A group delete destroys every child's bucket too (keepData is not
-    // offered here), so it needs the same confirmation as a single app.
-    for (const child of groupChildren) {
-      const risk = await ops.objectStorageDeleteRisk(child.name);
-      if (risk === 'unknown') return objectStorageUnreadable(c);
-      if (risk === 'bucket') {
-        const refusal = bucketDestructionRefusal(c, auth, name, `Deleting group '${groupName}'`);
-        if (refusal) return refusal;
-        break;
+    // A group delete destroys every child's bucket too, so it needs the same
+    // confirmation as a single app; `keepData` keeps them, as it does there.
+    const keepGroupData = c.req.query('keepData') === 'true';
+    if (!keepGroupData) {
+      for (const child of groupChildren) {
+        const risk = await ops.objectStorageDeleteRisk(child.name);
+        if (risk === 'unknown') return objectStorageUnreadable(c);
+        if (risk === 'bucket') {
+          const refusal = bucketDestructionRefusal(c, auth, name, `Deleting group '${groupName}'`);
+          if (refusal) return refusal;
+          break;
+        }
       }
     }
 
-    const { removed } = await ops.removeGroup(groupName);
+    let removed: string[];
+    try {
+      ({ removed } = keepGroupData
+        ? await ops.removeGroup(groupName, { keepData: true })
+        : await ops.removeGroup(groupName));
+    } catch (err) {
+      // An app of the group was claimed since the check above; nothing was removed.
+      if (err instanceof AppInProgressError) return c.json(error(ErrorCodes.CONFLICT, err.message), 409);
+      throw err;
+    }
 
     await logActivityFor(auth, {
       action: 'delete',
@@ -1097,24 +1109,28 @@ apps.delete('/:name', async c => {
         // Only containers the requester may access: group tags are
         // tenant-influenced, so a child delete must not cascade into another
         // user's colliding container entry/folder.
+        // A container that is busy is left in place, with its folder.
+        const ops = getPlatformOps();
+        let containerLeft = false;
         for (const container of groupApps.filter(a => a.isGroupContainer && canAccess(auth, a))) {
+          const release = ops?.tryReserveApp(container.name);
+          if (release === null) {
+            console.warn(`[apps.delete] container '${container.name}' is busy and was left in place`);
+            containerLeft = true;
+            continue;
+          }
           try {
-            await stateManager.removeApp(container.name);
-            if (container.path) {
-              await fs.rm(container.path, { recursive: true, force: true });
-            }
-            // The container is detected and built before expansion, so it can
-            // have deploy details of its own — and its log directory. This
-            // cascade never went through purgeAppArtifacts, so those details
-            // kept live name-keyed log offsets with no retention stamp, which
-            // also put them outside the serve-time guard.
-            await getPlatformOps()?.purgeAppArtifacts(container.name, { keepData });
-          } catch {
-            // Container entry/folder may already be gone
+            await ops?.teardownApp(container.name, { keepData });
+          } catch (err) {
+            console.warn(`[apps.delete] teardown of container '${container.name}' failed:`, err);
+          } finally {
+            release?.();
           }
         }
         try {
-          await fs.rm(path.join(getAppsDirectory(), app.group), { recursive: true, force: true });
+          if (!containerLeft) {
+            await fs.rm(path.join(getAppsDirectory(), app.group), { recursive: true, force: true });
+          }
         } catch {
           // Container folder may already be gone
         }

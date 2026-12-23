@@ -47,6 +47,7 @@ import {
 import {
   AppStateManager,
   AppStatus,
+  AppState,
   getStateManager,
   resetStateManager,
 } from '../managers/app/state-manager';
@@ -2710,7 +2711,8 @@ backup:
       promoteApp: (name) => this.promoteApp(name),
       rollbackApp: (name) => this.rollbackApp(name),
       describeRollback: (name) => this.describeRollback(name),
-      removeGroup: (name) => this.removeGroup(name),
+      removeGroup: (name, opts) => this.removeGroup(name, opts),
+      teardownApp: (name, opts) => this.teardownApp(name, opts),
       purgeAppArtifacts: (name, opts) => this.purgeAppArtifacts(name, opts),
       attachService: (name, serviceId) => this.attachService(name, serviceId),
       detachService: (name, serviceId) => this.detachService(name, serviceId),
@@ -11995,16 +11997,42 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
    * doesn't abort teardown of the rest. Exposed to the API via the
    * platform-ops seam (`removeGroup`).
    */
-  async removeGroup(groupName: string): Promise<{ removed: string[] }> {
+  async removeGroup(
+    groupName: string,
+    opts: { keepData?: boolean } = {}
+  ): Promise<{ removed: string[] }> {
     // The container's own state entry carries the group tag too (expandMonorepo
     // marks it) — it is torn down separately below, not as a child.
     const groupApps = this.stateManager?.getAllApps().filter((a) => a.group === groupName) ?? [];
     const children = groupApps.filter((a) => !a.isGroupContainer);
     const removed: string[] = [];
 
+    // Every app of the group is held before anything is removed.
+    const holds: Array<() => void> = [];
+    try {
+      for (const app of groupApps) {
+        const release = this.tryReserveApp(app.name);
+        if (!release) throw new AppInProgressError(app.name);
+        holds.push(release);
+      }
+      await this.removeHeldGroup(groupName, groupApps, children, removed, opts);
+    } finally {
+      holds.forEach((release) => release());
+    }
+    return { removed };
+  }
+
+  /** The teardown of `removeGroup`, with every app of the group already held. */
+  private async removeHeldGroup(
+    groupName: string,
+    groupApps: AppState[],
+    children: AppState[],
+    removed: string[],
+    opts: { keepData?: boolean }
+  ): Promise<void> {
     for (const child of children) {
       try {
-        await this.teardownApp(child.name);
+        await this.teardownApp(child.name, opts);
         removed.push(child.name);
       } catch (err) {
         this.logger.error(
@@ -12022,7 +12050,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     // and the name-derived rm below would miss it.
     for (const container of groupApps.filter((a) => a.isGroupContainer)) {
       try {
-        await this.teardownApp(container.name);
+        await this.teardownApp(container.name, opts);
       } catch (err) {
         this.logger.error(
           `Failed to tear down container '${container.name}' of group '${groupName}'`,
@@ -12077,8 +12105,6 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
         this.logger.warn(`Failed to remove group container folder for '${groupName}'`, 'MONOREPO', err);
       }
     }
-
-    return { removed };
   }
 
   /**

@@ -35,6 +35,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A monorepo group delete honours `keepData`,** and answers 409 while one of its apps is
+  busy.
+- **Deletes handle secrets and group containers more reliably.**
 - **A redeploy no longer takes away an app's database when its owner is at the limit.**
   With `DROP_MAX_DBS_PER_USER` reached, an app that already had a database was
   started without its `DATABASE_URL`, and could crash. The limit now applies only
