@@ -2,12 +2,26 @@
  * Node role resolution and the worker environment checks (multi-node M1).
  */
 import { N2_INTERFACES, iface } from './__testutils__/network-interfaces';
+import type { InterfaceMap } from './node-interface';
 import { resolveNodeRole, splitApiHosts, workerEnvViolations } from './node-role';
 
-type Input = Parameters<typeof workerEnvViolations>[0];
+/** The knobs a case turns, flat; `input()` puts them into the identity and host split the function takes. */
+interface Knobs {
+  roleKnown: boolean;
+  rawRole?: string;
+  isolation: 'none' | 'docker';
+  enableApiAuth: boolean;
+  allowSignup: boolean;
+  privateHosts: string[];
+  wildcardListed: boolean;
+  apiHostsDefaulted?: boolean;
+  nodeInterface: string;
+  reservedSubnets: readonly string[];
+  interfaces: InterfaceMap;
+}
 
-function input(overrides?: Partial<Input>): Input {
-  return {
+function input(overrides?: Partial<Knobs>): Parameters<typeof workerEnvViolations>[0] {
+  const knobs: Knobs = {
     roleKnown: true,
     isolation: 'docker',
     enableApiAuth: true,
@@ -18,6 +32,12 @@ function input(overrides?: Partial<Input>): Input {
     reservedSubnets: [],
     interfaces: N2_INTERFACES,
     ...overrides,
+  };
+  const { roleKnown, rawRole, apiHostsDefaulted, nodeInterface, privateHosts, wildcardListed, ...rest } = knobs;
+  return {
+    identity: { role: 'worker', roleKnown, rawRole, apiHostsDefaulted: apiHostsDefaulted ?? false, nodeInterface },
+    hosts: splitApiHosts('worker', ['127.0.0.1', ...privateHosts, ...(wildcardListed ? ['0.0.0.0'] : [])]),
+    ...rest,
   };
 }
 
@@ -146,6 +166,12 @@ describe('workerEnvViolations', () => {
     expect(v).toHaveLength(1);
     expect(v[0]).toMatch(/DROP_ROLE='wroker'/);
     expect(v[0]).toMatch(/DROP_ROLE=worker/);
+  });
+
+  it('tells an operator going back to standalone to bind loopback only', () => {
+    const [message] = workerEnvViolations(input({ roleKnown: false, rawRole: 'wroker' }));
+    expect(message).toMatch(/^DROP_ROLE='wroker' is not 'standalone' or 'worker'/);
+    expect(message).toMatch(/unset DROP_ROLE AND set DROP_API_HOST=127\.0\.0\.1/);
   });
 
   it('flags a node that is not on docker isolation', () => {

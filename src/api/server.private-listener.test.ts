@@ -10,9 +10,16 @@
  */
 import * as net from 'net';
 import * as os from 'os';
+import { serve } from '@hono/node-server';
+import { gateVerdict } from './__testutils__/gate-verdict';
 import { ApiServer, type ApiPrivateListenerConfig } from './server';
-import { notApplicableStatus } from './private-listener';
 import { freePort } from '../utils/__testutils__/free-port';
+
+// The real `serve`, watched: the error-event test needs the server object behind the private door.
+jest.mock('@hono/node-server', () => {
+  const actual = jest.requireActual('@hono/node-server');
+  return { ...actual, serve: jest.fn(actual.serve) };
+});
 
 /** Chosen synchronously, so the `it`/`it.skip` split is visible in the report. */
 function pickStandIn(): string | null {
@@ -25,6 +32,8 @@ function pickStandIn(): string | null {
 const STAND_IN = pickStandIn();
 const itNet = STAND_IN ? it : it.skip;
 const privateHost = STAND_IN ?? '::1';
+/** Subnets holding whatever source address a test connects from. */
+const LOOPBACK_PEERS = ['127.0.0.0/8', '::1/128'];
 
 describe('ApiServer private listener', () => {
   let server: ApiServer | undefined;
@@ -53,9 +62,10 @@ describe('ApiServer private listener', () => {
     }
   }
 
+  /** A worker whose gate reports `violations()` and admits any loopback peer, unless `privateListener.gate` says otherwise. */
   function workerServer(
     port: number,
-    gate: () => string[],
+    violations: () => string[],
     privateListener?: Partial<ApiPrivateListenerConfig>,
     host = privateHost
   ): ApiServer {
@@ -66,8 +76,7 @@ describe('ApiServer private listener', () => {
         loopbackHosts: ['127.0.0.1'],
         privateListener: {
           hosts: [host],
-          gate,
-          acceptPeer: () => true,
+          gate: () => gateVerdict(violations(), LOOPBACK_PEERS),
           backoff: { initialMs: 20, maxMs: 40 },
           recheckMs: 40,
           log: (level, message) => logs.push([level, message]),
@@ -86,21 +95,20 @@ describe('ApiServer private listener', () => {
     }
   }
 
-  const NO_LISTENER = notApplicableStatus();
-
   it('a standalone node has no private listener', async () => {
     const port = await freePort('127.0.0.1');
     server = new ApiServer({ port, listen: { role: 'standalone', hosts: ['127.0.0.1'] }, enableAuth: false });
     await server.start();
 
-    expect(server.getPrivateListenerStatus()).toEqual(NO_LISTENER);
+    expect(server.getPrivateListenerStatus()).toBeNull();
+    expect(server.getRefusalCounts()).toEqual({});
     await expect(server.reevaluate()).resolves.toBeUndefined();
     expect(server.listenAddresses()).toHaveLength(1);
   });
 
   it('listens on the default address list when given no listen config', async () => {
     server = new ApiServer({ port: 0, enableAuth: false });
-    expect(server.getPrivateListenerStatus()).toEqual(NO_LISTENER);
+    expect(server.getPrivateListenerStatus()).toBeNull();
   });
 
   it('refuses to start a worker whose loopbackHosts holds an address that is not loopback', async () => {
@@ -110,7 +118,7 @@ describe('ApiServer private listener', () => {
       listen: {
         role: 'worker',
         loopbackHosts: ['127.0.0.1', '10.99.0.2'],
-        privateListener: { hosts: [], gate: () => [], acceptPeer: () => true },
+        privateListener: { hosts: [], gate: () => gateVerdict() },
       },
       enableAuth: false,
     });
@@ -122,7 +130,7 @@ describe('ApiServer private listener', () => {
   it('refuses to start a worker with no loopback address', async () => {
     server = new ApiServer({
       port: 0,
-      listen: { role: 'worker', loopbackHosts: [], privateListener: { hosts: [], gate: () => [], acceptPeer: () => true } },
+      listen: { role: 'worker', loopbackHosts: [], privateListener: { hosts: [], gate: () => gateVerdict() } },
       enableAuth: false,
     });
     await expect(server.start()).rejects.toThrow(/no address to listen on/);
@@ -135,7 +143,7 @@ describe('ApiServer private listener', () => {
     await expect(server.start()).resolves.toBeUndefined();
 
     expect(gate).not.toHaveBeenCalled();
-    expect(server.getPrivateListenerStatus().state).toBe('closed');
+    expect(server.getPrivateListenerStatus()!.state).toBe('closed');
     expect(await reachable('127.0.0.1', port)).toBe(true);
     expect(await reachable(privateHost, port)).toBe(false);
 
@@ -152,7 +160,7 @@ describe('ApiServer private listener', () => {
     await expect(server.reevaluate()).resolves.toBeUndefined();
 
     expect(gate).not.toHaveBeenCalled();
-    expect(server.getPrivateListenerStatus().state).toBe('closed');
+    expect(server.getPrivateListenerStatus()!.state).toBe('closed');
   });
 
   itNet('stays closed while the gate has violations: start resolves and loopback serves', async () => {
@@ -164,8 +172,7 @@ describe('ApiServer private listener', () => {
     expect(server.getPrivateListenerStatus()).toMatchObject({
       state: 'closed',
       addresses: [],
-      configured: [privateHost],
-      violations: ['not on wg0'],
+      lastCheck: { violations: ['not on wg0'] },
     });
     expect(await reachable('127.0.0.1', port)).toBe(true);
     expect(await reachable(privateHost, port)).toBe(false);
@@ -181,14 +188,14 @@ describe('ApiServer private listener', () => {
 
     violations = [];
     await server.reevaluate();
-    expect(server.getPrivateListenerStatus()).toMatchObject({ state: 'open', addresses: [privateHost], violations: [] });
+    expect(server.getPrivateListenerStatus()).toMatchObject({ state: 'open', addresses: [privateHost], lastCheck: { violations: [] } });
     expect(await reachable(privateHost, port)).toBe(true);
     // The loopback listener is not disturbed.
     expect(await reachable('127.0.0.1', port)).toBe(true);
 
     violations = ['an app has an access gate'];
     await server.reevaluate();
-    expect(server.getPrivateListenerStatus().state).toBe('closed');
+    expect(server.getPrivateListenerStatus()!.state).toBe('closed');
     expect(await reachable(privateHost, port)).toBe(false);
     expect(await reachable('127.0.0.1', port)).toBe(true);
   });
@@ -199,7 +206,7 @@ describe('ApiServer private listener', () => {
     server = workerServer(port, () => violations);
     await server.start();
     await server.reevaluate();
-    expect(server.getPrivateListenerStatus().state).toBe('open');
+    expect(server.getPrivateListenerStatus()!.state).toBe('open');
 
     // A raw connection through the private door holding a half-sent request:
     // an ACTIVE connection, which `close()` alone (unlike an idle keep-alive
@@ -227,10 +234,10 @@ describe('ApiServer private listener', () => {
     server = workerServer(port, () => violations);
     await server.start();
     await server.reevaluate();
-    expect(server.getPrivateListenerStatus().state).toBe('closed');
+    expect(server.getPrivateListenerStatus()!.state).toBe('closed');
 
     violations = [];
-    await until(() => server!.getPrivateListenerStatus().state === 'open');
+    await until(() => server!.getPrivateListenerStatus()!.state === 'open');
     expect(await reachable(privateHost, port)).toBe(true);
   });
 
@@ -240,10 +247,10 @@ describe('ApiServer private listener', () => {
     server = workerServer(port, () => violations);
     await server.start();
     await server.reevaluate();
-    expect(server.getPrivateListenerStatus().state).toBe('open');
+    expect(server.getPrivateListenerStatus()!.state).toBe('open');
 
     violations = ['an app has an access gate'];
-    await until(() => server!.getPrivateListenerStatus().state === 'closed');
+    await until(() => server!.getPrivateListenerStatus()!.state === 'closed');
     expect(await reachable(privateHost, port)).toBe(false);
   });
 
@@ -254,14 +261,15 @@ describe('ApiServer private listener', () => {
     await expect(server.start()).resolves.toBeUndefined();
     await expect(server.reevaluate()).resolves.toBeUndefined();
 
-    const status = server.getPrivateListenerStatus();
-    expect(status).toMatchObject({ state: 'binding', addresses: [], configured: ['192.0.2.1'], violations: [] });
+    const status = server.getPrivateListenerStatus()!;
+    expect(status).toMatchObject({ state: 'binding', addresses: [], lastCheck: { violations: [] } });
     expect(status.bindErrors).toHaveLength(1);
-    expect(status.bindErrors[0]).toMatch(/could not listen on 192\.0\.2\.1/);
+    expect(status.bindErrors[0].address).toBe('192.0.2.1');
+    expect(status.bindErrors[0].error).toMatch(/could not listen on 192\.0\.2\.1/);
     expect(await reachable('127.0.0.1', port)).toBe(true);
 
     await server.stop();
-    expect(server.getPrivateListenerStatus().state).toBe('closed');
+    expect(server.getPrivateListenerStatus()!.state).toBe('closed');
   });
 
   itNet('opens late, and logs an address held by another process at error', async () => {
@@ -273,12 +281,12 @@ describe('ApiServer private listener', () => {
       server = workerServer(port, () => []);
       await server.start();
       await server.reevaluate();
-      expect(server.getPrivateListenerStatus().state).toBe('binding');
-      expect(server.getPrivateListenerStatus().bindErrors[0]).toMatch(/EADDRINUSE/);
+      expect(server.getPrivateListenerStatus()!.state).toBe('binding');
+      expect(server.getPrivateListenerStatus()!.bindErrors[0].error).toMatch(/EADDRINUSE/);
       expect(logs.find(([, m]) => /waiting to bind/.test(m))![0]).toBe('error');
 
       await new Promise<void>(resolve => squatter.close(() => resolve()));
-      await until(() => server!.getPrivateListenerStatus().state === 'open');
+      await until(() => server!.getPrivateListenerStatus()!.state === 'open');
       expect(await reachable(privateHost, port)).toBe(true);
     } finally {
       if (squatter.listening) await new Promise<void>(resolve => squatter.close(() => resolve()));
@@ -287,17 +295,18 @@ describe('ApiServer private listener', () => {
 
   itNet('an error event on the open private server closes it and the retry reopens it', async () => {
     const port = await freePort('127.0.0.1');
-    let bound: net.Server | undefined;
-    server = workerServer(port, () => [], { onBound: (_host, privateServer) => (bound = privateServer) });
+    server = workerServer(port, () => []);
     await server.start();
+    (serve as jest.Mock).mockClear();
     await server.reevaluate();
-    expect(server.getPrivateListenerStatus().state).toBe('open');
+    expect(server.getPrivateListenerStatus()!.state).toBe('open');
+    const bound = (serve as jest.Mock).mock.results[0].value as net.Server;
 
-    expect(() => bound!.emit('error', new Error('read ECONNRESET'))).not.toThrow();
-    expect(server.getPrivateListenerStatus().state).toBe('binding');
+    expect(() => bound.emit('error', new Error('read ECONNRESET'))).not.toThrow();
+    expect(server.getPrivateListenerStatus()!.state).toBe('binding');
     expect(logs.some(([level, m]) => level === 'error' && /ECONNRESET/.test(m))).toBe(true);
 
-    await until(() => server!.getPrivateListenerStatus().state === 'open');
+    await until(() => server!.getPrivateListenerStatus()!.state === 'open');
     expect(await reachable(privateHost, port)).toBe(true);
   });
 
@@ -310,12 +319,20 @@ describe('ApiServer private listener', () => {
       server = workerServer(port, gate);
       await expect(server.start()).rejects.toThrow(/could not listen on 127\.0\.0\.1/);
 
-      // start()'s catch stopped it: a later pass binds nothing.
       await server.reevaluate();
       expect(gate).not.toHaveBeenCalled();
-      expect(server.getPrivateListenerStatus().state).toBe('closed');
-    } finally {
+      expect(server.getPrivateListenerStatus()!.state).toBe('closed');
+
+      // The failed start was final: one that now succeeds still never opens the private door.
       await new Promise<void>(resolve => squatter.close(() => resolve()));
+      await server.start();
+      await server.reevaluate();
+      expect(await reachable('127.0.0.1', port)).toBe(true);
+      expect(await reachable(privateHost, port)).toBe(false);
+      expect(gate).not.toHaveBeenCalled();
+      expect(server.getPrivateListenerStatus()!.state).toBe('closed');
+    } finally {
+      if (squatter.listening) await new Promise<void>(resolve => squatter.close(() => resolve()));
     }
   });
 
@@ -325,7 +342,7 @@ describe('ApiServer private listener', () => {
       server = workerServer(port, () => []);
       await server.start();
       await server.reevaluate();
-      expect(server.getPrivateListenerStatus().state).toBe('open');
+      expect(server.getPrivateListenerStatus()!.state).toBe('open');
       return port;
     }
 
@@ -427,15 +444,23 @@ describe('ApiServer private listener', () => {
   });
 
   describe('which peers may stay connected', () => {
-    itNet('destroys a connection from a peer acceptPeer refuses, before any request is read', async () => {
+    const OTHER_PEERS = ['10.99.0.0/24'];
+
+    /** A worker whose gate admits `peers()`, read on every pass. */
+    async function openWith(peers: () => string[], recheckMs = 60_000): Promise<number> {
       const port = await freePort('127.0.0.1');
-      const acceptPeer = jest.fn(() => false);
-      server = workerServer(port, () => [], { acceptPeer });
+      server = workerServer(port, () => [], { gate: () => gateVerdict([], peers()), recheckMs });
       await server.start();
       await server.reevaluate();
+      expect(server.getPrivateListenerStatus()!.state).toBe('open');
+      return port;
+    }
+
+    itNet('destroys a connection from a peer outside the verdict’s subnets, before any request is read', async () => {
+      const port = await openWith(() => OTHER_PEERS);
 
       expect(await reachable(privateHost, port)).toBe(false);
-      expect(acceptPeer).toHaveBeenCalled();
+      expect(server!.getRefusalCounts().private!.connections).toBeGreaterThan(0);
 
       const socket = net.connect({ host: privateHost, port });
       const received: Buffer[] = [];
@@ -447,64 +472,116 @@ describe('ApiServer private listener', () => {
       expect(Buffer.concat(received).toString()).toBe('');
     });
 
-    itNet('counts and logs a dropped connection and a refused request in the status', async () => {
-      const port = await freePort('127.0.0.1');
-      let admit = false;
-      server = workerServer(port, () => [], { acceptPeer: () => admit });
-      await server.start();
-      await server.reevaluate();
+    itNet('counts and logs a dropped connection and a refused request per door', async () => {
+      let peers = OTHER_PEERS;
+      const port = await openWith(() => peers);
 
       expect(await reachable(privateHost, port)).toBe(false);
       expect(await reachable(privateHost, port)).toBe(false);
-      expect(server.getPrivateListenerStatus().refused).toEqual({ requests: 0, connections: 2 });
+      expect(server!.getRefusalCounts()).toEqual({ private: { requests: 0, connections: 2 } });
       // Logged once, not once per connection.
       expect(logs.filter(([, m]) => /dropped a connection/.test(m))).toHaveLength(1);
 
-      admit = true;
+      peers = LOOPBACK_PEERS;
+      await server!.reevaluate();
       const response = await fetch(urlOf(privateHost, port, '/api/v1/apps'));
       expect(response.status).toBe(404);
-      expect(server.getPrivateListenerStatus().refused).toEqual({ requests: 1, connections: 2 });
+      expect(server!.getRefusalCounts()).toEqual({ private: { requests: 1, connections: 2 } });
       expect(logs.filter(([level, m]) => level === 'warn' && /refused GET "\/api\/v1\/apps"/.test(m))).toHaveLength(1);
     });
 
-    itNet('hands acceptPeer the remote address of the connection', async () => {
-      const port = await freePort('127.0.0.1');
-      const seen: Array<string | undefined> = [];
-      server = workerServer(port, () => [], {
-        acceptPeer: remote => {
-          seen.push(remote);
-          return true;
-        },
-      });
-      await server.start();
-      await server.reevaluate();
-      expect(await reachable(privateHost, port)).toBe(true);
+    itNet('judges a connection by its remote address', async () => {
+      const port = await openWith(() => OTHER_PEERS);
+      expect(await reachable(privateHost, port)).toBe(false);
 
-      expect(seen.length).toBeGreaterThan(0);
-      expect(seen[0]).toMatch(/^(::1|127\.0\.0\.\d+|::ffff:127\.0\.0\.\d+)$/);
+      const line = logs.find(([, m]) => /dropped a connection/.test(m))![1];
+      expect(line).toMatch(/from "(::1|127\.0\.0\.\d+|::ffff:127\.0\.0\.\d+)"/);
     });
 
-    itNet('refuses the peer, and does not crash, when acceptPeer throws', async () => {
+    itNet('refuses the peer, and does not crash, when the check throws', async () => {
       const port = await freePort('127.0.0.1');
+      // Sound while the listener opens, broken by the time a connection is judged.
+      let faulty = false;
+      const sound = gateVerdict([], LOOPBACK_PEERS);
       server = workerServer(port, () => [], {
-        acceptPeer: () => {
-          throw new Error('interface lookup failed');
-        },
+        gate: () => ({
+          violations: [],
+          get peers(): ReturnType<typeof gateVerdict>['peers'] {
+            if (faulty) throw new Error('interface lookup failed');
+            return sound.peers;
+          },
+        }),
+        recheckMs: 60_000,
       });
       await server.start();
       await server.reevaluate();
+      expect(server.getPrivateListenerStatus()!.state).toBe('open');
 
+      faulty = true;
       expect(await reachable(privateHost, port)).toBe(false);
+      expect(server.getPrivateListenerStatus()!.state).toBe('open');
       expect(await reachable('127.0.0.1', port)).toBe(true);
     });
 
     itNet('does not apply to the loopback listener', async () => {
-      const port = await freePort('127.0.0.1');
-      server = workerServer(port, () => [], { acceptPeer: () => false });
-      await server.start();
-      await server.reevaluate();
+      const port = await openWith(() => []);
 
+      expect(await reachable(privateHost, port)).toBe(false);
       expect(await reachable('127.0.0.1', port)).toBe(true);
+    });
+
+    describe('an idle keep-alive connection across a re-check', () => {
+      /** Open one, get an answer through it, and hand back the socket and a promise of its close. */
+      async function keepAlive(port: number): Promise<{ socket: net.Socket; closed: Promise<string> }> {
+        const socket = net.connect({ host: privateHost, port });
+        socket.on('error', () => undefined);
+        const closed = new Promise<string>(resolve => socket.once('close', () => resolve('closed')));
+        const answered = new Promise<void>(resolve => socket.once('data', () => resolve()));
+        await new Promise<void>(resolve => socket.once('connect', () => resolve()));
+        socket.write('GET /api/v1/health HTTP/1.1\r\nHost: x\r\n\r\n');
+        await answered;
+        return { socket, closed };
+      }
+
+      const within = (closed: Promise<string>, ms: number): Promise<string> =>
+        Promise.race([closed, new Promise<string>(resolve => setTimeout(() => resolve('still open'), ms))]);
+
+      itNet('is cut when the peer set narrows, though the listener stays open', async () => {
+        let peers = LOOPBACK_PEERS;
+        const port = await openWith(() => peers);
+        const { closed } = await keepAlive(port);
+
+        // Half of 127/8 is no longer admitted; the test's own source still is.
+        peers = ['127.0.0.0/9', '::1/128'];
+        await server!.reevaluate();
+
+        await expect(within(closed, 1_000)).resolves.toBe('closed');
+        expect(server!.getPrivateListenerStatus()).toMatchObject({ state: 'open', addresses: [privateHost] });
+        expect(await reachable(privateHost, port)).toBe(true);
+      });
+
+      itNet('survives the set widening', async () => {
+        let peers = LOOPBACK_PEERS;
+        const port = await openWith(() => peers);
+        const { socket, closed } = await keepAlive(port);
+
+        peers = [...LOOPBACK_PEERS, ...OTHER_PEERS];
+        await server!.reevaluate();
+
+        await expect(within(closed, 200)).resolves.toBe('still open');
+        socket.destroy();
+      });
+
+      itNet('is left alone when the set is the same', async () => {
+        const port = await openWith(() => [...LOOPBACK_PEERS].reverse());
+        const { socket, closed } = await keepAlive(port);
+
+        await server!.reevaluate();
+        await server!.reevaluate();
+
+        await expect(within(closed, 200)).resolves.toBe('still open');
+        socket.destroy();
+      });
     });
   });
 });

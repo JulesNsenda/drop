@@ -1,6 +1,7 @@
 /**
- * Multi-node M1: the platform resolves its role once, at construction, logs it
- * in `start()`, and hands the API server the right listener split. Same hand-off pattern as
+ * Multi-node M1: the platform builds its `WorkerNode` at construction, logs its
+ * notices in `start()`, and hands the API server the right listener split. The
+ * node's own behaviour is in `worker-node.test.ts`. Same hand-off pattern as
  * `platform.api-host.test.ts`: `../api` is mocked, so this pins what the
  * platform passes; the listeners themselves are covered in
  * `src/api/server.private-listener.test.ts`.
@@ -16,7 +17,7 @@
 import * as path from 'path';
 import * as fs from 'fs/promises';
 
-// `platform.ts` reads `os.networkInterfaces()` at call time through the real
+// `WorkerNode` reads `os.networkInterfaces()` at call time through the real
 // module, so spying on the module itself (not an ES namespace copy) reaches it.
 const realOs: typeof import('os') = require('os');
 
@@ -25,14 +26,13 @@ const mockServer = {
   start: jest.fn().mockResolvedValue(undefined),
   stop: jest.fn().mockResolvedValue(undefined),
   reevaluate: jest.fn().mockResolvedValue(undefined),
-  getPrivateListenerStatus: jest.fn(() => ({
+  getPrivateListenerStatus: jest.fn((): object | null => ({
     state: 'open',
     addresses: ['10.99.0.2'],
-    configured: ['10.99.0.2'],
-    violations: [],
+    lastCheck: { violations: [] },
     bindErrors: [],
-    refused: { requests: 0, connections: 0 },
   })),
+  getRefusalCounts: jest.fn((): object => ({ private: { requests: 0, connections: 0 } })),
 };
 
 jest.mock('../api', () => ({
@@ -41,32 +41,17 @@ jest.mock('../api', () => ({
 }));
 
 import { createApiServer } from '../api';
+import { WG_INTERFACES } from './__testutils__/network-interfaces';
+import { eventBus } from './event-bus';
 import { createPlatform, DropPlatform, PlatformConfig } from './platform';
 import { getPlatformOps, resetPlatformOps } from '../api/platform-ops';
 
 interface Internals {
   revokeSuspendedKeys: () => Promise<void>;
   startApiServer: () => Promise<void>;
-  nodeStatus: () => { role: string; roleKnown: boolean };
-  workerViolations: () => string[];
   ensureDirectories: () => Promise<void>;
   logger: { info: (...args: unknown[]) => void; warn: (...args: unknown[]) => void; error: (...args: unknown[]) => void };
 }
-
-type Iface = ReturnType<typeof realOs.networkInterfaces>;
-
-function entry(address: string, cidr: string, family: 'IPv4' | 'IPv6' = 'IPv4'): Iface[string] {
-  return [
-    { address, netmask: '', family, mac: '00:00:00:00:00:00', internal: false, cidr } as unknown as NonNullable<Iface[string]>[number],
-  ];
-}
-
-/** wg0 carries 10.99.0.2/24 and fd99::2/64; nothing else is a valid private address. */
-const WG_INTERFACES: Iface = {
-  lo: entry('127.0.0.1', '127.0.0.1/8'),
-  wg0: [...entry('10.99.0.2', '10.99.0.2/24')!, ...entry('fd99::2', 'fd99::2/64', 'IPv6')!],
-  docker0: entry('172.17.0.1', '172.17.0.1/16'),
-};
 
 describe('DropPlatform node role (multi-node M1)', () => {
   let tempDir: string;
@@ -108,8 +93,8 @@ describe('DropPlatform node role (multi-node M1)', () => {
     });
   }
 
-  function stubInterfaces(interfaces: Iface = WG_INTERFACES): jest.SpyInstance {
-    return jest.spyOn(realOs, 'networkInterfaces').mockReturnValue(interfaces);
+  function stubInterfaces(): jest.SpyInstance {
+    return jest.spyOn(realOs, 'networkInterfaces').mockReturnValue(WG_INTERFACES);
   }
 
   /** Run the private startApiServer with the one side effect it needs stubbed. */
@@ -121,59 +106,59 @@ describe('DropPlatform node role (multi-node M1)', () => {
     return (createApiServer as jest.Mock).mock.calls[0][0];
   }
 
-  /** What the platform resolved: `nodeStatus()` reads the one `node` object. */
-  function nodeOf(platform: DropPlatform): { role: string; roleKnown: boolean } {
-    const { role, roleKnown } = (platform as unknown as Internals).nodeStatus();
-    return { role, roleKnown };
-  }
-
   /** Drive `start()` as far as the step after the startup constraints; resolves to what it logged. */
-  async function startUntilDirectories(platform: DropPlatform): Promise<{ warns: string[]; infos: string[] }> {
+  async function startUntilDirectories(
+    platform: DropPlatform
+  ): Promise<{ errors: string[]; warns: string[]; infos: string[] }> {
     const internals = platform as unknown as Internals;
-    const warns: string[] = [];
-    const infos: string[] = [];
-    const warn = internals.logger.warn.bind(internals.logger);
-    const info = internals.logger.info.bind(internals.logger);
-    jest.spyOn(internals.logger, 'warn').mockImplementation((...args: unknown[]) => {
-      warns.push(String(args[0]));
-      warn(...args);
-    });
-    jest.spyOn(internals.logger, 'info').mockImplementation((...args: unknown[]) => {
-      infos.push(String(args[0]));
-      info(...args);
-    });
+    const logged = { errors: [] as string[], warns: [] as string[], infos: [] as string[] };
+    for (const [level, lines] of [
+      ['error', logged.errors],
+      ['warn', logged.warns],
+      ['info', logged.infos],
+    ] as const) {
+      const original = internals.logger[level].bind(internals.logger);
+      jest.spyOn(internals.logger, level).mockImplementation((...args: unknown[]) => {
+        lines.push(String(args[0]));
+        original(...args);
+      });
+    }
     jest.spyOn(internals, 'ensureDirectories').mockRejectedValue(new Error('reached ensureDirectories'));
     await expect(platform.start()).rejects.toThrow('reached ensureDirectories');
-    return { warns, infos };
+    return logged;
   }
 
-  describe('role resolution', () => {
-    it('is standalone when DROP_ROLE is unset', () => {
-      expect(nodeOf(makePlatform())).toEqual({ role: 'standalone', roleKnown: true });
-    });
+  describe('role at start()', () => {
+    it('keeps the role and interface out of the platform config', async () => {
+      process.env.DROP_ROLE = 'worker';
+      process.env.DROP_NODE_INTERFACE = 'tun7';
+      const seen: Array<Record<string, unknown>> = [];
+      const unsubscribe = eventBus.subscribe('platform:starting', ({ config }) => {
+        seen.push(config);
+      });
+      try {
+        await startUntilDirectories(makePlatform({ enableApi: false }));
+      } finally {
+        unsubscribe();
+      }
 
-    it('reads DROP_ROLE once, at construction: a later change of the env does not move the node', () => {
+      expect(seen).toHaveLength(1);
+      expect(seen[0]).toHaveProperty('apiHosts');
+      expect(seen[0]).not.toHaveProperty('role');
+      expect(seen[0]).not.toHaveProperty('nodeInterface');
       const platform = makePlatform();
-      process.env.DROP_ROLE = 'worker'; // set AFTER construction
-      expect(nodeOf(platform)).toEqual({ role: 'standalone', roleKnown: true });
+      expect(platform.getConfig()).not.toHaveProperty('role');
+      expect(platform.getConfig()).not.toHaveProperty('nodeInterface');
     });
 
-    it.each(['worker', 'Worker', 'WORKER', ' worker '])('reads %j as a known worker', raw => {
-      process.env.DROP_ROLE = raw;
-      expect(nodeOf(makePlatform())).toEqual({ role: 'worker', roleKnown: true });
-    });
-
-    it('lets an explicit config role win over the env, and counts it as known', () => {
-      process.env.DROP_ROLE = 'wroker';
-      expect(nodeOf(makePlatform({ role: 'standalone' }))).toEqual({ role: 'standalone', roleKnown: true });
-    });
-
-    it('runs an unknown DROP_ROLE as a worker, flagged unknown, without throwing', () => {
-      process.env.DROP_ROLE = 'wroker';
-      let platform: DropPlatform | undefined;
-      expect(() => (platform = makePlatform())).not.toThrow();
-      expect(nodeOf(platform!)).toEqual({ role: 'worker', roleKnown: false });
-      expect((platform as unknown as Internals).workerViolations().join('\n')).toMatch(/DROP_ROLE='wroker'/);
+    it('hands DROP_ROLE and DROP_NODE_INTERFACE to the node', async () => {
+      process.env.DROP_ROLE = 'worker';
+      process.env.DROP_NODE_INTERFACE = 'tun7';
+      process.env.DROP_API_HOST = '127.0.0.1,10.99.0.2';
+      stubInterfaces();
+      const { listen } = await serverConfigFor(makePlatform({ isolation: 'docker', enableApiAuth: true }));
+      expect(listen.role).toBe('worker');
+      expect(listen.privateListener.gate().violations.join('\n')).toMatch(/not assigned to interface 'tun7'/);
     });
 
     it('logs the role in start(): info for a known one, error for an unknown one', async () => {
@@ -182,15 +167,8 @@ describe('DropPlatform node role (multi-node M1)', () => {
       expect(known.infos).toContain('Node role: worker');
 
       process.env.DROP_ROLE = 'wroker';
-      const platform = makePlatform({ isolation: 'none', enableApi: false });
-      const errors: string[] = [];
-      const internals = platform as unknown as Internals;
-      jest.spyOn(internals.logger, 'error').mockImplementation((...args: unknown[]) => {
-        errors.push(String(args[0]));
-      });
-      jest.spyOn(internals, 'ensureDirectories').mockRejectedValue(new Error('reached ensureDirectories'));
-      await expect(platform.start()).rejects.toThrow('reached ensureDirectories');
-      expect(errors.some(e => /DROP_ROLE='wroker' is not 'standalone' or 'worker'/.test(e))).toBe(true);
+      const unknown = await startUntilDirectories(makePlatform({ isolation: 'none', enableApi: false }));
+      expect(unknown.errors.some(e => /DROP_ROLE='wroker' is not 'standalone' or 'worker'/.test(e))).toBe(true);
     });
 
     it('does not refuse to boot over an unknown DROP_ROLE (assertStartupConstraints has no worker refusal)', async () => {
@@ -198,9 +176,8 @@ describe('DropPlatform node role (multi-node M1)', () => {
       process.env.DROP_API_HOST = '127.0.0.1,10.99.0.2';
       // Every worker check fails here (not docker, auth off, no wg0), yet start()
       // must get past assertStartupConstraints.
-      const platform = makePlatform({ isolation: 'none', enableApi: true });
-      await startUntilDirectories(platform);
-      expect(nodeOf(platform).roleKnown).toBe(false);
+      const { errors } = await startUntilDirectories(makePlatform({ isolation: 'none', enableApi: true }));
+      expect(errors.some(e => /DROP_ROLE='wroker' is not/.test(e))).toBe(true);
     });
   });
 
@@ -286,66 +263,73 @@ describe('DropPlatform node role (multi-node M1)', () => {
       expect(listen.loopbackHosts).toEqual(['127.0.0.1']);
       expect(listen.privateListener.hosts).toEqual(['10.99.0.2']);
       expect(typeof listen.privateListener.gate).toBe('function');
-      expect(typeof listen.privateListener.acceptPeer).toBe('function');
       expect(typeof listen.privateListener.log).toBe('function');
       expect('hosts' in listen).toBe(false);
     });
 
-    it('a worker keeps every loopback entry fatal, 127.0.0.1 first, including ::1', async () => {
+    interface SplitCase {
+      title: string;
+      /** `DROP_API_HOST`; left out, it is unset. */
+      env?: string;
+      apiHosts?: string[];
+      loopback: string[];
+      tunnel: string[];
+      /** What the gate's violations must, and must not, say. */
+      says?: RegExp;
+      never?: RegExp;
+    }
+
+    it.each<SplitCase>([
+      {
+        title: 'keeps every loopback entry fatal, 127.0.0.1 first, including ::1',
+        env: '::1,127.0.0.1,10.99.0.2',
+        loopback: ['127.0.0.1', '::1'],
+        tunnel: ['10.99.0.2'],
+      },
+      {
+        title: 'listing only ::1 gets 127.0.0.1 added to its fatal hosts',
+        env: '::1,10.99.0.2',
+        loopback: ['127.0.0.1', '::1'],
+        tunnel: ['10.99.0.2'],
+      },
+      {
+        title: 'with no loopback entry falls back to 127.0.0.1 for its fatal host',
+        env: '10.99.0.2',
+        loopback: ['127.0.0.1'],
+        tunnel: ['10.99.0.2'],
+      },
+      {
+        title: 'on the default bind never gets the wildcard anywhere, and its gate says why without quoting it',
+        loopback: ['127.0.0.1'],
+        tunnel: [],
+        says: /DROP_API_HOST is unset, which listens on every interface/,
+        never: /0\.0\.0\.0/,
+      },
+      {
+        title: 'told a wildcard by the operator reports it as theirs, and still never binds it',
+        env: '127.0.0.1,0.0.0.0,10.99.0.2',
+        loopback: ['127.0.0.1'],
+        tunnel: ['10.99.0.2'],
+        says: /lists a wildcard address/,
+      },
+      {
+        title: 'given apiHosts explicitly is never treated as on the default, even with the env unset',
+        apiHosts: ['0.0.0.0'],
+        loopback: ['127.0.0.1'],
+        tunnel: [],
+        says: /lists a wildcard address/,
+      },
+    ])('a worker $title', async ({ env, apiHosts, loopback, tunnel, says, never }) => {
       process.env.DROP_ROLE = 'worker';
-      process.env.DROP_API_HOST = '::1,127.0.0.1,10.99.0.2';
-      const { listen } = await serverConfigFor(makePlatform());
+      if (env === undefined) delete process.env.DROP_API_HOST;
+      else process.env.DROP_API_HOST = env;
+      const { listen } = await serverConfigFor(makePlatform(apiHosts && { apiHosts }));
 
-      expect(listen.loopbackHosts).toEqual(['127.0.0.1', '::1']);
-      expect(listen.privateListener.hosts).toEqual(['10.99.0.2']);
-    });
-
-    it('a worker listing only ::1 gets 127.0.0.1 added to its fatal hosts', async () => {
-      process.env.DROP_ROLE = 'worker';
-      process.env.DROP_API_HOST = '::1,10.99.0.2';
-      const { listen } = await serverConfigFor(makePlatform());
-
-      expect(listen.loopbackHosts).toEqual(['127.0.0.1', '::1']);
-      expect(listen.privateListener.hosts).toEqual(['10.99.0.2']);
-    });
-
-    it('a worker with no loopback entry falls back to 127.0.0.1 for its fatal host', async () => {
-      process.env.DROP_ROLE = 'worker';
-      process.env.DROP_API_HOST = '10.99.0.2';
-      const { listen } = await serverConfigFor(makePlatform());
-
-      expect(listen.loopbackHosts).toEqual(['127.0.0.1']);
-      expect(listen.privateListener.hosts).toEqual(['10.99.0.2']);
-    });
-
-    it('a worker on the default bind never gets the wildcard anywhere, and its gate says why without quoting it', async () => {
-      process.env.DROP_ROLE = 'worker';
-      delete process.env.DROP_API_HOST;
-      const { listen } = await serverConfigFor(makePlatform());
-
-      expect(listen.loopbackHosts).toEqual(['127.0.0.1']);
-      expect(listen.privateListener.hosts).toEqual([]);
-      const violations: string[] = listen.privateListener.gate();
-      const text = violations.join('\n');
-      expect(text).toMatch(/DROP_API_HOST is unset, which listens on every interface/);
-      expect(text).not.toMatch(/0\.0\.0\.0/);
-    });
-
-    it('a wildcard the operator wrote is reported as theirs, and still never bound', async () => {
-      process.env.DROP_ROLE = 'worker';
-      process.env.DROP_API_HOST = '127.0.0.1,0.0.0.0,10.99.0.2';
-      const { listen } = await serverConfigFor(makePlatform());
-
-      expect(listen.loopbackHosts).toEqual(['127.0.0.1']);
-      expect(listen.privateListener.hosts).toEqual(['10.99.0.2']);
-      expect(listen.privateListener.gate().join('\n')).toMatch(/lists a wildcard address/);
-    });
-
-    it('an explicit apiHosts is never treated as the default, even when the env is unset', async () => {
-      process.env.DROP_ROLE = 'worker';
-      delete process.env.DROP_API_HOST;
-      const { listen } = await serverConfigFor(makePlatform({ apiHosts: ['0.0.0.0'] }));
-      expect(listen.privateListener.gate().join('\n')).toMatch(/lists a wildcard address/);
+      expect(listen.loopbackHosts).toEqual(loopback);
+      expect(listen.privateListener.hosts).toEqual(tunnel);
+      const text = listen.privateListener.gate().violations.join('\n');
+      if (says) expect(text).toMatch(says);
+      if (never) expect(text).not.toMatch(never);
     });
 
     it('standalone passes the whole list as hosts, and no private listener config', async () => {
@@ -362,8 +346,23 @@ describe('DropPlatform node role (multi-node M1)', () => {
 
       expect(listen.role).toBe('worker');
       expect(listen.privateListener.hosts).toEqual(['10.99.0.2']);
-      expect(listen.privateListener.gate().join('\n')).toMatch(/DROP_ROLE='wroker'/);
+      expect(listen.privateListener.gate().violations.join('\n')).toMatch(/DROP_ROLE='wroker'/);
     });
+  });
+
+  it('passes the listener’s log lines to the platform logger at their own level', async () => {
+    process.env.DROP_ROLE = 'worker';
+    process.env.DROP_API_HOST = '127.0.0.1,10.99.0.2';
+    const platform = makePlatform();
+    const { listen } = await serverConfigFor(platform);
+    const { logger } = platform as unknown as Internals;
+    const error = jest.spyOn(logger, 'error').mockImplementation(() => undefined);
+    const warn = jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+
+    listen.privateListener.log('error', 'still closed');
+
+    expect(error).toHaveBeenCalledWith('still closed', 'API');
+    expect(warn).not.toHaveBeenCalled();
   });
 
   describe('the API server is told to evaluate only after the ops are wired', () => {
@@ -383,177 +382,12 @@ describe('DropPlatform node role (multi-node M1)', () => {
     });
   });
 
-  describe('workerViolations', () => {
-    it('reads live config and the interfaces on this machine', () => {
-      process.env.DROP_API_HOST = '127.0.0.1,10.99.0.2';
-      stubInterfaces({ lo: entry('127.0.0.1', '127.0.0.1/8') });
-      const platform = makePlatform({ role: 'worker', isolation: 'none', allowSignup: false });
-      const violations = (platform as unknown as Internals).workerViolations();
-
-      // No 10.99.0.2 on wg0 here, and the platform is not on docker or auth.
-      const text = violations.join('\n');
-      expect(text).toMatch(/isolation: docker/);
-      expect(text).toMatch(/authentication/);
-      expect(text).toMatch(/'10\.99\.0\.2' is not assigned to interface 'wg0'/);
-    });
-
-    it('is empty for an n2-shaped worker', () => {
-      process.env.DROP_API_HOST = '127.0.0.1,10.99.0.2';
-      stubInterfaces();
-      const platform = makePlatform({ role: 'worker', isolation: 'docker', enableApiAuth: true, allowSignup: false });
-      expect((platform as unknown as Internals).workerViolations()).toEqual([]);
-    });
-
-    it('flags allowSignup, and only that, on an otherwise valid worker', () => {
-      process.env.DROP_API_HOST = '127.0.0.1,10.99.0.2';
-      stubInterfaces();
-      const platform = makePlatform({ role: 'worker', isolation: 'docker', enableApiAuth: true, allowSignup: true });
-      const violations = (platform as unknown as Internals).workerViolations();
-      expect(violations).toHaveLength(1);
-      expect(violations[0]).toMatch(/signup/);
-    });
-
-    it('flags a mesh on drop-net even while no drop-net bridge is visible', () => {
-      process.env.DROP_API_HOST = '127.0.0.1,10.83.0.2';
-      stubInterfaces({ lo: entry('127.0.0.1', '127.0.0.1/8'), wg0: entry('10.83.0.2', '10.83.0.2/24') });
-      const platform = makePlatform({ role: 'worker', isolation: 'docker', enableApiAuth: true, allowSignup: false });
-      const violations = (platform as unknown as Internals).workerViolations();
-      expect(violations).toHaveLength(1);
-      expect(violations[0]).toMatch(/a range docker hands to containers/);
-    });
-
-    it('uses DROP_NODE_INTERFACE', () => {
-      process.env.DROP_NODE_INTERFACE = 'tun7';
-      process.env.DROP_API_HOST = '127.0.0.1,10.99.0.2';
-      stubInterfaces();
-      const platform = makePlatform({ role: 'worker' });
-      const text = (platform as unknown as Internals).workerViolations().join('\n');
-      expect(text).toMatch(/'10\.99\.0\.2' is not assigned to interface 'tun7'/);
-    });
-  });
-
-  describe('acceptPeer handed to the API server', () => {
-    /** The gate and acceptPeer of a worker whose environment is otherwise clean. */
-    async function doorFor(
-      env: { hosts?: string; iface?: string } = {},
-      overrides?: Partial<PlatformConfig>
-    ): Promise<{ gate: () => string[]; acceptPeer: (remote: string | undefined) => boolean }> {
-      process.env.DROP_ROLE = 'worker';
-      process.env.DROP_API_HOST = env.hosts ?? '127.0.0.1,10.99.0.2';
-      if (env.iface) process.env.DROP_NODE_INTERFACE = env.iface;
-      const { listen } = await serverConfigFor(makePlatform({ isolation: 'docker', enableApiAuth: true, ...overrides }));
-      return listen.privateListener;
-    }
-
-    it('refuses everyone until a gate pass has cached the peer set', async () => {
-      stubInterfaces();
-      const { acceptPeer } = await doorFor();
-      expect(acceptPeer('10.99.0.1')).toBe(false);
-    });
-
-    it('accepts a peer inside the subnet of an address on the node interface, after a clean gate pass', async () => {
-      stubInterfaces();
-      const { gate, acceptPeer } = await doorFor();
-      expect(gate()).toEqual([]);
-      expect(acceptPeer('10.99.0.1')).toBe(true);
-      expect(acceptPeer('10.99.0.254')).toBe(true);
-      expect(acceptPeer('fd99::7')).toBe(true);
-    });
-
-    it('refuses a peer outside it, including a tenant container on drop-net', async () => {
-      stubInterfaces();
-      const { gate, acceptPeer } = await doorFor();
-      gate();
-      expect(acceptPeer('10.99.1.1')).toBe(false);
-      expect(acceptPeer('172.17.0.9')).toBe(false);
-      expect(acceptPeer('203.0.113.7')).toBe(false);
-      expect(acceptPeer('fd98::1')).toBe(false);
-    });
-
-    it('strips ::ffff:, and refuses an undefined, unparseable or zone-id address', async () => {
-      stubInterfaces();
-      const { gate, acceptPeer } = await doorFor();
-      gate();
-      expect(acceptPeer('::ffff:10.99.0.1')).toBe(true);
-      expect(acceptPeer('::ffff:172.17.0.9')).toBe(false);
-      expect(acceptPeer(undefined)).toBe(false);
-      expect(acceptPeer('')).toBe(false);
-      expect(acceptPeer('garbage')).toBe(false);
-      expect(acceptPeer('10.99.0.1%wg0')).toBe(false);
-    });
-
-    it('does not read the interfaces per connection: it follows the last gate pass', async () => {
-      stubInterfaces({ lo: entry('127.0.0.1', '127.0.0.1/8') });
-      const { gate, acceptPeer } = await doorFor();
-      expect(gate().join('\n')).toMatch(/not assigned to interface 'wg0'/);
-      expect(acceptPeer('10.99.0.1')).toBe(false);
-
-      // The tunnel comes up. Until the next pass nothing changes, and no connection reads getifaddrs.
-      const networkInterfaces = stubInterfaces();
-      networkInterfaces.mockClear();
-      expect(acceptPeer('10.99.0.1')).toBe(false);
-      expect(networkInterfaces).not.toHaveBeenCalled();
-
-      expect(gate()).toEqual([]);
-      expect(acceptPeer('10.99.0.1')).toBe(true);
-      expect(networkInterfaces).toHaveBeenCalledTimes(1);
-      acceptPeer('10.99.0.2');
-      acceptPeer('10.99.0.3');
-      expect(networkInterfaces).toHaveBeenCalledTimes(1);
-    });
-
-    it('drops the cached set the moment a pass finds a violation', async () => {
-      stubInterfaces();
-      const { gate, acceptPeer } = await doorFor();
-      expect(gate()).toEqual([]);
-      expect(acceptPeer('10.99.0.1')).toBe(true);
-
-      stubInterfaces({ lo: entry('127.0.0.1', '127.0.0.1/8') });
-      expect(gate()).not.toEqual([]);
-      expect(acceptPeer('10.99.0.1')).toBe(false);
-    });
-
-    it('caches no set while the environment has a violation (not docker)', async () => {
-      stubInterfaces();
-      const { gate, acceptPeer } = await doorFor({}, { isolation: 'none' });
-      expect(gate().join('\n')).toMatch(/isolation: docker/);
-      expect(acceptPeer('10.99.0.1')).toBe(false);
-    });
-
-    it('skips a link-local subnet on the node interface: its neighbour is not a tunnel peer', async () => {
-      stubInterfaces({
-        wg0: [...entry('10.99.0.2', '10.99.0.2/24')!, ...entry('fe80::2', 'fe80::2/64', 'IPv6')!],
-      });
-      const { gate, acceptPeer } = await doorFor();
-      expect(gate()).toEqual([]);
-      expect(acceptPeer('10.99.0.1')).toBe(true);
-      expect(acceptPeer('fe80::9')).toBe(false);
-    });
-
-    it('follows DROP_NODE_INTERFACE', async () => {
-      stubInterfaces({ tun7: entry('10.50.0.2', '10.50.0.2/24') });
-      const { gate, acceptPeer } = await doorFor({ hosts: '127.0.0.1,10.50.0.2', iface: 'tun7' });
-      expect(gate()).toEqual([]);
-      expect(acceptPeer('10.50.0.9')).toBe(true);
-      expect(acceptPeer('10.99.0.1')).toBe(false);
-    });
-
-    it('flags an overlap with another interface as a violation (and so caches no set)', async () => {
-      stubInterfaces({
-        wg0: entry('10.99.0.2', '10.99.0.2/8'),
-        'br-drop': entry('10.83.0.1', '10.83.0.1/24'),
-      });
-      const { gate, acceptPeer } = await doorFor();
-      expect(gate().join('\n')).toMatch(/overlaps 'br-drop'/);
-      expect(acceptPeer('10.99.0.1')).toBe(false);
-    });
-  });
-
   describe('nodeStatus on the platform-ops seam', () => {
-    it('reports the role and the API server private listener status', async () => {
+    it('reports the role, the listener status and the refusal counts of the API server', async () => {
       process.env.DROP_ROLE = 'worker';
       process.env.DROP_API_HOST = '127.0.0.1,10.99.0.2';
-      await serverConfigFor(makePlatform());
+      stubInterfaces();
+      await serverConfigFor(makePlatform({ isolation: 'docker', enableApiAuth: true }));
 
       expect(getPlatformOps()!.nodeStatus()).toEqual({
         role: 'worker',
@@ -563,21 +397,16 @@ describe('DropPlatform node role (multi-node M1)', () => {
           addresses: ['10.99.0.2'],
           configured: ['10.99.0.2'],
           violations: [],
+          lastCheck: { violations: [] },
           bindErrors: [],
-          refused: { requests: 0, connections: 0 },
+          refused: { private: { requests: 0, connections: 0 } },
         },
       });
     });
 
     it('reports n/a for a standalone node', async () => {
-      mockServer.getPrivateListenerStatus.mockReturnValueOnce({
-        state: 'n/a',
-        addresses: [],
-        configured: [],
-        violations: [],
-        bindErrors: [],
-        refused: { requests: 0, connections: 0 },
-      });
+      mockServer.getPrivateListenerStatus.mockReturnValueOnce(null);
+      mockServer.getRefusalCounts.mockReturnValueOnce({});
       await serverConfigFor(makePlatform());
 
       expect(getPlatformOps()!.nodeStatus()).toEqual({
@@ -588,8 +417,9 @@ describe('DropPlatform node role (multi-node M1)', () => {
           addresses: [],
           configured: [],
           violations: [],
+          lastCheck: null,
           bindErrors: [],
-          refused: { requests: 0, connections: 0 },
+          refused: {},
         },
       });
     });

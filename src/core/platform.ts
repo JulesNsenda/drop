@@ -9,8 +9,6 @@ import * as path from 'path';
 import * as fs from 'fs/promises';
 import * as yaml from 'yaml';
 import * as crypto from 'crypto';
-import * as os from 'os';
-import type { SubnetSet } from '../utils/ip-address';
 import { EventBus, eventBus, Unsubscribe, AppDeletedPayload, AppDetectedPayload } from './event-bus';
 import { platformHostProblem, platformHostWarning } from '../utils/reserved-hosts';
 import { isValidEnvVarName } from '../utils/env-var-names';
@@ -157,8 +155,7 @@ import {
   getDeployDetailStore,
   resetDeployDetailStore,
 } from '../managers/deploy-tracker';
-import { ApiServer, createApiServer, type ApiListenConfig } from '../api';
-import { notApplicableStatus } from '../api/private-listener';
+import { ApiServer, createApiServer } from '../api';
 import {
   AppInProgressError,
   AppManifestInvalidError,
@@ -168,7 +165,6 @@ import {
   StaleDependenciesError,
   setPlatformOps,
   resetPlatformOps,
-  type NodeStatus,
   type AttachableServiceId,
   type AttachServiceResult,
   type DetachServiceOutcome,
@@ -201,12 +197,10 @@ import {
   IsolationMode,
   assertStartupConstraints,
   DEFAULT_API_HOSTS,
-  isApiHostUnset,
   parseApiHosts,
   reportDaemonHardening,
 } from './startup-constraints';
-import { resolveNodeRole, splitApiHosts, workerEnvViolations, type NodeRole } from './node-role';
-import { DEFAULT_NODE_INTERFACE, buildPeerSet, isKnownPeer } from './node-interface';
+import { WorkerNode } from './worker-node';
 import {
   createContainerExecCommand,
   hasBuildContainer,
@@ -227,7 +221,6 @@ import { writeJsonAtomic } from '../utils/atomic-write';
 import { migrateAllToDocker } from '../managers/runtime/runtime-migrator';
 import {
   CONTAINER_DATA_DIR,
-  DOCKER_RESERVED_SUBNETS,
   HOST_ALIAS,
   containerPolicyFingerprint,
 } from '../managers/runtime/container-config';
@@ -353,15 +346,6 @@ export interface PlatformConfig {
    * `assertApiHosts`.
    */
   apiHosts: string[];
-  /**
-   * Input only: overrides `DROP_ROLE` (tests). The role the platform runs as,
-   * and whether it was recognised, live in `DropPlatform.node`. A worker never
-   * refuses to boot over a worker check: it closes its private listener instead
-   * (see `workerViolations`).
-   */
-  role?: NodeRole;
-  /** Input only: overrides `DROP_NODE_INTERFACE`, the interface a worker's private API addresses must live on (default `wg0`). */
-  nodeInterface?: string;
   /** Enable API authentication */
   enableApiAuth: boolean;
   /**
@@ -1060,19 +1044,6 @@ class CutoverError extends Error {
   }
 }
 
-/** What this node is, from `DROP_ROLE`, `DROP_NODE_INTERFACE` and `DROP_API_HOST`; resolved once and never reassigned. */
-interface NodeIdentity {
-  role: NodeRole;
-  /** False when `DROP_ROLE` was neither `standalone` nor `worker` (the node then runs as a worker). */
-  roleKnown: boolean;
-  /** The `DROP_ROLE` value as written, for the message about an unknown one. */
-  rawRole: string | undefined;
-  /** The interface a worker's private API addresses must live on. */
-  nodeInterface: string;
-  /** `DROP_API_HOST` was unset or blank and no `apiHosts` was passed: a wildcard in the list is the default, not the operator's. */
-  apiHostsDefaulted: boolean;
-}
-
 export class DropPlatform {
   private readonly config: PlatformConfig;
   private readonly eventBus: EventBus;
@@ -1110,15 +1081,8 @@ export class DropPlatform {
   private gitDeployService: GitDeployService | null = null;
   private uploadDeployService: UploadDeployService | null = null;
   private apiServer: ApiServer | null = null;
-  /** What this node is, resolved once in the constructor (see `resolveNode`). Never reassigned. */
-  private readonly node: NodeIdentity;
-  /**
-   * The subnets a private listener keeps peers from, rebuilt by every
-   * `workerViolations` pass from the same interface snapshot as its checks;
-   * null while any violation stands. `acceptPeer` only reads it, so a
-   * connection never costs a `getifaddrs` call.
-   */
-  private peerSet: SubnetSet | null = null;
+  /** What this node is (`DROP_ROLE`), and everything that follows from it. */
+  private readonly node: WorkerNode;
   private buildLogService: BuildLogService | null = null;
   private logRetention: LogRetentionService | null = null;
   /** Periodic per-app disk accounting (Step 8c). */
@@ -1299,7 +1263,7 @@ export class DropPlatform {
       // the env-resolved list and silently fall back to every interface.
       apiHosts: config?.apiHosts ?? parseApiHosts(process.env.DROP_API_HOST),
     };
-    this.node = DropPlatform.resolveNode(config);
+    this.node = new WorkerNode(this.config, config ?? {}, process.env);
     this.eventBus = eventBus;
 
     // Initialize logger (console only initially, file logging enabled after dirs created)
@@ -1321,35 +1285,22 @@ export class DropPlatform {
     this.logger.platformEvent('starting');
     this.logger.info(`Drop root: ${this.config.dropRoot}`, 'CONFIG');
     this.logger.info(`Apps directory: ${this.config.appsDirectory}`, 'CONFIG');
-    this.logNodeRole();
+    for (const { level, message } of this.node.bootNotices(this.config.enableApi)) {
+      this.logger[level](message, 'CONFIG');
+    }
 
     this.eventBus.publish('platform:starting', { config: this.config as unknown as Record<string, unknown> });
 
     try {
-      // A worker never refuses to boot over a private address: it sees only the
-      // loopback entries here, and the rest become violations that keep the
-      // private listener closed (see `workerViolations`).
-      const apiHostSplit = this.apiHostSplit();
-      if (this.config.enableApi && apiHostSplit.addedLoopback) {
-        this.logger.info(
-          'As a worker the API always listens on 127.0.0.1 (the CLI and Caddy dial it), though DROP_API_HOST does not list it',
-          'CONFIG'
-        );
-      }
-      if (this.config.enableApi && apiHostSplit.narrowedWildcard) {
-        this.logger.warn(
-          `As a worker the API listens on ${apiHostSplit.fatal.join(', ')} only, not on every interface: ` +
-            `containers' DROP_API_URL (drop-host:${this.config.apiPort}) will not answer`,
-          'CONFIG'
-        );
-      }
-
-      // Fail-closed startup constraints: docker reachability, signup gate
+      // Fail-closed startup constraints: docker reachability, signup gate. A worker
+      // never refuses to boot over a private address: only the loopback entries are
+      // checked here, and the rest become violations that keep its private listener
+      // closed (see `WorkerNode`).
       await assertStartupConstraints({
         isolation: this.config.isolation,
         allowSignup: this.config.allowSignup,
         enableApiAuth: this.config.enableApiAuth,
-        apiHosts: this.config.enableApi ? apiHostSplit.fatal : undefined,
+        apiHosts: this.config.enableApi ? this.node.hosts.fatal : undefined,
       });
 
       // Say plainly which Tier B controls the DAEMON is providing. Everything
@@ -2708,107 +2659,6 @@ backup:
   }
 
   /**
-   * Resolve what this node is, once, from the env and any explicit config (which
-   * wins, like every other setting). Never throws: an unknown `DROP_ROLE` runs
-   * as a worker with the flag set, and `logNodeRole` says so at `start()`.
-   */
-  private static resolveNode(config: Partial<PlatformConfig> | undefined): NodeIdentity {
-    const resolved = resolveNodeRole(process.env.DROP_ROLE);
-    return {
-      role: config?.role ?? resolved.role,
-      roleKnown: config?.role !== undefined || resolved.known,
-      rawRole: process.env.DROP_ROLE,
-      nodeInterface: config?.nodeInterface ?? (process.env.DROP_NODE_INTERFACE?.trim() || DEFAULT_NODE_INTERFACE),
-      apiHostsDefaulted: config?.apiHosts === undefined && isApiHostUnset(process.env.DROP_API_HOST),
-    };
-  }
-
-  /** Say which role this node runs as; an unrecognised `DROP_ROLE` is an error, not a refusal. */
-  private logNodeRole(): void {
-    if (!this.node.roleKnown) {
-      this.logger.error(
-        `DROP_ROLE='${this.node.rawRole ?? ''}' is not 'standalone' or 'worker': running as a worker with its private API listener closed`,
-        'CONFIG'
-      );
-    } else {
-      this.logger.info(`Node role: ${this.node.role}`, 'CONFIG');
-    }
-  }
-
-  /** `DROP_API_HOST` split by what a failed bind means (see `splitApiHosts`). */
-  private apiHostSplit(): ReturnType<typeof splitApiHosts> {
-    return splitApiHosts(this.node.role, this.config.apiHosts);
-  }
-
-  /**
-   * Why a worker's private listener may not open; empty when it may. Computed
-   * from live config on every call so a re-evaluation sees current state.
-   * Never throws, and never stops a boot.
-   */
-  private workerViolations(): string[] {
-    const split = this.apiHostSplit();
-    // One snapshot for the checks and for the peer set, so they cannot disagree.
-    const interfaces = os.networkInterfaces();
-    const violations = workerEnvViolations({
-      roleKnown: this.node.roleKnown,
-      rawRole: this.node.rawRole,
-      isolation: this.config.isolation,
-      enableApiAuth: this.config.enableApiAuth,
-      allowSignup: this.config.allowSignup,
-      privateHosts: split.private,
-      wildcardListed: split.narrowedWildcard,
-      apiHostsDefaulted: this.node.apiHostsDefaulted,
-      nodeInterface: this.node.nodeInterface,
-      interfaces,
-      reservedSubnets: DOCKER_RESERVED_SUBNETS,
-    });
-    // Per-app state checks (access gates, granted API scopes, mcp auth) join
-    // these in a later step; the environment checks above are the whole list for now.
-    this.peerSet = violations.length === 0 ? buildPeerSet(interfaces, this.node.nodeInterface) : null;
-    return violations;
-  }
-
-  /**
-   * Whether a connection to a worker's private listener may stay: only a peer
-   * inside a subnet of the node interface, as of the last `workerViolations`
-   * pass (which the listener runs before it opens and then every re-check, so a
-   * tunnel that changed is honoured within one interval). Refuses everyone
-   * until a pass has cached a set. Never throws.
-   */
-  private acceptPeer(remoteAddress: string | undefined): boolean {
-    return isKnownPeer(this.peerSet, remoteAddress);
-  }
-
-  /**
-   * How the API server is told to listen. A standalone node binds every
-   * `DROP_API_HOST` entry as one fatal listener. A worker binds only its
-   * loopback entries that way and hands the rest to the gated, non-fatal
-   * private listener (see `splitApiHosts`).
-   */
-  private apiListenerConfig(): ApiListenConfig {
-    const split = this.apiHostSplit();
-    if (this.node.role !== 'worker') return { role: 'standalone', hosts: split.fatal };
-    return {
-      role: 'worker',
-      loopbackHosts: split.fatal,
-      privateListener: {
-        hosts: split.private,
-        gate: () => this.workerViolations(),
-        acceptPeer: remote => this.acceptPeer(remote),
-        log: (level, message) => this.logger[level](message, 'API'),
-      },
-    };
-  }
-
-  private nodeStatus(): NodeStatus {
-    return {
-      role: this.node.role,
-      roleKnown: this.node.roleKnown,
-      privateListener: this.apiServer?.getPrivateListenerStatus() ?? notApplicableStatus(),
-    };
-  }
-
-  /**
    * Start the REST API server
    */
   private async startApiServer(): Promise<void> {
@@ -2820,7 +2670,7 @@ backup:
 
     this.apiServer = createApiServer({
       port: this.config.apiPort,
-      listen: this.apiListenerConfig(),
+      listen: this.node.listenConfig((level, message) => this.logger[level](message, 'API')),
       credentialsPath,
       enableAuth: this.config.enableApiAuth,
       allowSignup: this.config.allowSignup,
@@ -2880,7 +2730,8 @@ backup:
       quiesce: (ms) => this.quiesce(ms),
       resumeFromQuiesce: () => this.resumeFromQuiesce(),
       isQuiesced: () => this.isQuiesced(),
-      nodeStatus: () => this.nodeStatus(),
+      nodeStatus: () =>
+        this.node.status(this.apiServer?.getPrivateListenerStatus(), this.apiServer?.getRefusalCounts()),
     });
 
     // Loopback is up and the ops are wired: a worker may now try its private
@@ -2888,7 +2739,7 @@ backup:
     await this.apiServer.reevaluate();
 
     // A worker's private addresses are not necessarily listening: the private listener logs its own state.
-    this.logger.info(`API server running on ${this.apiHostSplit().fatal.join(', ')} port ${this.config.apiPort}`, 'API');
+    this.logger.info(`API server running on ${this.node.hosts.fatal.join(', ')} port ${this.config.apiPort}`, 'API');
     if (this.config.enableApiAuth) {
       this.logger.info('API authentication: ENABLED', 'API');
       await this.writeLocalCliKey();

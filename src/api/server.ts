@@ -12,8 +12,9 @@ import * as path from 'path';
 import type { AddressInfo, Socket } from 'net';
 import { DEFAULT_API_HOSTS } from '../core/startup-constraints';
 import { isLoopbackHost } from '../utils/ip-address';
-import { PrivateListener, notApplicableStatus, type PrivateListenerStatus } from './private-listener';
+import { PrivateListener, type PrivateListenerOptions, type PrivateListenerStatus } from './private-listener';
 import { createPrivateFetch, RefusalLog, type ListenerLog } from './private-surface';
+import type { NodeDoor, NodeDoorRefusals } from './node-wire.types';
 import * as fs from 'fs';
 import * as fsp from 'fs/promises';
 import { errorHandler, HttpError } from './middleware/error';
@@ -78,29 +79,13 @@ const MCP_PATH_RE = /^\/api\/v1\/mcp$/;
 /** deploy_files allows up to 1.5 MB of summed file content — comfortably over the global 1 MB body cap. */
 const MCP_MAX_BODY_BYTES = 2 * 1024 * 1024;
 
-export interface ApiPrivateListenerConfig {
-  /** The private addresses to open. */
-  hosts: string[];
-  /**
-   * The current worker violations (`workerEnvViolations` and friends). The
-   * listener opens only while this returns an empty list. Required: a default
-   * that returned no violations would fail open.
-   */
-  gate: () => string[];
-  /** Whether to keep a connection from this remote address; the rest are destroyed on accept. */
-  acceptPeer: (remoteAddress: string | undefined) => boolean;
-  /** Retry delay for a bind that failed; defaults to 2s doubling to 60s. Exists so tests need not wait. */
-  backoff?: { initialMs: number; maxMs: number };
-  /** How often the gate is re-run while the listener is open; defaults to 60s. */
-  recheckMs?: number;
-  /** Where the listener and its refusals are reported; defaults to the console. */
-  log?: ListenerLog;
-  /**
-   * Called with each private server once it is listening. A test seam (to
-   * provoke a server error on the real socket); the platform does not set it.
-   */
-  onBound?: (host: string, server: ReturnType<typeof serve>) => void;
-}
+/** What a listener serves: the whole app, or only the private surface, behind its connection guard. */
+type ListenOptions =
+  | { kind: 'full' }
+  | { kind: 'private'; refusals: RefusalLog; onConnection: (socket: Socket) => void };
+
+/** The private listener's options as the caller gives them; the server supplies how to bind and counts what is refused. */
+export type ApiPrivateListenerConfig = Omit<PrivateListenerOptions, 'bind' | 'onRefused'>;
 
 /**
  * How the server listens, and what that makes of a bind failure.
@@ -183,7 +168,8 @@ export class ApiServer {
   private readonly listenConfig: ApiListenConfig;
   /** Null on a standalone node. */
   private readonly privateListener: PrivateListener | null;
-  private readonly refusals: RefusalLog;
+  /** One refusal log per restricted door; empty on a standalone node. */
+  private readonly refusalLogs: Partial<Record<NodeDoor, RefusalLog>> = {};
 
   constructor(config: ApiServerConfig) {
     this.config = {
@@ -244,26 +230,19 @@ export class ApiServer {
     this.app = new Hono();
 
     const priv = this.listenConfig.role === 'worker' ? this.listenConfig.privateListener : null;
-    const log = priv?.log ?? ((level, message) => console[level === 'info' ? 'log' : level](message));
-    this.refusals = new RefusalLog(log);
-    this.privateListener = priv
-      ? new PrivateListener({
-          hosts: priv.hosts,
-          gate: priv.gate,
-          bind: async host => {
-            const server = await this.listen(host, {
-              kind: 'private',
-              onConnection: socket => this.guardPeer(socket, priv.acceptPeer),
-            });
-            priv.onBound?.(host, server);
-            return server;
-          },
-          log,
-          backoff: priv.backoff,
-          recheckMs: priv.recheckMs,
-          refused: () => this.refusals.counts(),
-        })
-      : null;
+    this.privateListener = priv ? this.createPrivateListener(priv) : null;
+  }
+
+  private createPrivateListener(config: ApiPrivateListenerConfig): PrivateListener {
+    const log: ListenerLog = config.log ?? ((level, message) => console[level === 'info' ? 'log' : level](message));
+    const refusals = new RefusalLog('Private API', log);
+    this.refusalLogs.private = refusals;
+    return new PrivateListener({
+      ...config,
+      log,
+      bind: (host, onConnection) => this.listen(host, { kind: 'private', refusals, onConnection }),
+      onRefused: remote => refusals.connection(remote),
+    });
   }
 
   async initialize(): Promise<void> {
@@ -965,9 +944,11 @@ export class ApiServer {
     // listeners already open, so the platform never runs on part of the list.
     try {
       for (const host of hosts) {
-        this.servers.push(await this.listen(host, { kind: 'loopback' }));
+        this.servers.push(await this.listen(host, { kind: 'full' }));
       }
     } catch (err) {
+      // A failed start is final for the private door: once stopped it stays shut,
+      // even if start() is called again and succeeds.
       this.privateListener?.stop();
       this.closeListeners();
       throw err;
@@ -984,18 +965,16 @@ export class ApiServer {
   }
 
   /**
-   * Open one listener. A `private` one answers only `PRIVATE_SURFACE_PATHS`
-   * (the rest never reaches the app), whatever else is configured; `onConnection`
-   * sees each accepted socket before a byte is read from it.
+   * Open one listener. A `full` one serves the whole app. A `private` one answers
+   * only `PRIVATE_SURFACE_PATHS` (the rest never reaches the app), whatever else
+   * is configured; `onConnection` sees each accepted socket before a byte is read
+   * from it.
    */
-  private listen(
-    host: string,
-    options: { kind: 'loopback' | 'private'; onConnection?: (socket: Socket) => void }
-  ): Promise<ReturnType<typeof serve>> {
+  private listen(host: string, options: ListenOptions): Promise<ReturnType<typeof serve>> {
     return new Promise((resolve, reject) => {
       const server = serve(
         {
-          fetch: options.kind === 'private' ? createPrivateFetch(this.app.fetch, this.refusals) : this.app.fetch,
+          fetch: options.kind === 'private' ? createPrivateFetch(this.app.fetch, options.refusals) : this.app.fetch,
           port: this.config.port,
           hostname: host,
         },
@@ -1005,34 +984,13 @@ export class ApiServer {
           resolve(server);
         }
       );
-      if (options.onConnection) server.on('connection', options.onConnection);
+      if (options.kind === 'private') server.on('connection', options.onConnection);
       const onError = (err: Error): void => {
         server.close();
-        reject(new Error(`API server could not listen on ${host}:${this.config.port}: ${err.message}`));
+        reject(new Error(`API server could not listen on ${host}:${this.config.port}: ${err.message}`, { cause: err }));
       };
       server.once('error', onError);
     });
-  }
-
-  /**
-   * Keep a connection to a private listener only from a peer `acceptPeer`
-   * admits: a source inside the node interface's subnet. That turns away this
-   * node's own tenant containers and a neighbour on the provider's network, but
-   * a source address is not an identity: Docker masquerades another node's
-   * tenant traffic to that node's own WireGuard address, so the runbook's
-   * DOCKER-USER rule and M3's peer authentication are what close that path.
-   * A throwing check refuses the peer.
-   */
-  private guardPeer(socket: Socket, acceptPeer: ApiPrivateListenerConfig['acceptPeer']): void {
-    let accepted = false;
-    try {
-      accepted = acceptPeer(socket.remoteAddress);
-    } catch {
-      // a throwing check refuses the peer
-    }
-    if (accepted) return;
-    this.refusals.connection(socket.remoteAddress);
-    socket.destroy();
   }
 
   /** The address of every open fatal listener (all of a standalone node's, a worker's loopback ones), in listing order. */
@@ -1056,9 +1014,14 @@ export class ApiServer {
     await this.privateListener?.reevaluate();
   }
 
-  /** The private listener's state; `n/a` on a standalone node. */
-  getPrivateListenerStatus(): PrivateListenerStatus {
-    return this.privateListener?.status() ?? notApplicableStatus();
+  /** The private listener's state; null on a standalone node, which has none. */
+  getPrivateListenerStatus(): PrivateListenerStatus | null {
+    return this.privateListener?.status() ?? null;
+  }
+
+  /** What each restricted door has turned away since boot, keyed by door; empty on a standalone node. */
+  getRefusalCounts(): Partial<Record<NodeDoor, NodeDoorRefusals>> {
+    return Object.fromEntries(Object.entries(this.refusalLogs).map(([door, log]) => [door, log.counts()]));
   }
 
   async stop(): Promise<void> {

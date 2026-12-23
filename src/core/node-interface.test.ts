@@ -6,10 +6,10 @@ import {
   DEFAULT_NODE_INTERFACE,
   buildPeerSet,
   interfaceEntries,
-  isKnownPeer,
   nodeInterfaceViolations,
   type InterfaceMap,
 } from './node-interface';
+import { subnetSetHas, subnetSetOf } from '../utils/ip-address';
 import { DOCKER_DEFAULT_POOLS } from '../managers/runtime/container-config';
 import { N2_INTERFACES, iface } from './__testutils__/network-interfaces';
 
@@ -245,13 +245,13 @@ describe('nodeInterfaceViolations', () => {
   });
 });
 
-describe('buildPeerSet / isKnownPeer', () => {
+describe('buildPeerSet', () => {
   const interfaces: InterfaceMap = {
     wg0: [iface('10.99.0.2'), iface('fd99::2', 'IPv6'), iface('fe80::2', 'IPv6'), iface('169.254.9.9', 'IPv4', { cidr: '169.254.9.9/16' })],
     docker0: [iface('172.17.0.1', 'IPv4', { cidr: '172.17.0.1/16' })],
   };
   const peers = buildPeerSet(interfaces, 'wg0');
-  const check = (remote: string | undefined, set = peers): boolean => isKnownPeer(set, remote);
+  const check = (remote: string | undefined, set = peers): boolean => subnetSetHas(set, remote);
 
   it('accepts a peer inside a subnet of the node interface, IPv4 and IPv6', () => {
     expect(check('10.99.0.1')).toBe(true);
@@ -286,12 +286,12 @@ describe('buildPeerSet / isKnownPeer', () => {
     expect(check('fd99::1%wg0')).toBe(false);
   });
 
-  it('builds no set, so refuses everyone, when the interface is missing, has no usable cidr, or is a prototype key', () => {
-    expect(buildPeerSet(interfaces, 'wg9')).toBeNull();
-    expect(buildPeerSet(interfaces, '__proto__')).toBeNull();
-    expect(buildPeerSet({ wg0: [iface('10.99.0.2', 'IPv4', { cidr: null })] }, 'wg0')).toBeNull();
-    expect(buildPeerSet({ wg0: [iface('fe80::2', 'IPv6')] }, 'wg0')).toBeNull();
-    expect(isKnownPeer(null, '10.99.0.1')).toBe(false);
+  it('builds an empty set, so refuses everyone, when the interface is missing, has no usable cidr, or is a prototype key', () => {
+    expect(buildPeerSet(interfaces, 'wg9').cidrs).toEqual([]);
+    expect(buildPeerSet(interfaces, '__proto__').cidrs).toEqual([]);
+    expect(buildPeerSet({ wg0: [iface('10.99.0.2', 'IPv4', { cidr: null })] }, 'wg0').cidrs).toEqual([]);
+    expect(buildPeerSet({ wg0: [iface('fe80::2', 'IPv6')] }, 'wg0').cidrs).toEqual([]);
+    expect(check('10.99.0.1', subnetSetOf([]))).toBe(false);
   });
 
   it('never matches an IPv4 peer against an IPv6 subnet covering ::ffff:0:0/96', () => {
@@ -313,7 +313,7 @@ describe('buildPeerSet / isKnownPeer', () => {
   });
 
   it('ignores a malformed cidr instead of throwing', () => {
-    expect(buildPeerSet({ wg0: [iface('10.99.0.2', 'IPv4', { cidr: '10.99.0.2/99' })] }, 'wg0')).toBeNull();
-    expect(buildPeerSet({ wg0: [iface('10.99.0.2', 'IPv4', { cidr: 'garbage' })] }, 'wg0')).toBeNull();
+    expect(buildPeerSet({ wg0: [iface('10.99.0.2', 'IPv4', { cidr: '10.99.0.2/99' })] }, 'wg0').cidrs).toEqual([]);
+    expect(buildPeerSet({ wg0: [iface('10.99.0.2', 'IPv4', { cidr: 'garbage' })] }, 'wg0').cidrs).toEqual([]);
   });
 });

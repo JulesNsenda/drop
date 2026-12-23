@@ -111,11 +111,13 @@ export function cidrsOverlap(a: Cidr, b: Cidr): boolean {
 export interface SubnetSet {
   readonly ipv4: BlockList;
   readonly ipv6: BlockList;
+  /** The subnets the set was built from, so two sets can be compared (`coversSubnets`). */
+  readonly cidrs: readonly Cidr[];
 }
 
 /** A set holding exactly these subnets, for `subnetSetHas`. */
 export function subnetSetOf(cidrs: readonly Cidr[]): SubnetSet {
-  const set: SubnetSet = { ipv4: new BlockList(), ipv6: new BlockList() };
+  const set: SubnetSet = { ipv4: new BlockList(), ipv6: new BlockList(), cidrs: [...cidrs] };
   for (const { address, prefix, family } of cidrs) {
     try {
       set[family].addSubnet(address, prefix, family);
@@ -124,6 +126,12 @@ export function subnetSetOf(cidrs: readonly Cidr[]): SubnetSet {
     }
   }
   return set;
+}
+
+/** Whether every subnet of `inner` lies within a single subnet of `outer`, the same one or a wider one. */
+export function coversSubnets(outer: SubnetSet, inner: SubnetSet): boolean {
+  // A subnet with no longer a prefix that overlaps another contains it.
+  return inner.cidrs.every(c => outer.cidrs.some(d => d.prefix <= c.prefix && cidrsOverlap(c, d)));
 }
 
 /**

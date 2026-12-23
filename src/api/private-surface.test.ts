@@ -80,7 +80,7 @@ describe('RefusalLog', () => {
   let now: number;
   let lines: Array<[string, string]>;
   const make = (options?: { intervalMs?: number; maxKeys?: number }): RefusalLog =>
-    new RefusalLog((level, message) => lines.push([level, message]), { ...options, now: () => now });
+    new RefusalLog('Private API', (level, message) => lines.push([level, message]), { ...options, now: () => now });
 
   beforeEach(() => {
     now = 1_000_000;
@@ -114,7 +114,7 @@ describe('RefusalLog', () => {
 
   it('uses a monotonic clock by default', () => {
     const spy = jest.spyOn(performance, 'now');
-    const log = new RefusalLog(() => undefined);
+    const log = new RefusalLog('Private API', () => undefined);
     log.request('GET', '/a', undefined);
     expect(spy).toHaveBeenCalled();
     spy.mockRestore();
@@ -157,8 +157,25 @@ describe('RefusalLog', () => {
     expect(message.length).toBeLessThan(320);
   });
 
+  it('counts and budgets each door on its own, and names it in the line', () => {
+    const sink = (_level: string, message: string): number => lines.push(['warn', message]);
+    const first = new RefusalLog('Private API', sink, { maxKeys: 1, now: () => now });
+    const second = new RefusalLog('Worker loopback', sink, { maxKeys: 1, now: () => now });
+
+    first.request('GET', '/a', undefined);
+    first.request('GET', '/b', undefined); // the first door's key table is full
+    second.request('GET', '/a', undefined);
+
+    expect(first.counts()).toEqual({ requests: 2, connections: 0 });
+    expect(second.counts()).toEqual({ requests: 1, connections: 0 });
+    expect(lines.map(([, m]) => m)).toEqual([
+      'Private API door refused GET "/a" from "unknown"',
+      'Worker loopback door refused GET "/a" from "unknown"',
+    ]);
+  });
+
   it('survives a throwing sink', () => {
-    const log = new RefusalLog(() => {
+    const log = new RefusalLog('Private API', () => {
       throw new Error('sink is broken');
     });
     expect(() => log.request('GET', '/a', undefined)).not.toThrow();
@@ -208,7 +225,7 @@ describe('createPrivateFetch', () => {
 
   it('counts and logs each refusal, naming the peer from the runtime bindings', async () => {
     const lines: string[] = [];
-    const refusals = new RefusalLog((_level, message) => lines.push(message));
+    const refusals = new RefusalLog('Private API', (_level, message) => lines.push(message));
     const fetch = createPrivateFetch(inner, refusals);
     const env = { incoming: { socket: { remoteAddress: '10.99.0.9' } } };
 

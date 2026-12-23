@@ -28,3 +28,10 @@ export const N2_INTERFACES: InterfaceMap = {
   docker0: [iface('172.17.0.1', 'IPv4', { cidr: '172.17.0.1/16' })],
   'br-0123456789ab': [iface('172.18.0.1', 'IPv4', { cidr: '172.18.0.1/16' })],
 };
+
+/** A clean worker's: wg0 carries 10.99.0.2/24 and fd99::2/64, and docker0 sits beside it. */
+export const WG_INTERFACES: InterfaceMap = {
+  lo: [iface('127.0.0.1', 'IPv4', { cidr: '127.0.0.1/8', internal: true })],
+  wg0: [iface('10.99.0.2'), iface('fd99::2', 'IPv6')],
+  docker0: [iface('172.17.0.1', 'IPv4', { cidr: '172.17.0.1/16' })],
+};

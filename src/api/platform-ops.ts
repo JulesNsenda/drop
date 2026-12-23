@@ -22,8 +22,7 @@ import type { SuspensionRefusal } from '../managers/suspension/suspension-store'
 import type { AttachableServiceId, AttachServiceResult, DetachServiceResult } from './services-wire.types';
 import type { AccessGateVerdict } from '../managers/guardrail/access-gate';
 import type { DeployActorInfo } from '../managers/guardrail/deploy-breaker';
-import type { NodeRole } from '../core/node-role';
-import type { PrivateListenerStatus } from './private-listener';
+import type { NodeStatus } from './node-wire.types';
 import type { TokenCaller } from '../core/git-deploy/git-deploy.types';
 
 /**
@@ -252,13 +251,7 @@ export type SuspendAppResult =
 /** What `unsuspendApp` did: whether a record was lifted, or the same case-collision refusal. */
 export type UnsuspendAppResult = { unsuspended: boolean } | { refused: 'case-collision'; names: string[] };
 
-/** What this node is and whether its private listener is open (`DROP_ROLE`, multi-node M1). */
-export interface NodeStatus {
-  role: NodeRole;
-  /** False when `DROP_ROLE` held a value that is neither `standalone` nor `worker`. */
-  roleKnown: boolean;
-  privateListener: PrivateListenerStatus;
-}
+export type { NodeStatus };
 
 export interface PlatformOps {
   /**

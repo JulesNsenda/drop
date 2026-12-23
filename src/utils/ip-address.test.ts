@@ -3,6 +3,7 @@ import {
   subnetSetOf,
   canonicalHost,
   cidrsOverlap,
+  coversSubnets,
   isLinkLocalAddress,
   isLinkLocalV6,
   isLoopbackHost,
@@ -113,6 +114,35 @@ describe('cidrsOverlap', () => {
     ['different families', '10.99.0.2/24', 'fd99::2/64'],
   ])('disjoint: %s', (_label, a, b) => {
     expect(cidrsOverlap(c(a), c(b))).toBe(false);
+  });
+});
+
+describe('coversSubnets', () => {
+  const set = (...cidrs: string[]) => subnetSetOf(cidrs.map(text => parseCidr(text)!));
+
+  it.each([
+    ['the same subnet', ['10.99.0.3/24'], ['10.99.0.2/24']],
+    ['a wider one', ['10.99.0.2/20'], ['10.99.0.2/24']],
+    ['one more beside it', ['10.99.0.2/24', 'fd99::2/64'], ['10.99.0.2/24']],
+    ['nothing to cover', [], []],
+  ])('covers with %s', (_label, outer, inner) => {
+    expect(coversSubnets(set(...outer), set(...inner))).toBe(true);
+  });
+
+  it('covers both ways whatever the order, repeats or host bits', () => {
+    const a = set('10.99.0.2/24', 'fd99::2/64');
+    const b = set('fd99::9/64', '10.99.0.3/24', '10.99.0.2/24');
+    expect([coversSubnets(a, b), coversSubnets(b, a)]).toEqual([true, true]);
+  });
+
+  it.each([
+    ['a narrower one', ['10.99.0.2/25'], ['10.99.0.2/24']],
+    ['another network', ['10.99.1.2/24'], ['10.99.0.2/24']],
+    ['the other family', ['fd99::2/64'], ['10.99.0.2/24']],
+    ['one of two gone', ['10.99.0.2/24'], ['10.99.0.2/24', 'fd99::2/64']],
+    ['nothing', [], ['10.99.0.2/24']],
+  ])('does not cover with %s', (_label, outer, inner) => {
+    expect(coversSubnets(set(...outer), set(...inner))).toBe(false);
   });
 });
 

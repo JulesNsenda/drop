@@ -8,14 +8,15 @@
  * widens in M3, together with the control-plane proxy that needs it.
  *
  * This file owns what the network may reach (`requestAllowed`) and how a
- * refusal is counted and logged (`RefusalLog`). Until the worker's loopback
- * door lands (M1 item 6), a request Caddy forwards to a worker's loopback
+ * refusal is counted and logged (`RefusalLog`, one per door). Until the worker's loopback
+ * door lands (#448), a request Caddy forwards to a worker's loopback
  * listener still reaches the full API; that door will share both helpers
  * instead of copying them.
  */
 
 import { getPath } from 'hono/utils/url';
 import type { LogLevel } from '../utils/logger';
+import type { NodeDoorRefusals } from './node-wire.types';
 import { ErrorCodes, error } from './types';
 
 /** Exact paths (no prefix, no trailing slash, no encoded variants) reachable by GET and HEAD. */
@@ -53,12 +54,6 @@ function notFoundResponse(): Response {
   });
 }
 
-/** What a door has turned away since boot. */
-export interface RefusedCounts {
-  requests: number;
-  connections: number;
-}
-
 export type ListenerLogLevel = Exclude<LogLevel, 'debug'>;
 
 /** Where a listener and its door report. */
@@ -69,7 +64,8 @@ const MAX_LOGGED_PATH = 120;
 const MAX_LOGGED_REMOTE = 64;
 
 /**
- * Counts every refusal and logs the first of each kind per interval. A caller
+ * Counts one door's refusals and logs the first of each kind per interval. Each
+ * door has its own instance, so one cannot spend another's log budget. A caller
  * that cannot be trusted can send an endless stream of distinct paths, so the
  * log is rate-limited per (kind, method, path) or (remote), the number of keys
  * is capped, and what is logged is length-capped and quoted. The counters are
@@ -84,6 +80,8 @@ export class RefusalLog {
   private readonly now: () => number;
 
   constructor(
+    /** What the log lines call this door, e.g. `Private API`. */
+    private readonly door: string,
     private readonly sink: ListenerLog,
     options?: { intervalMs?: number; maxKeys?: number; now?: () => number }
   ) {
@@ -100,7 +98,7 @@ export class RefusalLog {
     const verb = method.slice(0, MAX_LOGGED_METHOD);
     this.logOnce(
       `request|${verb}|${shown}`,
-      `Private API door refused ${verb} ${shown} from ${remoteOf(remote)}`
+      `${this.door} door refused ${verb} ${shown} from ${remoteOf(remote)}`
     );
   }
 
@@ -109,11 +107,11 @@ export class RefusalLog {
     this.connections++;
     this.logOnce(
       `connection|${remoteOf(remote)}`,
-      `Private API door dropped a connection from ${remoteOf(remote)}: not a peer on the node interface`
+      `${this.door} door dropped a connection from ${remoteOf(remote)}: not a peer on the node interface`
     );
   }
 
-  counts(): RefusedCounts {
+  counts(): NodeDoorRefusals {
     return { requests: this.requests, connections: this.connections };
   }
 

@@ -32,6 +32,29 @@ export function resolveNodeRole(raw: string | undefined): { role: NodeRole; know
   return { role: 'worker', known: false };
 }
 
+/** What this node is, from `DROP_ROLE`, `DROP_NODE_INTERFACE` and `DROP_API_HOST`; resolved once and never reassigned. */
+export interface NodeIdentity {
+  role: NodeRole;
+  /** False when `DROP_ROLE` was neither `standalone` nor `worker` (the node then runs as a worker). */
+  roleKnown: boolean;
+  /** The `DROP_ROLE` value as written, for the message about an unknown one. */
+  rawRole: string | undefined;
+  /** `DROP_NODE_INTERFACE`: the interface every private host must be assigned to. */
+  nodeInterface: string;
+  /** `DROP_API_HOST` was unset or blank and no `apiHosts` was passed: a wildcard in the list is the default, not the operator's. */
+  apiHostsDefaulted: boolean;
+}
+
+/** What the boot log and the violation list both say about an unrecognised `DROP_ROLE`. */
+export function unknownRoleMessage(raw: string | undefined): string {
+  return (
+    `DROP_ROLE='${raw ?? ''}' is not 'standalone' or 'worker': running as a worker with its private API ` +
+    `listener closed. Set DROP_ROLE=worker. To run standalone instead, unset DROP_ROLE AND set ` +
+    `DROP_API_HOST=127.0.0.1: a standalone node binds every listed address with the full API, and refuses ` +
+    `to boot if one is missing.`
+  );
+}
+
 export interface ApiHostSplit {
   /**
    * Bound as one fatal listener each: a failure refuses the boot (unchanged
@@ -70,21 +93,12 @@ export function splitApiHosts(role: NodeRole, apiHosts: readonly string[]): ApiH
 }
 
 export interface WorkerEnvInput {
-  /** `resolveNodeRole(...).known` */
-  roleKnown: boolean;
-  /** The `DROP_ROLE` value as written, for the message about an unknown one. */
-  rawRole?: string;
+  identity: NodeIdentity;
+  /** `splitApiHosts(...)` of `DROP_API_HOST`. */
+  hosts: ApiHostSplit;
   isolation: IsolationMode;
   enableApiAuth: boolean;
   allowSignup: boolean;
-  /** `splitApiHosts(...).private`: the non-loopback, non-wildcard entries of `DROP_API_HOST`. */
-  privateHosts: string[];
-  /** `splitApiHosts(...).narrowedWildcard`: `DROP_API_HOST` listed a wildcard. */
-  wildcardListed: boolean;
-  /** `DROP_API_HOST` was unset or blank, so any wildcard in the list is the default, not the operator's. */
-  apiHostsDefaulted?: boolean;
-  /** `DROP_NODE_INTERFACE`: the interface every private host must be assigned to. */
-  nodeInterface: string;
   /** `os.networkInterfaces()`, passed in so the check stays pure. */
   interfaces: InterfaceMap;
   /** Ranges docker allocates from (drop-net, default pools): a node subnet must not overlap them. */
@@ -124,13 +138,11 @@ function privateEntryProblem(host: string, seen: Set<string>): string | null {
  * re-evaluates, and a throw would take the loopback surface down with it.
  */
 export function workerEnvViolations(input: WorkerEnvInput): string[] {
+  const { identity, hosts } = input;
   const violations: string[] = [];
 
-  if (!input.roleKnown) {
-    violations.push(
-      `DROP_ROLE='${input.rawRole ?? ''}' is not recognised, so this node runs as a worker. ` +
-        `Set DROP_ROLE=worker, or unset it for a standalone node.`
-    );
+  if (!identity.roleKnown) {
+    violations.push(unknownRoleMessage(identity.rawRole));
   }
   if (input.isolation !== 'docker') {
     violations.push(
@@ -144,14 +156,14 @@ export function workerEnvViolations(input: WorkerEnvInput): string[] {
     violations.push('A worker must not allow self-service signup. Disable DROP_ALLOW_SIGNUP.');
   }
 
-  if (input.wildcardListed) {
+  if (hosts.narrowedWildcard) {
     violations.push(
-      (input.apiHostsDefaulted
+      (identity.apiHostsDefaulted
         ? `DROP_API_HOST is unset, which listens on every interface. `
         : `DROP_API_HOST lists a wildcard address, which listens on every interface. `) +
         `List 127.0.0.1 and the WireGuard address instead (e.g. 127.0.0.1,10.99.0.2).`
     );
-  } else if (input.privateHosts.length === 0) {
+  } else if (hosts.private.length === 0) {
     violations.push(
       'No private address in DROP_API_HOST, so there is nothing for the private listener to open. ' +
         'List 127.0.0.1 and the WireGuard address (e.g. 127.0.0.1,10.99.0.2).'
@@ -160,7 +172,7 @@ export function workerEnvViolations(input: WorkerEnvInput): string[] {
 
   const seen = new Set<string>();
   const wellFormed: string[] = [];
-  for (const host of input.privateHosts) {
+  for (const host of hosts.private) {
     const problem = privateEntryProblem(host, seen);
     if (problem !== null) violations.push(problem);
     else wellFormed.push(host);
@@ -170,7 +182,7 @@ export function workerEnvViolations(input: WorkerEnvInput): string[] {
     violations.push(
       ...nodeInterfaceViolations({
         hosts: wellFormed,
-        nodeInterface: input.nodeInterface,
+        nodeInterface: identity.nodeInterface,
         interfaces: input.interfaces,
         reservedSubnets: input.reservedSubnets,
       })

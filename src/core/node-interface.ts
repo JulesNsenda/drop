@@ -10,7 +10,6 @@
 
 import type * as os from 'os';
 import {
-  subnetSetHas,
   subnetSetOf,
   type SubnetSet,
   canonicalHost,
@@ -193,17 +192,11 @@ function reservedOverlapViolations(
 }
 
 /**
- * The subnets of the node interface, the peers a private listener keeps; null
+ * The subnets of the node interface, the peers a private listener keeps; empty
  * when it has none usable (every connection is then refused). Link-local
  * entries are left out: a fe80::/10 or 169.254/16 peer is on the same wire, not
  * a tunnel peer.
  */
-export function buildPeerSet(interfaces: InterfaceMap, nodeInterface: string): SubnetSet | null {
-  const subnets = usableSubnets(interfaceEntries(interfaces, nodeInterface));
-  return subnets.length > 0 ? subnetSetOf(subnets) : null;
-}
-
-/** Whether a connecting peer is in the cached peer set. No set, or an unparseable address, refuses. Never throws. */
-export function isKnownPeer(peers: SubnetSet | null, remoteAddress: string | undefined): boolean {
-  return peers !== null && subnetSetHas(peers, remoteAddress);
+export function buildPeerSet(interfaces: InterfaceMap, nodeInterface: string): SubnetSet {
+  return subnetSetOf(usableSubnets(interfaceEntries(interfaces, nodeInterface)));
 }

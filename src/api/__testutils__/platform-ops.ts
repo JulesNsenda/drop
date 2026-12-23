@@ -26,7 +26,6 @@ import type {
   NodeStatus,
 } from '../platform-ops';
 import type { AccessGateVerdict } from '../../managers/guardrail/access-gate';
-import { notApplicableStatus } from '../private-listener';
 
 export function makePlatformOpsStub(overrides?: Partial<PlatformOps>): PlatformOps {
   return {
@@ -42,7 +41,15 @@ export function makePlatformOpsStub(overrides?: Partial<PlatformOps>): PlatformO
     nodeStatus: jest.fn().mockReturnValue({
       role: 'standalone',
       roleKnown: true,
-      privateListener: notApplicableStatus(),
+      privateListener: {
+        state: 'n/a',
+        configured: [],
+        addresses: [],
+        violations: [],
+        lastCheck: null,
+        bindErrors: [],
+        refused: {},
+      },
     } satisfies NodeStatus),
     attachService: jest.fn().mockResolvedValue({
       attached: true,
