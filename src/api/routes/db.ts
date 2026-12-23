@@ -11,7 +11,7 @@
 import { Hono, type Context } from 'hono';
 import { success, error, ErrorCodes } from '../types';
 import { NotFoundError } from '../middleware/error';
-import type { AuthContext } from '../middleware/auth';
+import { isAdminPrincipalId, type AuthContext } from '../middleware/auth';
 import { canAccess, interactiveSessionOnly } from '../access';
 import { getStateManager } from '../../managers/app/state-manager';
 import { getAppConfigServiceOrNull } from '../../managers/app/app-config';
@@ -225,6 +225,9 @@ db.get('/:name', async c => {
   // all.
   const app = getStateManager().getApp(name);
   const ownerUserId = app?.userId;
+  // No per-user limit applies to an admin's apps (see checkDbQuota and its siblings).
+  const ownerIsAdmin = ownerUserId ? await isAdminPrincipalId(ownerUserId) : false;
+  const limitFor = (max: number): number => (ownerIsAdmin ? 0 : max);
 
   // Read via the null-returning accessor, same shape as apps.ts's own
   // ephemeral read (~774): an uninitialised AppConfigService (tests / early
@@ -256,18 +259,18 @@ db.get('/:name', async c => {
     quota: {
       postgres: serviceQuotaState(
         ownerUserId,
-        getMaxDbsPerUser(),
+        limitFor(getMaxDbsPerUser()),
         Boolean(ownerUserId),
         dbProvisioner ? (n) => dbProvisioner.isProvisioned(n) : undefined
       ),
       redis: serviceQuotaState(
         ownerUserId,
-        getMaxRedisPerUser(),
+        limitFor(getMaxRedisPerUser()),
         ownerUserId !== undefined,
         redisProvisioner ? (n) => redisProvisioner.isProvisioned(n) : undefined
       ),
       // Truthy-gated like Postgres — see checkObjectStorageQuota (platform.ts).
-      'object-storage': objectStorageQuotaState(getMaxObjectStoragePerUser(), objectStorage.used),
+      'object-storage': objectStorageQuotaState(limitFor(getMaxObjectStoragePerUser()), objectStorage.used),
     },
   };
 
