@@ -79,7 +79,9 @@ export interface PrivateListenerOptions {
    * advance it. It starts over when the gate goes from clear to violated or back
    * (a failed pass counts as violated), and once the door has stayed fully open
    * for one re-check. A server error does not restart it, so an address lost
-   * before that can wait up to `maxMs`.
+   * before that can wait up to `maxMs`. A caller's `reevaluate()` may also try a
+   * missing address at once; and a violation written while an address is being
+   * bound is acted on by the next pass.
    */
   backoff?: { initialMs: number; maxMs: number };
   /** How often the gate is re-run while the listener is open (default 60s). Separate from the bind backoff. */

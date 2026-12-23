@@ -1,0 +1,102 @@
+/**
+ * The per-app features a worker does not support (epic #446, M1). One table, so
+ * that whatever refuses these features reads the same rules: the private door's
+ * gate today (`WorkerNode`), the write refusals later.
+ */
+
+import type { AppConfig } from '../managers/app/app-config';
+import { isRouteAppName } from '../utils/app-name';
+import { printableName } from '../utils/printable-name';
+
+export interface WorkerUnsupportedFeature {
+  id: 'access' | 'api-scopes' | 'mcp-auth-drop';
+  /** The `AppConfig` field that holds the feature. */
+  field: 'access' | 'grantedApiScopes' | 'mcp';
+  /**
+   * Whether this value of `field` uses the feature. The file behind it may have
+   * been edited by hand, so a value of the wrong shape counts as in use: fail closed.
+   */
+  uses: (value: unknown) => boolean;
+  /** Why not. True of a stored value and of a refused write alike. */
+  what: string;
+  /** How to clear the stored value of `app`. */
+  remedy: (app: string) => string;
+}
+
+/** A field that is not there, or a key with no value in the file. */
+const isAbsent = (value: unknown): boolean => value === undefined || value === null;
+
+export const WORKER_UNSUPPORTED: readonly WorkerUnsupportedFeature[] = [
+  {
+    // The share grants live in the same policy. A rule that allows nobody is still a gate.
+    id: 'access',
+    field: 'access',
+    uses: value => !isAbsent(value),
+    what: 'Access rules and shares are not supported on a worker.',
+    remedy: app =>
+      `Remove them with DELETE /api/v1/apps/${app}/access (anyone who can reach the app can then open it).`,
+  },
+  {
+    id: 'api-scopes',
+    field: 'grantedApiScopes',
+    uses: value => !isAbsent(value) && !(Array.isArray(value) && value.length === 0),
+    what: 'DROP API scopes are not supported on a worker.',
+    remedy: app =>
+      `Clear them with PUT /api/v1/apps/${app}/capabilities and {"scopes":[]}, which restarts the app.`,
+  },
+  {
+    id: 'mcp-auth-drop',
+    field: 'mcp',
+    uses: value => {
+      if (isAbsent(value)) return false;
+      if (typeof value !== 'object' || Array.isArray(value)) return true;
+      const { auth } = value as { auth?: unknown };
+      return !isAbsent(auth) && auth !== 'none';
+    },
+    what: 'mcp.auth: drop is not supported on a worker.',
+    // Not "change drop.yaml and redeploy": the update path does not re-read `mcp`, so the stored block stays.
+    remedy: app =>
+      `Either delete the app (DELETE /api/v1/apps/${app}: its secrets and data are lost) and deploy it ` +
+      `again with mcp.auth: none in its drop.yaml. Or set mcp.auth: none in ` +
+      `drop.yaml, stop DROP (this takes every app offline), delete the mcp block from ` +
+      `data/appconf/webapps/${app}.yaml and start DROP. With auth: none the endpoint is open unless the app ` +
+      `checks callers.`,
+  },
+];
+
+/** Used in place of a remedy that would put an unusable name into a URL or a path. */
+const UNNAMEABLE_REMEDY =
+  'Its name cannot be used in a URL or a path as it is: clear this in its file under data/appconf/webapps ' +
+  'with DROP stopped (this takes every app offline), then start DROP.';
+
+/**
+ * One line per app and feature, then one per config file that could not be
+ * loaded. Sorted, so that the same state always reads the same and is logged
+ * once: by app, and within an app in table order, which is how the `what` texts sort.
+ */
+export function workerStateViolations(
+  configs: readonly AppConfig[],
+  unreadableFiles: readonly string[]
+): string[] {
+  return [...configs.flatMap(violationsOf).sort(), ...unreadableFiles.map(unreadableViolation).sort()];
+}
+
+function violationsOf(config: AppConfig): string[] {
+  const usable = isRouteAppName(config.name);
+  return WORKER_UNSUPPORTED.filter(feature => feature.uses(config[feature.field])).map(feature => {
+    const remedy = usable ? feature.remedy(config.name) : UNNAMEABLE_REMEDY;
+    return `App '${printableName(config.name)}': ${feature.what} ${remedy}`;
+  });
+}
+
+function unreadableViolation(file: string): string {
+  const shown = printableName(file);
+  // A changed name must not be shown as a path: it would point at another file.
+  const which = shown === file ? `data/appconf/webapps/${file}` : `'${shown}' in data/appconf/webapps`;
+  return (
+    `Config file ${which} could not be loaded, so what its app uses cannot be checked, and the app may ` +
+    'be running without its access rule. Stop DROP (this takes every app offline), then repair the file ' +
+    "under the app's name ending .yaml (a newer file of that name may exist by then: merge into it, do " +
+    'not overwrite it), or remove it if the app has been deleted since. Then restart DROP.'
+  );
+}

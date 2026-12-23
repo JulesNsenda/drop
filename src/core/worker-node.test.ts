@@ -6,9 +6,11 @@
 import type { PrivateListenerStatus } from '../api/private-listener';
 import type { ApiListenConfig } from '../api/server';
 import { subnetSetHas } from '../utils/ip-address';
+import type { AppConfig } from '../managers/app/app-config';
+import { ORDINARY_APPS, appConfig } from './__testutils__/app-configs';
 import { N2_INTERFACES, WG_INTERFACES, iface } from './__testutils__/network-interfaces';
 import type { InterfaceMap } from './node-interface';
-import { WorkerNode, type WorkerNodeOverrides, type WorkerNodeSettings } from './worker-node';
+import { WorkerNode, type AppConfigReader, type WorkerNodeOverrides, type WorkerNodeSettings } from './worker-node';
 
 // Spy on the module WorkerNode calls through, not an ES namespace copy of it.
 const realOs: typeof import('os') = require('os');
@@ -22,13 +24,24 @@ function settings(overrides?: Partial<WorkerNodeSettings>): WorkerNodeSettings {
   return { apiHosts: HOSTS, apiPort: 3000, isolation: 'docker', enableApiAuth: true, allowSignup: false, ...overrides };
 }
 
+/** A reader of these loaded apps, with every file readable. */
+const loaded =
+  (configs: () => readonly AppConfig[]): AppConfigReader =>
+  () => ({ configs: configs(), unreadableFiles: [] });
+const noApps: AppConfigReader = loaded(() => []);
+
 function node(
   env: NodeJS.ProcessEnv = WORKER_ENV,
   overrideSettings?: Partial<WorkerNodeSettings>,
-  overrides: WorkerNodeOverrides = {}
+  overrides: WorkerNodeOverrides = {},
+  readConfigs: AppConfigReader = noApps
 ): WorkerNode {
-  return new WorkerNode(settings(overrideSettings), overrides, env);
+  return new WorkerNode(settings(overrideSettings), overrides, env, readConfigs);
 }
+
+/** A node that reads its app configs from `readConfigs`. */
+const nodeReading = (readConfigs: AppConfigReader, env: NodeJS.ProcessEnv = WORKER_ENV): WorkerNode =>
+  node(env, undefined, {}, readConfigs);
 
 function workerListen(worker: WorkerNode): WorkerListen {
   const listen = worker.listenConfig();
@@ -129,7 +142,7 @@ describe('gate', () => {
 
   it('reads the live settings on every pass', () => {
     const live = settings();
-    const built = new WorkerNode(live, {}, WORKER_ENV);
+    const built = new WorkerNode(live, {}, WORKER_ENV, noApps);
     expect(built.gate().violations).toEqual([]);
     live.allowSignup = true;
     expect(built.gate().violations.join('\n')).toMatch(/signup/);
@@ -237,6 +250,82 @@ describe('gate', () => {
       expect(violations.join('\n')).toMatch(/overlaps 'br-drop'/);
       expect(peers.cidrs).toEqual([]);
     });
+  });
+});
+
+describe('what the apps use (state checks)', () => {
+  const GATED = appConfig('shop', { access: { mode: 'drop-users', allow: [] } });
+  const NOT_LOADED = /^App configs are not loaded/;
+
+  it('passes an ordinary worker: docker, plain apps, a database, no access rules', () => {
+    stubInterfaces(N2_INTERFACES);
+    const { violations, peers } = nodeReading(loaded(() => ORDINARY_APPS)).gate();
+    expect(violations).toEqual([]);
+    expect(subnetSetHas(peers, '10.99.0.1')).toBe(true);
+  });
+
+  it('keeps the door shut, admitting nobody, over one app that uses a feature', () => {
+    const { violations, peers } = nodeReading(loaded(() => [...ORDINARY_APPS, GATED])).gate();
+    expect(violations).toEqual([expect.stringMatching(/App 'shop': Access rules/)]);
+    expect(peers.cidrs).toEqual([]);
+  });
+
+  it('lists the environment and the state violations together', () => {
+    const violations = node(WORKER_ENV, { allowSignup: true }, {}, loaded(() => [GATED])).gate().violations;
+    expect(violations).toHaveLength(2);
+    expect(violations[0]).toMatch(/signup/);
+    expect(violations[1]).toMatch(/App 'shop'/);
+  });
+
+  it('reads the configs again on every pass, for the gate and for status', () => {
+    let configs: AppConfig[] = [];
+    const built = nodeReading(loaded(() => configs));
+    expect(built.gate().violations).toEqual([]);
+
+    configs = [GATED];
+    expect(built.gate().violations).toHaveLength(1);
+    expect(built.status().privateListener.violations).toHaveLength(1);
+
+    configs = [];
+    expect(built.gate().violations).toEqual([]);
+  });
+
+  it('keeps the door shut over a config file that could not be loaded, with no app affected', () => {
+    const { violations, peers } = nodeReading(() => ({ configs: [], unreadableFiles: ['shop.yaml.unreadable-1'] })).gate();
+    expect(violations).toEqual([expect.stringMatching(/shop\.yaml\.unreadable-1 could not be loaded/)]);
+    expect(peers.cidrs).toEqual([]);
+  });
+
+  it('counts configs that are not loaded as a violation, not as an empty list', () => {
+    const built = nodeReading(() => null);
+    const { violations, peers } = built.gate();
+    expect(violations).toEqual([expect.stringMatching(NOT_LOADED)]);
+    expect(peers.cidrs).toEqual([]);
+    expect(built.violations()).toEqual([expect.stringMatching(NOT_LOADED)]);
+  });
+
+  it('fails closed when the configs cannot be read', () => {
+    const { violations, peers } = nodeReading(() => {
+      throw new Error('boom');
+    }).gate();
+    expect(violations).toEqual(['Worker checks could not run: boom']);
+    expect(peers.cidrs).toEqual([]);
+  });
+
+  it('never reads them on a standalone node', () => {
+    const readConfigs = jest.fn(loaded(() => [GATED]));
+    const built = nodeReading(readConfigs, {});
+    built.listenConfig();
+    expect(built.violations()).toEqual([]);
+    expect(built.status().privateListener.violations).toEqual([]);
+    built.bootNotices(true);
+    expect(readConfigs).not.toHaveBeenCalled();
+  });
+
+  it('says whether it is a worker, an unknown role included', () => {
+    expect(node({}).isWorker).toBe(false);
+    expect(node().isWorker).toBe(true);
+    expect(node({ DROP_ROLE: 'wroker' }).isWorker).toBe(true);
   });
 });
 

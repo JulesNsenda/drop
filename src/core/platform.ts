@@ -1281,7 +1281,12 @@ export class DropPlatform {
       // the env-resolved list and silently fall back to every interface.
       apiHosts: config?.apiHosts ?? parseApiHosts(process.env.DROP_API_HOST),
     };
-    this.node = new WorkerNode(this.config, config ?? {}, process.env);
+    this.node = new WorkerNode(this.config, config ?? {}, process.env, () => {
+      const service = this.appConfigService;
+      return service?.isInitialized()
+        ? { configs: service.getAllConfigs(), unreadableFiles: service.getUnreadableFiles() }
+        : null;
+    });
     this.eventBus = eventBus;
 
     // Initialize logger (console only initially, file logging enabled after dirs created)
@@ -2461,13 +2466,7 @@ backup:
     this.logger.info('Settings manager initialized', 'CONFIG');
 
     // Initialize app config service for per-app config files
-    const appConfigDir = path.join(this.config.dropRoot, 'data', 'appconf', 'webapps');
-    this.appConfigService = getAppConfigService({
-      configDir: appConfigDir,
-      webappsDir: this.config.appsDirectory,
-    });
-    await this.appConfigService.initialize();
-    this.logger.info(`App config service initialized (${this.appConfigService.getAllConfigs().length} configs loaded)`, 'CONFIG');
+    const appConfigService = await this.openAppConfigService();
 
     // Initialize secret manager for encrypted app secrets
     const secretStorePath = path.join(this.config.dropRoot, 'data', 'drop-svc', 'secrets.json');
@@ -2579,7 +2578,7 @@ backup:
     // app to slot `a`; only an app whose current release records slot `b` —
     // after a zero-downtime cutover — needs telling, and must be told before
     // anything below asks the runtime about it by name.
-    for (const cfg of this.appConfigService.getAllConfigs()) {
+    for (const cfg of appConfigService.getAllConfigs()) {
       const slot = cfg.runtimeSlot ?? cfg.currentRelease?.instance;
       if (slot === 'b') this.runtime.setLiveInstance(cfg.name, 'b');
     }
@@ -2674,6 +2673,26 @@ backup:
   /** Where the API's credential store lives (read, never written, by the role lookups here). */
   private credentialsStorePath(): string {
     return path.join(this.config.dropRoot, 'data', 'drop-svc', 'api-credentials.json');
+  }
+
+  /**
+   * Sets `appConfigService` before loading (`stop()` releases the singleton only when
+   * it is set), and hands it back loaded.
+   */
+  private async openAppConfigService(): Promise<AppConfigService> {
+    // An instance left by a load that threw, on a platform that was never stopped,
+    // would otherwise be handed back here, with its own folder and its own hook.
+    resetAppConfigService();
+    this.appConfigService = getAppConfigService({
+      configDir: path.join(this.config.dropRoot, 'data', 'appconf', 'webapps'),
+      webappsDir: this.config.appsDirectory,
+      // A worker's private door depends on what the apps use, so a write re-runs its
+      // gate. Before the API server exists there is no door to move.
+      onChange: this.node.isWorker ? () => this.apiServer?.reevaluate() : undefined,
+    });
+    await this.appConfigService.initialize();
+    this.logger.info(`App config service initialized (${this.appConfigService.getAllConfigs().length} configs loaded)`, 'CONFIG');
+    return this.appConfigService;
   }
 
   /**

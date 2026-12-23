@@ -43,11 +43,13 @@ jest.mock('../api', () => ({
 import { createApiServer } from '../api';
 import { WG_INTERFACES } from './__testutils__/network-interfaces';
 import { createPlatform, DropPlatform, PlatformConfig } from './platform';
+import { resetAppConfigService } from '../managers/app/app-config';
 import { getPlatformOps, resetPlatformOps } from '../api/platform-ops';
 
 interface Internals {
   revokeSuspendedKeys: () => Promise<void>;
   startApiServer: () => Promise<void>;
+  openAppConfigService: () => Promise<void>;
   ensureDirectories: () => Promise<void>;
   logger: { info: (...args: unknown[]) => void; warn: (...args: unknown[]) => void; error: (...args: unknown[]) => void };
 }
@@ -67,6 +69,7 @@ describe('DropPlatform node role (multi-node M1)', () => {
     mockServer.start.mockClear();
     delete process.env.DROP_ROLE;
     delete process.env.DROP_NODE_INTERFACE;
+    resetAppConfigService();
   });
 
   afterEach(async () => {
@@ -79,6 +82,7 @@ describe('DropPlatform node role (multi-node M1)', () => {
       else process.env[key] = value;
     }
     jest.restoreAllMocks();
+    resetAppConfigService();
     await fs.rm(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
@@ -364,7 +368,10 @@ describe('DropPlatform node role (multi-node M1)', () => {
       process.env.DROP_ROLE = 'worker';
       process.env.DROP_API_HOST = '127.0.0.1,10.99.0.2';
       stubInterfaces();
-      await serverConfigFor(makePlatform({ isolation: 'docker', enableApiAuth: true }));
+      const platform = makePlatform({ isolation: 'docker', enableApiAuth: true });
+      // What `initializeServices` does first: without loaded app configs the node reports a violation.
+      await (platform as unknown as Internals).openAppConfigService();
+      await serverConfigFor(platform);
 
       expect(getPlatformOps()!.nodeStatus()).toEqual({
         role: 'worker',

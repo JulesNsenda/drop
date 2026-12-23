@@ -5,8 +5,8 @@
  * what the node says about itself. The platform holds one and delegates.
  *
  * It keeps no state that changes: every answer is computed from the settings it
- * was given and the interfaces of the moment. The `PrivateListener` holds the
- * verdict it acts on.
+ * was given, and the interfaces and app configs of the moment. The
+ * `PrivateListener` holds the verdict it acts on.
  *
  * Nothing here refuses a boot (see node-role.ts).
  */
@@ -16,6 +16,7 @@ import type { GateVerdict, PrivateListenerStatus } from '../api/private-listener
 import type { ListenerLog, ListenerLogLevel } from '../api/private-surface';
 import type { ApiListenConfig } from '../api/server';
 import type { NodeStatus } from '../api/node-wire.types';
+import type { AppConfig } from '../managers/app/app-config';
 import { DOCKER_RESERVED_SUBNETS } from '../managers/runtime/container-config';
 import { subnetSetOf } from '../utils/ip-address';
 import { DEFAULT_NODE_INTERFACE, buildPeerSet } from './node-interface';
@@ -28,6 +29,22 @@ import {
   type NodeIdentity,
 } from './node-role';
 import { isApiHostUnset, type IsolationMode } from './startup-constraints';
+import { workerStateViolations } from './worker-state';
+
+export interface LoadedAppConfigs {
+  configs: readonly AppConfig[];
+  /** The names of the config files that could not be loaded. */
+  unreadableFiles: readonly string[];
+}
+
+/**
+ * The app configs as loaded right now, or null while they are not loaded: an
+ * empty list would read as "no app uses anything a worker does not support".
+ */
+export type AppConfigReader = () => LoadedAppConfigs | null;
+
+const CONFIGS_NOT_READY =
+  'App configs are not loaded, so the apps cannot be checked for features a worker does not support.';
 
 /**
  * The platform settings the node reads, held by reference. `apiHosts` is read
@@ -60,7 +77,8 @@ export class WorkerNode {
   constructor(
     private readonly settings: WorkerNodeSettings,
     overrides: WorkerNodeOverrides,
-    env: NodeJS.ProcessEnv
+    env: NodeJS.ProcessEnv,
+    private readonly readConfigs: AppConfigReader
   ) {
     const resolved = resolveNodeRole(env.DROP_ROLE);
     this.identity = {
@@ -71,6 +89,11 @@ export class WorkerNode {
       apiHostsDefaulted: overrides.apiHosts === undefined && isApiHostUnset(env.DROP_API_HOST),
     };
     this.hosts = splitApiHosts(this.identity.role, settings.apiHosts);
+  }
+
+  /** True for an unknown `DROP_ROLE` too. */
+  get isWorker(): boolean {
+    return this.identity.role === 'worker';
   }
 
   /**
@@ -97,15 +120,18 @@ export class WorkerNode {
     try {
       // One snapshot for the checks and for the peer set, so they cannot disagree.
       const interfaces = os.networkInterfaces();
-      const violations = workerEnvViolations({
-        identity: this.identity,
-        hosts: this.hosts,
-        isolation: this.settings.isolation,
-        enableApiAuth: this.settings.enableApiAuth,
-        allowSignup: this.settings.allowSignup,
-        interfaces,
-        reservedSubnets: DOCKER_RESERVED_SUBNETS,
-      });
+      const violations = [
+        ...workerEnvViolations({
+          identity: this.identity,
+          hosts: this.hosts,
+          isolation: this.settings.isolation,
+          enableApiAuth: this.settings.enableApiAuth,
+          allowSignup: this.settings.allowSignup,
+          interfaces,
+          reservedSubnets: DOCKER_RESERVED_SUBNETS,
+        }),
+        ...this.stateViolations(),
+      ];
       const peers =
         violations.length === 0 ? buildPeerSet(interfaces, this.identity.nodeInterface) : subnetSetOf([]);
       return { violations, peers };
@@ -113,6 +139,12 @@ export class WorkerNode {
       const reason = `Worker checks could not run: ${err instanceof Error ? err.message : String(err)}`;
       return { violations: [reason], peers: subnetSetOf([]) };
     }
+  }
+
+  /** What the apps use that a worker does not support. */
+  private stateViolations(): string[] {
+    const loaded = this.readConfigs();
+    return loaded === null ? [CONFIGS_NOT_READY] : workerStateViolations(loaded.configs, loaded.unreadableFiles);
   }
 
   /** Why the private listener may not open right now, for status reads. Writes nothing and never throws. */

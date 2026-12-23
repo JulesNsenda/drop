@@ -9,7 +9,7 @@
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
-import { AppConfigService } from './app-config';
+import { AppConfigService, NO_CHANGE } from './app-config';
 
 describe('AppConfigService runtime field', () => {
   let tmpDir: string;
@@ -319,6 +319,115 @@ describe('AppConfigService runtime field', () => {
       expect(cfg?.services).toBeUndefined();
       expect(cfg?.port).toBe(3000);
     });
+  });
+});
+
+describe('AppConfigService onChange and isInitialized', () => {
+  let tmpDir: string;
+  let configDir: string;
+  let webappsDir: string;
+
+  beforeEach(async () => {
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'drop-appconf-'));
+    configDir = path.join(tmpDir, 'appconf', 'webapps');
+    webappsDir = path.join(tmpDir, 'webapps');
+    await fs.mkdir(webappsDir, { recursive: true });
+  });
+
+  afterEach(async () => {
+    jest.restoreAllMocks();
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+
+  async function serviceWith(onChange?: () => unknown): Promise<AppConfigService> {
+    const service = new AppConfigService({ configDir, webappsDir, onChange });
+    await service.initialize();
+    return service;
+  }
+
+  /** The hook runs off the write chain, so give it its turn. */
+  const settle = (): Promise<void> => new Promise(resolve => setImmediate(resolve));
+
+  it('is initialized only once what is on disk has been loaded', async () => {
+    const service = new AppConfigService({ configDir, webappsDir });
+    expect(service.isInitialized()).toBe(false);
+    const loading = service.initialize();
+    expect(service.isInitialized()).toBe(false);
+    await loading;
+    expect(service.isInitialized()).toBe(true);
+  });
+
+  it('tells the hook after a save and after a delete, once the map shows the change', async () => {
+    const seen: Array<string[]> = [];
+    const service: AppConfigService = await serviceWith(() => seen.push(service.getAllConfigs().map(c => c.name)));
+
+    await service.upsertConfig('app', { type: 'nodejs' });
+    await settle();
+    expect(seen).toEqual([['app']]);
+
+    await service.deleteConfig('app');
+    await settle();
+    expect(seen).toEqual([['app'], []]);
+  });
+
+  it('is told when a loaded app’s file was already gone, and not when the delete fails', async () => {
+    const realFs: typeof fs = require('fs/promises');
+    const onChange = jest.fn();
+    const service = await serviceWith(onChange);
+    await service.upsertConfig('shop', { type: 'nodejs' });
+    await new Promise(resolve => setImmediate(resolve));
+    onChange.mockClear();
+    jest.spyOn(console, 'error').mockImplementation();
+
+    jest.spyOn(realFs, 'rm').mockRejectedValueOnce(Object.assign(new Error('no'), { code: 'EPERM' }));
+    expect(await service.deleteConfig('shop')).toBe(false);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(onChange).not.toHaveBeenCalled();
+
+    await fs.rm(path.join(configDir, 'shop.yaml'));
+    expect(await service.deleteConfig('shop')).toBe(true);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(onChange).toHaveBeenCalledTimes(1);
+    jest.restoreAllMocks();
+  });
+
+  it('is not told about a write that changed nothing', async () => {
+    const onChange = jest.fn();
+    const service = await serviceWith(onChange);
+    await service.upsertConfig('app', { type: 'nodejs' });
+    await settle();
+    onChange.mockClear();
+
+    await service.setAccessPolicy('app', () => NO_CHANGE);
+    await service.updateConfig('nobody', { port: 1 });
+    // Nothing to remove counts as deleted, and nothing loaded changed.
+    expect(await service.deleteConfig('nobody')).toBe(true);
+    await settle();
+
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, () => unknown]>([
+    [
+      'throws',
+      () => {
+        throw new Error('hook');
+      },
+    ],
+    ['rejects', () => Promise.reject(new Error('hook'))],
+    ['never settles', () => new Promise(() => undefined)],
+  ])('writes on as usual when the hook %s', async (_label, hook) => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation();
+    const onChange = jest.fn(hook);
+    const service = await serviceWith(onChange);
+
+    await expect(service.upsertConfig('app', { type: 'nodejs' })).resolves.toMatchObject({ name: 'app' });
+    await expect(service.updateConfig('app', { port: 3000 })).resolves.toMatchObject({ port: 3000 });
+    await expect(service.deleteConfig('app')).resolves.toBe(true);
+    await settle();
+
+    expect(onChange).toHaveBeenCalledTimes(3);
+    expect(warn).toHaveBeenCalledTimes(_label === 'never settles' ? 0 : 3);
   });
 });
 

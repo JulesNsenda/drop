@@ -629,11 +629,17 @@ const mayPass = (error: unknown): boolean => PASSING_ERRORS.has((error as NodeJS
 export interface AppConfigServiceOptions {
   configDir: string; // e.g., /var/drop/data/appconf/webapps
   webappsDir: string; // e.g., /var/drop/data/webapps
+  /**
+   * Told after a save or a delete changed what `getAllConfigs()` answers. Never
+   * awaited: a hook that is slow, throws or rejects has no effect on the write.
+   */
+  onChange?: () => unknown;
 }
 
 export class AppConfigService {
   private readonly configDir: string;
   private readonly webappsDir: string;
+  private readonly onChange: AppConfigServiceOptions['onChange'];
   private configs: Map<string, AppConfig> = new Map();
   private initialized = false;
   private readonly unreadableFiles: string[] = [];
@@ -648,6 +654,7 @@ export class AppConfigService {
   constructor(options: AppConfigServiceOptions) {
     this.configDir = options.configDir;
     this.webappsDir = options.webappsDir;
+    this.onChange = options.onChange;
   }
 
   /**
@@ -666,6 +673,11 @@ export class AppConfigService {
     await this.cleanupStaleConfigs();
 
     this.initialized = true;
+  }
+
+  /** True once `initialize()` has loaded what is on disk; before that an empty list means nothing. */
+  isInitialized(): boolean {
+    return this.initialized;
   }
 
   /**
@@ -816,6 +828,14 @@ export class AppConfigService {
     // progressive permission tightening.
     await writeFileAtomic(configPath, content, { mode: 0o600 });
     this.configs.set(config.name, config);
+    this.notifyChange();
+  }
+
+  /** Run `onChange` off the write chain, so it cannot fail or hold up the write that caused it. */
+  private notifyChange(): void {
+    void Promise.resolve()
+      .then(() => this.onChange?.())
+      .catch(error => console.warn('[app-config] change hook failed', error));
   }
 
   /**
@@ -1304,7 +1324,7 @@ export class AppConfigService {
         console.error(`[app-config] could not delete the config of '${printableName(appName)}' (${code})`);
         return false;
       }
-      this.configs.delete(appName);
+      if (this.configs.delete(appName)) this.notifyChange();
       return true;
     });
   }
