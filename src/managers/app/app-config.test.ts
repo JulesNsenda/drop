@@ -321,3 +321,230 @@ describe('AppConfigService runtime field', () => {
     });
   });
 });
+
+describe('AppConfigService loading and deleting config files', () => {
+  // The module's own `fs` calls, spied on: an ES namespace copy cannot be.
+  const realFs: typeof fs = require('fs/promises');
+  let tmpDir: string;
+  let configDir: string;
+  let webappsDir: string;
+  let errors: jest.SpyInstance;
+
+  beforeEach(async () => {
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'drop-appconf-'));
+    configDir = path.join(tmpDir, 'appconf', 'webapps');
+    webappsDir = path.join(tmpDir, 'webapps');
+    await fs.mkdir(configDir, { recursive: true });
+    for (const app of ['shop', 'web']) await fs.mkdir(path.join(webappsDir, app), { recursive: true });
+    errors = jest.spyOn(console, 'error').mockImplementation();
+  });
+
+  afterEach(async () => {
+    jest.restoreAllMocks();
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+
+  const put = (file: string, content: string): Promise<void> => fs.writeFile(path.join(configDir, file), content);
+  const listed = async (): Promise<string[]> => (await fs.readdir(configDir)).sort();
+
+  async function load(): Promise<AppConfigService> {
+    const service = new AppConfigService({ configDir, webappsDir });
+    await service.initialize();
+    return service;
+  }
+
+  it.each<[string, string, string]>([
+    ['cannot be parsed', 'access: [unclosed\nenv:\n  TOKEN: s3cret\n', 'BAD_INDENT|MISSING_CHAR|BAD_SCALAR_START'],
+    ['has a key twice', 'env:\n  TOKEN: s3cret\nenv: {}\n', 'DUPLICATE_KEY'],
+    ['is empty', '', 'NOT_A_MAPPING'],
+    ['is a list', '- TOKEN: s3cret\n', 'NOT_A_MAPPING'],
+    ['is a bare string', 's3cret\n', 'NOT_A_MAPPING'],
+  ])('sets aside a file that %s, intact, and loads the others', async (_label, content, code) => {
+    await put('shop.yaml', content);
+    await put('web.yaml', 'name: web\n');
+
+    const service = await load();
+
+    const [aside] = service.getUnreadableFiles();
+    expect(aside).toMatch(/^shop\.yaml\.unreadable-\d+$/);
+    expect(await listed()).toEqual([aside, 'web.yaml'].sort());
+    expect(await fs.readFile(path.join(configDir, aside), 'utf-8')).toBe(content);
+    expect(service.getAllConfigs().map(c => c.name)).toEqual(['web']);
+    const logged = errors.mock.calls.join('\n');
+    expect(logged).toMatch(new RegExp(`could not load shop\\.yaml \\((${code})\\), kept as ${aside}`));
+    expect(logged).not.toContain('s3cret');
+  });
+
+  it('cannot have the set-aside file written over by a new config of that name', async () => {
+    await put('shop.yaml', 'access: [unclosed');
+    const service = await load();
+
+    await service.upsertConfig('shop', { type: 'nodejs' });
+
+    const [aside] = service.getUnreadableFiles();
+    expect(await fs.readFile(path.join(configDir, aside), 'utf-8')).toBe('access: [unclosed');
+    expect(await listed()).toEqual(['shop.yaml', aside].sort());
+  });
+
+  it('lists a file set aside earlier at every load, until it is removed or repaired', async () => {
+    await put('shop.yaml.unreadable-100', 'access: [unclosed');
+    await put('web.yaml.unreadable-200', 'name: web\n');
+
+    for (let boot = 0; boot < 2; boot++) {
+      const service = await load();
+      expect(service.getUnreadableFiles().sort()).toEqual(['shop.yaml.unreadable-100', 'web.yaml.unreadable-200']);
+      expect(service.getAllConfigs()).toEqual([]);
+    }
+
+    await fs.rm(path.join(configDir, 'shop.yaml.unreadable-100'));
+    await fs.rename(path.join(configDir, 'web.yaml.unreadable-200'), path.join(configDir, 'web.yaml'));
+    const repaired = await load();
+    expect(repaired.getUnreadableFiles()).toEqual([]);
+    expect(repaired.getAllConfigs().map(c => c.name)).toEqual(['web']);
+  });
+
+  it('leaves alone what is not a config file: a temp file of a write, notes, a swap file', async () => {
+    for (const file of ['.shop.yaml.1.ab.tmp', 'notes.txt', '.shop.yaml.swp', 'shop.yaml.bak']) await put(file, ':[');
+
+    const service = await load();
+
+    expect(service.getUnreadableFiles()).toEqual([]);
+    expect((await listed()).length).toBe(4);
+  });
+
+  it('lists a folder under a config name without moving it, and goes on loading', async () => {
+    await fs.mkdir(path.join(configDir, 'shop.yaml'));
+    await put('web.yaml', 'name: web\n');
+
+    const service = await load();
+
+    expect(service.getUnreadableFiles()).toEqual(['shop.yaml']);
+    expect(await listed()).toEqual(['shop.yaml', 'web.yaml']);
+    expect(service.getAllConfigs().map(c => c.name)).toEqual(['web']);
+  });
+
+  it('keeps the record, under the file’s own name, when it cannot be renamed', async () => {
+    await put('shop.yaml', 'access: [unclosed');
+    jest.spyOn(realFs, 'rename').mockRejectedValue(Object.assign(new Error('no'), { code: 'EPERM' }));
+
+    const service = await load();
+
+    expect(service.getUnreadableFiles()).toEqual(['shop.yaml']);
+    expect(await listed()).toEqual(['shop.yaml']);
+    expect(errors.mock.calls.join('\n')).toMatch(/could not load shop\.yaml \(\w+\), left in place/);
+  });
+
+  it('takes the app’s name from the file, whatever the content says', async () => {
+    await put('shop.yaml', 'name: web\nport: 3001\n');
+    await put('web.yaml', 'port: 3002\n');
+
+    const service = await load();
+
+    expect(service.getAllConfigs().map(c => [c.name, c.port]).sort()).toEqual([
+      ['shop', 3001],
+      ['web', 3002],
+    ]);
+  });
+
+  it('does not read a .yml file: it is logged, left where it is and never a fallback', async () => {
+    await put('shop.yml', 'port: 2\n');
+    await put('web.yaml', 'access: [unclosed');
+    await put('web.yml', 'port: 2\n');
+    await put('api.YML', ':[');
+    const warnings = jest.spyOn(console, 'warn').mockImplementation();
+
+    const service = await load();
+
+    expect(service.getAllConfigs()).toEqual([]);
+    expect(service.getUnreadableFiles()).toEqual([expect.stringMatching(/^web\.yaml\.unreadable-/)]);
+    expect(warnings.mock.calls.join('\n')).toMatch(/shop\.yml is not read[\s\S]*web\.yml is not read/);
+    expect(await service.deleteConfig('shop')).toBe(true);
+    expect(await listed()).toEqual(expect.arrayContaining(['api.YML', 'shop.yml', 'web.yml']));
+  });
+
+  it('lists a config file whose extension is not in lower case, without renaming it, at every load', async () => {
+    await put('shop.YAML', 'access:\n  mode: drop-users\n  allow: []\n');
+
+    for (let boot = 0; boot < 2; boot++) {
+      const service = await load();
+      expect(service.getAllConfigs()).toEqual([]);
+      expect(service.getUnreadableFiles()).toEqual(['shop.YAML']);
+    }
+
+    expect(await listed()).toEqual(['shop.YAML']);
+    expect(errors.mock.calls.join('\n')).toMatch(/shop\.YAML is not used under this name/);
+  });
+
+  describe('when the file system fails for a moment', () => {
+    const failure = (code: string) => Object.assign(new Error(code), { code });
+    const reads = () => jest.spyOn(realFs, 'readFile');
+
+    it.each(['EBUSY', 'EACCES', 'EPERM', 'EMFILE', 'EIO'])(
+      'reads again after %s, and loads the file',
+      async code => {
+        await put('shop.yaml', 'port: 1\n');
+        const read = reads().mockRejectedValueOnce(failure(code)).mockRejectedValueOnce(failure(code));
+
+        const service = await load();
+
+        expect(service.getConfig('shop')?.port).toBe(1);
+        expect(service.getUnreadableFiles()).toEqual([]);
+        expect(read).toHaveBeenCalledTimes(3);
+      }
+    );
+
+    it('sets a file aside after three reads that fail', async () => {
+      await put('shop.yaml', 'port: 1\n');
+      const read = reads().mockRejectedValue(failure('EBUSY'));
+
+      const service = await load();
+
+      expect(service.getUnreadableFiles()).toEqual([expect.stringMatching(/^shop\.yaml\.unreadable-/)]);
+      expect(read).toHaveBeenCalledTimes(3);
+    });
+
+    it.each<[string, string, (() => void) | null]>([
+      ['a file that does not parse', 'access: [unclosed', null],
+      ['a failure that will not pass', 'port: 1\n', () => jest.spyOn(realFs, 'readFile').mockRejectedValue(failure('EISDIR'))],
+    ])('does not read %s again', async (_label, content, fail) => {
+      await put('shop.yaml', content);
+      fail?.();
+      const read = fail ? jest.mocked(realFs.readFile) : reads();
+
+      await load();
+
+      expect(read).toHaveBeenCalledTimes(1);
+    });
+
+    it('renames again after a rename that fails for a moment', async () => {
+      await put('shop.yaml', 'access: [unclosed');
+      const rename = jest.spyOn(realFs, 'rename').mockRejectedValueOnce(failure('EBUSY'));
+
+      const service = await load();
+
+      expect(service.getUnreadableFiles()).toEqual([expect.stringMatching(/^shop\.yaml\.unreadable-/)]);
+      expect(rename).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  it('counts a file that is already gone as deleted, and drops the entry', async () => {
+    await put('shop.yaml', 'port: 1\n');
+    const service = await load();
+    await fs.rm(path.join(configDir, 'shop.yaml'));
+
+    expect(await service.deleteConfig('shop')).toBe(true);
+
+    expect(service.getConfig('shop')).toBeUndefined();
+  });
+
+  it('logs any other failure to delete, keeps the entry and answers false', async () => {
+    await put('shop.yaml', 'port: 1\n');
+    const service = await load();
+    jest.spyOn(realFs, 'rm').mockRejectedValue(Object.assign(new Error('no'), { code: 'EPERM' }));
+
+    expect(await service.deleteConfig('shop')).toBe(false);
+
+    expect(service.getConfig('shop')).toBeDefined();
+    expect(errors.mock.calls.join('\n')).toMatch(/could not delete the config of 'shop' \(EPERM\)/);
+  });
+});
