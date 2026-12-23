@@ -9,6 +9,7 @@ import * as crypto from 'crypto';
 import { success, error, ErrorCodes } from '../types';
 import { ValidationError } from '../middleware/error';
 import { AuthContext } from '../middleware/auth';
+import { agentScopesOf } from '../agent-scopes';
 import { getGitDeployService } from '../../core/git-deploy';
 import { AppInProgressError, AppSuspendedError, getPlatformOps } from '../platform-ops';
 import { appSuspendedResponse } from './suspension-response';
@@ -104,6 +105,7 @@ gitDeploy.post('/deploy', async (c) => {
     body.principalId = auth?.principalId;
     body.agentCaller = auth?.kind === 'agent';
     body.callerIsAdmin = auth?.role === 'admin';
+    body.agentScopes = agentScopesOf(auth);
 
     // null and "" mean "no token", the same as leaving it out.
     if ((body.tokenId as unknown) === null || body.tokenId === '') delete body.tokenId;

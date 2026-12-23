@@ -37,7 +37,7 @@ import { spawn } from 'child_process';
 import * as output from '../utils/output';
 import { getDaemonStatus } from './serve';
 import * as pm2Client from '../../managers/process/pm2-client';
-import { DROP_SVC_FILES } from './backup';
+import { DROP_SVC_FILES, setAsideReservedNames } from './backup';
 import { superuserPasswordPath } from '../../managers/database/superuser-auth';
 
 const isWindows = process.platform === 'win32';
@@ -366,6 +366,13 @@ export function createRestoreCommand(): Command {
           try {
             await copyFileStorePreservingMode(path.join(backupDir, file), path.join(svcDir, file));
             filesRestored++;
+            // The restored file replaces one DROP could not read: its set-aside
+            // copies are renamed, or new names would stay refused.
+            if (file === 'reserved-names.json') {
+              for (const aside of await setAsideReservedNames(svcDir)) {
+                await fs.rename(path.join(svcDir, aside), path.join(svcDir, `before-restore.${aside}`));
+              }
+            }
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
             output.error(`Failed to restore ${file}: ${msg}`);

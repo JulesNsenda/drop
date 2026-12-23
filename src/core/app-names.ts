@@ -14,6 +14,7 @@ import { pathTaken } from '../utils/paths';
 import type { AppStateManager } from '../managers/app/state-manager';
 import type { AppConfigService } from '../managers/app/app-config';
 import { getSuspensionStore } from '../managers/suspension';
+import { getReservedNameStore } from '../managers/app/reserved-names';
 import { isReservedName } from '../managers/runtime/platform-containers';
 
 /**
@@ -49,6 +50,10 @@ export function caseVariantsOf(
  * name that collides in case with another app. With the suspension store
  * unreadable, every name is taken (fail closed).
  *
+ * So is a name reserved for someone other than `forOwner`: a deleted app's name
+ * stays with its owner while its data is kept (`null` owns no reservation).
+ * With that store unreadable, every name is taken.
+ *
  * Fails CLOSED: with no config service the recorded names cannot be read, and
  * "nothing recorded" must not read as "free".
  *
@@ -59,7 +64,12 @@ export function caseVariantsOf(
  */
 export function isNameTaken(
   name: string,
-  deps: { stateManager: AppStateManager; appConfigService?: AppConfigService; ownGroup?: string }
+  deps: {
+    stateManager: AppStateManager;
+    appConfigService?: AppConfigService;
+    ownGroup?: string;
+    forOwner: string | null;
+  }
 ): boolean {
   if (!deps.appConfigService) return true;
   // An unreadable suspension store cannot say which names it holds. (An UNLOADED one is not
@@ -88,8 +98,13 @@ export function isNameTaken(
     }
     if (same(config.name)) ownChildExists = true;
   }
-  // The container's own existing child keeps its (possibly suspended) name.
-  return !ownChildExists && getSuspensionStore().list().some((record) => same(record.name));
+  // The container's own existing child keeps its (possibly suspended) name. A
+  // reservation is not lifted here: whether an existing entry is the caller's own
+  // depends on its owner, which the monorepo expansion decides before asking.
+  return (
+    (!ownChildExists && getSuspensionStore().list().some((record) => same(record.name))) ||
+    getReservedNameStore().refusesNewName(name, deps.forOwner)
+  );
 }
 
 /**
@@ -101,7 +116,8 @@ export function isNameTaken(
  * plain file too), because "not in state" is not "free": a folder-dropped app
  * is never in state. Admins, and callers with no account at all (auth off),
  * are trusted to adopt a folder they dropped and to name things as they like,
- * so they are never refused here; pass `callerIsAdmin: true` for either.
+ * so they are never refused here (a monorepo's new services and new group are
+ * held to the reservations even then); pass `callerIsAdmin: true` for either.
  *
  * The monorepo expansion asks `isNameTaken` directly, with its own trust
  * decision (see `containerTrusted` in platform.ts).
@@ -113,11 +129,16 @@ export async function isNewNameRefused(
     appsDirectory: string;
     stateManager: AppStateManager;
     appConfigService?: AppConfigService;
+    forOwner: string | null;
   }
 ): Promise<boolean> {
   // Before the admin exemption: such a name can never run under docker, so no caller benefits from it.
   if (isReservedName(name)) return true;
   if (deps.callerIsAdmin) return false;
   if (await pathTaken(path.join(deps.appsDirectory, name))) return true;
-  return isNameTaken(name, { stateManager: deps.stateManager, appConfigService: deps.appConfigService });
+  return isNameTaken(name, {
+    stateManager: deps.stateManager,
+    appConfigService: deps.appConfigService,
+    forOwner: deps.forOwner,
+  });
 }

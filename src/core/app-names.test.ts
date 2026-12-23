@@ -3,6 +3,7 @@ import * as path from 'path';
 import * as fs from 'fs/promises';
 import { caseVariantsOf, isNameTaken, isNewNameRefused } from './app-names';
 import { getSuspensionStore, resetSuspensionStore } from '../managers/suspension';
+import { getReservedNameStore, resetReservedNameStore } from '../managers/app/reserved-names';
 import { AppConfigService } from '../managers/app/app-config';
 import { getStateManager, resetStateManager } from '../managers/app/state-manager';
 
@@ -26,7 +27,7 @@ describe('isNameTaken', () => {
   });
 
   const check = (name: string, ownGroup?: string) =>
-    isNameTaken(name, { stateManager: getStateManager(), appConfigService: acs, ownGroup });
+    isNameTaken(name, { stateManager: getStateManager(), appConfigService: acs, ownGroup, forOwner: null });
 
   it('is true for an existing app, a state group, a config group and a recorded container, ignoring case', async () => {
     await getStateManager().registerApp('Existing', '/x');
@@ -54,6 +55,7 @@ describe('isNameTaken', () => {
             appsDirectory: path.join(tempDir, 'apps'),
             stateManager: getStateManager(),
             appConfigService: acs,
+            forOwner: null,
           })
         ).toBe(true);
       }
@@ -69,6 +71,7 @@ describe('isNameTaken', () => {
           appsDirectory: path.join(tempDir, 'apps'),
           stateManager: getStateManager(),
           appConfigService: acs,
+          forOwner: null,
         })
       ).toBe(true);
     }
@@ -79,6 +82,7 @@ describe('isNameTaken', () => {
         appsDirectory: path.join(tempDir, 'apps'),
         stateManager: getStateManager(),
         appConfigService: acs,
+        forOwner: null,
       })
     ).toBe(true);
     // `drop-build-*` is the build container namespace.
@@ -131,12 +135,34 @@ describe('isNameTaken', () => {
     expect(check('fresh-app')).toBe(true);
   });
 
+  it('is true for a reserved name, ignoring case, except for its owner', async () => {
+    resetReservedNameStore();
+    await getReservedNameStore(path.join(tempDir, 'reserved-names.json')).load();
+    await getReservedNameStore().reserve('Kept-Shop', 'alice');
+    const deps = { stateManager: getStateManager(), appConfigService: acs };
+
+    expect(isNameTaken('kept-shop', { ...deps, forOwner: 'bob' })).toBe(true);
+    expect(isNameTaken('kept-shop', { ...deps, forOwner: null })).toBe(true);
+    expect(isNameTaken('kept-shop', { ...deps, forOwner: 'alice' })).toBe(false);
+    resetReservedNameStore();
+  });
+
+  it("counts a reservation even for a container's own child, whose owner it cannot tell", async () => {
+    resetReservedNameStore();
+    await getReservedNameStore(path.join(tempDir, 'reserved-names.json')).load();
+    await acs.upsertSystemConfig('acme-web', { type: 'static', group: 'acme', groupContainer: 'acme-repo' });
+    await getReservedNameStore().reserve('acme-web', 'alice');
+
+    expect(check('acme-web', 'acme')).toBe(true);
+    resetReservedNameStore();
+  });
+
   it('is false for a fresh name', () => {
     expect(check('fresh-app')).toBe(false);
   });
 
   it('fails CLOSED when the config service is unavailable', () => {
-    expect(isNameTaken('fresh-app', { stateManager: getStateManager() })).toBe(true);
+    expect(isNameTaken('fresh-app', { stateManager: getStateManager(), forOwner: null })).toBe(true);
   });
 
   it("does not count a container's own child as a rival, but still counts a recorded container", async () => {

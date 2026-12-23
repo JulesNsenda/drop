@@ -110,6 +110,25 @@ export function scopesAllowCreate(scopes: string[] | undefined): boolean {
   return (scopes ?? []).some((s) => normalizeAgentScope(s) === SCOPE_APPS_CREATE);
 }
 
+/** The scopes that limit a caller: set for an agent token (no role), else undefined. */
+export function agentScopesOf(auth: { role: string; scopes?: string[] } | undefined): string[] | undefined {
+  return auth?.role === 'none' ? (auth.scopes ?? []) : undefined;
+}
+
+/**
+ * Whose reservations count as the caller's own for `appName` (see
+ * reserved-names): an agent token stands for its account only on an app its
+ * scopes already cover. Null is nobody.
+ */
+export function reservationOwner(
+  userId: string | undefined,
+  agentScopes: string[] | undefined,
+  appName: string
+): string | null {
+  if (agentScopes && !scopesAllow(agentScopes, appName, 'deploy')) return null;
+  return userId ?? null;
+}
+
 export interface ScopeMintCheck {
   ok: boolean;
   /** Populated when ok is false. Safe to return to the caller — names only. */

@@ -347,9 +347,10 @@ export async function removeAsideDir(aside: string): Promise<boolean> {
       await makeWritable(path.join(entry, child));
     }
   };
+  const options = { recursive: true, force: true, maxRetries: 5, retryDelay: 100 };
   try {
     try {
-      await fs.rm(aside, { recursive: true, force: true });
+      await fs.rm(aside, options);
       return true;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
@@ -358,7 +359,7 @@ export async function removeAsideDir(aside: string): Promise<boolean> {
     await makeWritable(aside).catch((err: NodeJS.ErrnoException) => {
       if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') throw err;
     });
-    await fs.rm(aside, { recursive: true, force: true });
+    await fs.rm(aside, options);
     return true;
   } catch {
     console.warn('[toolchain] could not remove a moved-aside node_modules');

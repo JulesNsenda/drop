@@ -65,6 +65,8 @@ export const DROP_SVC_FILES = [
   // Admin app suspensions. Without it a restore silently lifts every
   // suspension made before the backup.
   'suspensions.json',
+  // Names reserved for a deleted app's owner while its data is kept.
+  'reserved-names.json',
   // object-storage-credential.json (the AWS admin key) is deliberately NOT
   // here. It is encrypted under encryption.key, which IS in a backup, so
   // including it would put the operator's AWS key and the key that opens it in
@@ -72,6 +74,12 @@ export const DROP_SVC_FILES = [
   'encryption.key',
   '.pg-superuser',
 ];
+
+/** Copies of reserved-names.json that DROP set aside as unreadable (see reserved-names). */
+export async function setAsideReservedNames(svcDir: string): Promise<string[]> {
+  const files = await fs.readdir(svcDir).catch(() => [] as string[]);
+  return files.filter((file) => file.startsWith('reserved-names.json.corrupt-'));
+}
 
 async function copyIfExists(src: string, destDir: string): Promise<boolean> {
   try {
@@ -262,6 +270,12 @@ export function createBackupCommand(): Command {
         // 1. File-based stores
         const svcDir = path.join(dataDir, 'drop-svc');
         let filesCopied = 0;
+        for (const file of await setAsideReservedNames(svcDir)) {
+          output.warn(
+            `${path.join(svcDir, file)} is a reserved-names file DROP could not read; it is not backed up. ` +
+              'See "Names of deleted apps" in the README.'
+          );
+        }
         for (const file of DROP_SVC_FILES) {
           if (await copyIfExists(path.join(svcDir, file), partialDir)) filesCopied++;
         }

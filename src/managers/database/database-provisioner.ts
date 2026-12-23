@@ -38,6 +38,8 @@ export interface BackupAndDeleteResult {
   /** True iff the role no longer exists on the server after this call. */
   roleDropped: boolean;
   reason?: string;
+  /** Set when the app had no database to remove. */
+  notProvisioned?: boolean;
   /** Present only when a dump was actually written this call — absent on the cleanup arm and on skipBackup. */
   dumpPath?: string;
 }
@@ -136,6 +138,7 @@ export class DatabaseProvisioner {
   private readonly dropRoot: string;
   private readonly credentialsPath: string;
   private provisionedDatabases: Map<string, ProvisionedDatabase> = new Map();
+  private loadFailed = false;
 
   constructor(server: PostgresServer, dropRoot: string) {
     this.server = server;
@@ -354,6 +357,11 @@ export class DatabaseProvisioner {
   /**
    * Check if an app has a provisioned database
    */
+  /** Whether the registry file could not be read, so what it holds is unknown. */
+  isUnreadable(): boolean {
+    return this.loadFailed;
+  }
+
   hasAppDatabase(appName: string): boolean {
     return this.provisionedDatabases.has(appName);
   }
@@ -427,7 +435,7 @@ export class DatabaseProvisioner {
   ): Promise<BackupAndDeleteResult> {
     const provisioned = this.provisionedDatabases.get(appName);
     if (!provisioned) {
-      return this.failResult('no database provisioned');
+      return { ...this.failResult('no database provisioned'), notProvisioned: true };
     }
 
     const { database, user, password } = provisioned.credentials;
@@ -849,10 +857,12 @@ export class DatabaseProvisioner {
 
   private async loadCredentials(): Promise<void> {
     let data: string;
+    this.loadFailed = false;
     try {
       data = await fs.readFile(this.credentialsPath, 'utf-8');
-    } catch {
+    } catch (err) {
       // No credentials file yet — first run. Start with an empty registry.
+      this.loadFailed = (err as NodeJS.ErrnoException).code !== 'ENOENT';
       this.provisionedDatabases.clear();
       return;
     }
@@ -867,6 +877,7 @@ export class DatabaseProvisioner {
       // database, so redeploys fail loudly). Quarantine it for recovery
       // instead of silently overwriting it on the next save.
       await this.quarantineCorruptCredentials(err);
+      this.loadFailed = true;
       this.provisionedDatabases.clear();
       return;
     }
@@ -879,6 +890,7 @@ export class DatabaseProvisioner {
       // Parsed but wrong shape (truncated-yet-valid JSON / hand-edited) — treat
       // as corrupt: preserve, don't overwrite.
       await this.quarantineCorruptCredentials(new Error('db-credentials.json has an unexpected shape'));
+      this.loadFailed = true;
       this.provisionedDatabases.clear();
       return;
     }

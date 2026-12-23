@@ -219,6 +219,16 @@ Run `drop remove --keep-data <app>` to skip dump-then-drop entirely and leave th
 
 To restore a pre-delete dump, use the same procedure as the [Restore](#restore) section above: run its `.restore-role.sql` with `psql`, then `pg_restore --create` the `.dump` file.
 
+### Names of deleted apps
+
+A deleted app's name stays reserved for its owner while its data is kept: a database, Redis data, appdata files, or anything a delete could not remove. `--keep-data` (`?keepData=true`) works on a monorepo group delete too. A delete that removes everything frees the name.
+
+Only that owner or an admin can create an app with the name again, and the owner gets the kept data back. A new monorepo service or group under a reserved name is refused even when the monorepo is a dropped folder or an admin's, and while the reservations file cannot be read, so is every new service and group. An agent token uses its account's reservation only for an app its scopes cover.
+
+To free a name and remove what was kept, create the app with the same spelling and delete it without `--keep-data`. To let the next app of that name have the kept data, for example before you put a deleted group's folder back, stop DROP, add `"released": true` to that name's entry in `data/drop-svc/reserved-names.json` (for a group, to each `<group>-<service>` entry), and start DROP. Anyone who may create apps can then take the name, so deploy it right away. Removing the entry does not work while data is kept: DROP adds it back at the next start.
+
+`drop backup` includes `reserved-names.json`. If DROP cannot read that file it renames it to `reserved-names.json.corrupt-<time>` and refuses every new app name to non-admins. To resolve it, copy the entries you need from the `.corrupt-` file into `reserved-names.json` (which holds any reservation made since), remove the `.corrupt-` file, and restart. If there is no `.corrupt-` file, the rename failed: repair `reserved-names.json` itself and restart. `drop restore` renames the `.corrupt-` files when it restores `reserved-names.json`.
+
 ## Upgrading
 
 DROP keeps PM2-managed app processes running across a platform restart, but the bundled PostgreSQL and Caddy are stopped and restarted with the platform, so expect a brief blip in database connectivity and routing during an upgrade.

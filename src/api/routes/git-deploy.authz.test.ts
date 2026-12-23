@@ -379,6 +379,20 @@ describe('git redeploy route authorization', () => {
       expect(sent.principalId).toBe(`jwt:${aliceId}`);
     });
 
+    it('drops agent scopes named in the body', async () => {
+      const res = await app.request('/api/v1/git/deploy', {
+        method: 'POST',
+        headers: { ...bearer(aliceToken), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          repoUrl: 'https://github.com/acme/app',
+          agentScopes: ['app:app:deploy'],
+        }),
+      });
+
+      expect(res.status).toBe(201);
+      expect(deploy.mock.calls[0][0].agentScopes).toBeUndefined();
+    });
+
     it('overwrites a forged userId with the authenticated caller', async () => {
       const res = await app.request('/api/v1/git/deploy', {
         method: 'POST',

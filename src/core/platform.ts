@@ -236,6 +236,12 @@ import { getAccessLog, resetAccessLog } from '../managers/access-log/access-log'
 import { getAppGuestManager, resetAppGuests } from '../managers/app-guest';
 import { getSuspensionStore, resetSuspensionStore, type SuspensionRefusal } from '../managers/suspension';
 import {
+  getReservedNameStore,
+  resetReservedNameStore,
+  reserveForDelete,
+} from '../managers/app/reserved-names';
+import { namesWithKeptData } from '../managers/app/kept-data';
+import {
   refusalForApp,
   refusalForExpansion,
   hostClaims,
@@ -1044,6 +1050,15 @@ class CutoverError extends Error {
   }
 }
 
+/** Why a reservation refuses a monorepo name, and what an operator can do. For the log only. */
+function reservedNameReason(name: string): string {
+  const help = '(see "Names of deleted apps" in the README)';
+  return getReservedNameStore().isUnreadable()
+    ? `the reserved names cannot be read, so '${name}' is not accepted ${help}`
+    : `the name '${name}' is reserved while a deleted app's data is kept; an operator can ` +
+        `release it for reuse ${help}`;
+}
+
 export class DropPlatform {
   private readonly config: PlatformConfig;
   private readonly eventBus: EventBus;
@@ -1431,6 +1446,12 @@ export class DropPlatform {
         path.join(this.config.dropRoot, 'data', 'drop-svc', 'suspensions.json')
       ).load();
 
+      // Names reserved for a deleted app's owner, bound to this root the same way.
+      resetReservedNameStore();
+      await getReservedNameStore(
+        path.join(this.config.dropRoot, 'data', 'drop-svc', 'reserved-names.json')
+      ).load();
+
       // Object storage (#301): bind its stores to THIS platform's root before
       // anything can reach them — same reasoning as the guest stores above.
       // Left to their defaults they resolve DROP_ROOT from the environment,
@@ -1447,6 +1468,9 @@ export class DropPlatform {
 
       // Initialize services
       await this.initializeServices();
+
+      // Needs the state and configs just synced; before the watcher and the API.
+      await this.reserveNamesWithKeptData();
 
       this.warnPlatformHostConfig();
 
@@ -1821,6 +1845,7 @@ export class DropPlatform {
     // default-path store would be built that knows nothing. Every write is
     // awaited by its caller before it acknowledges anything, so nothing is lost.
     resetSuspensionStore();
+    resetReservedNameStore();
 
     this.isRunning = false;
     this.eventBus.publish('platform:stopped', { timestamp: new Date() });
@@ -2347,6 +2372,39 @@ backup:
     }
   }
 
+  /**
+   * A name with data kept under it (see kept-data) but no app, configuration or
+   * record gets a reservation with no owner. Never stops the boot.
+   */
+  private async reserveNamesWithKeptData(): Promise<void> {
+    const store = getReservedNameStore();
+    // With the store unreadable there is no telling which names already have an owner.
+    if (!this.stateManager || !this.appConfigService || store.isUnreadable()) return;
+    try {
+      const { names, unreadable } = await namesWithKeptData(store.dataDir);
+      if (unreadable.length > 0) {
+        this.logger.warn(`Cannot read ${unreadable.join(', ')}; names kept there were not checked`, 'NAMES');
+      }
+      // Ignoring case: on some file systems two spellings are one directory.
+      const held = new Set(
+        [
+          '_internal',
+          ...this.stateManager.getAllApps().map((app) => app.name),
+          ...this.appConfigService.getAllConfigs().flatMap((c) => [c.name, c.groupContainer ?? c.name]),
+          ...store.list().map((record) => record.name),
+        ].map((name) => name.toLowerCase())
+      );
+      for (const name of names) {
+        if (held.has(name.toLowerCase())) continue;
+        held.add(name.toLowerCase());
+        this.logger.info(`'${name}' has kept data and no app: its name is reserved`, 'NAMES');
+        await store.reserve(name, null);
+      }
+    } catch (error) {
+      this.logger.warn('Could not reserve the names of kept data', 'NAMES', error);
+    }
+  }
+
   private async initializeServices(): Promise<void> {
     // Initialize PostgreSQL server
     this.logger.info('Initializing PostgreSQL...', 'DATABASE');
@@ -2707,7 +2765,9 @@ backup:
       isGroupBusy: (name) => this.isGroupBusy(name),
       hasLiveBuildContainer: (name) => this.hasLiveBuildContainer(name),
       objectStorageDeleteRisk: (name) => this.objectStorageDeleteRisk(name),
-      retireObjectStorage: (name, opts) => this.retireObjectStorageOfDeletedApp(name, opts?.keepData),
+      retireObjectStorage: async (name, opts) => {
+        await this.retireObjectStorageOfDeletedApp(name, opts?.keepData);
+      },
       promoteApp: (name) => this.promoteApp(name),
       rollbackApp: (name) => this.rollbackApp(name),
       describeRollback: (name) => this.describeRollback(name),
@@ -4478,10 +4538,10 @@ backup:
    * touches nothing — the incarnation marker still stops the next registrant
    * of the name from inheriting the record.
    */
-  private async retireObjectStorageOfDeletedApp(name: string, keepData?: boolean): Promise<void> {
+  private async retireObjectStorageOfDeletedApp(name: string, keepData?: boolean): Promise<boolean> {
     try {
       const torn = await this.objectStorage?.teardownForDeletedApp(name, { keepData }, this.incarnationOf(name));
-      if (torn?.outcome !== 'retired') return;
+      if (torn?.outcome !== 'retired') return true;
       if (torn.reason === 'kept') {
         this.logger.warn(
           `Kept the bucket of deleted app '${name}' (keepData) — its key is revoked and it is no longer tied to the name`,
@@ -4491,8 +4551,10 @@ backup:
         this.logger.info(`Draining the object storage of deleted app '${name}' in the background`, 'STORAGE');
         void this.sweepRetiredObjectStorage();
       }
+      return true;
     } catch (error) {
       this.logger.error(`Object storage of deleted app '${name}' was NOT cleaned up`, 'STORAGE', error);
+      return false;
     }
   }
 
@@ -5153,7 +5215,9 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
         ? `the name is a suspension record (${expansion.verdict.via})`
         : expansion.hostOwner !== undefined
           ? `its host is already held by '${expansion.hostOwner}'`
-          : undefined;
+          : getReservedNameStore().refusesNewName(group, containerOwner ?? null)
+            ? reservedNameReason(group)
+            : undefined;
     if (newGroupConflict) {
       this.logger.error(`Refusing monorepo group '${group}' for '${repoName}': ${newGroupConflict}.`, 'MONOREPO');
       throw new Error(
@@ -5281,22 +5345,29 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
         // child by its exact name, and a name that matches another ignoring case
         // is the same hostname to Caddy, where duplicate site blocks can wedge
         // the reload box-wide (a case-sensitive filesystem would not stop it).
-        // "Existing" means an exact config or state entry. With no config
-        // service the recorded names cannot be read, and isNameTaken fails closed.
-        if (
-          !existing &&
-          !this.stateManager?.getApp(childName) &&
-          isNameTaken(childName, {
-            stateManager: this.stateManager as AppStateManager,
-            appConfigService: this.appConfigService ?? undefined,
-            ownGroup: group,
-          })
-        ) {
-          this.logger.warn(
-            `Skipping service '${svcName}': the name '${childName}' is already held by another ` +
-              'app, group or container',
-            'MONOREPO'
-          );
+        // "This group's own" means a config of this group (checked above) or a
+        // state entry tagged with it. With no config service the recorded names
+        // cannot be read, and isNameTaken fails closed.
+        //
+        // An own entry keeps its name. One whose owner is not the container's (or
+        // is not on record) still answers to a reservation held for someone else,
+        // but never to a reservation file that merely cannot be read.
+        const childApp = this.stateManager?.getApp(childName);
+        const ownEntry = existing !== undefined || sameName(childApp?.group, group);
+        const nameRefused = ownEntry
+          ? childApp?.userId !== containerOwner &&
+            getReservedNameStore().heldForAnother(childName, containerOwner ?? null)
+          : isNameTaken(childName, {
+              stateManager: this.stateManager as AppStateManager,
+              appConfigService: this.appConfigService ?? undefined,
+              ownGroup: group,
+              forOwner: containerOwner ?? null,
+            });
+        if (nameRefused) {
+          const reason = getReservedNameStore().refusesNewName(childName, containerOwner ?? null)
+            ? reservedNameReason(childName)
+            : `the name '${childName}' is already held by another app, group or container`;
+          this.logger.warn(`Skipping service '${svcName}': ${reason}`, 'MONOREPO');
           continue;
         }
         // Record the claim on an EXISTING child now, past the guards but ahead
@@ -5766,6 +5837,13 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
         'DEPLOY'
       );
       return;
+    }
+
+    // A folder deployed as it is takes a reserved name (a new monorepo service
+    // does not, see expandMonorepo). Logged the first time.
+    const owner = this.stateManager?.getApp(payload.name)?.userId ?? null;
+    if (getReservedNameStore().noteReuse(payload.name, owner)) {
+      this.logger.warn(`'${payload.name}': reserved name in use by a new app`, 'NAMES');
     }
 
     // Decided BEFORE the drop.yaml is read, so a container-shaped tree under a
@@ -11772,8 +11850,17 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     // delete route's own `ownerUserId: app.userId` (apps.ts).
     const ownerUserId = this.stateManager?.getApp(name)?.userId;
 
+    // The name is reserved before anything is removed, and released at the end
+    // only if nothing is left under it.
+    const reservation = await reserveForDelete(name, ownerUserId);
+
+    // Separate tries: a failed stop must not skip the delete.
     try {
       await this.runtime?.stop(name);
+    } catch {
+      // Process might not exist in the runtime
+    }
+    try {
       await this.runtime?.delete(name);
     } catch {
       // Process might not exist in the runtime
@@ -11802,6 +11889,8 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
           skipBackup: opts.skipDatabaseBackup === true,
           ownerUserId: ownerUserId ?? null,
         });
+        // The step ran; whether an entry remains is asked when the delete ends.
+        reservation.cleared.database = true;
       } catch (err) {
         this.logger.warn(`Database teardown failed for ${name}`, 'DATABASE', err);
       }
@@ -11809,6 +11898,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
         // Free the app's logical Redis DB (FLUSHDB + release the number).
         // Idempotent + fail-soft; a no-op if the app had no Redis.
         await this.redisProvisioner?.deprovisionAppRedis(name);
+        reservation.cleared.redis = true;
       } catch (err) {
         this.logger.warn(`Redis teardown failed for ${name}`, 'REDIS', err);
       }
@@ -11845,12 +11935,21 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     }
 
     try {
-      await fs.rm(appPath, { recursive: true, force: true });
+      await fs.rm(appPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      reservation.cleared.folder = true;
     } catch {
-      // Folder may already be gone
+      // Could not be removed: the name stays reserved
     }
 
-    await this.purgeAppArtifacts(name, opts);
+    reservation.cleared.artifacts = await this.purgeAppArtifacts(name, opts);
+    // Asked after the purge, which removes the idle runtime slot: every slot counts.
+    try {
+      const known = await this.runtime?.getAllStatus();
+      reservation.cleared.runtime = known !== undefined && !known.some((p) => p.name === name);
+    } catch {
+      // The runtime cannot say: the name stays reserved
+    }
+    await reservation.finish(opts.keepData === true);
   }
 
   /**
@@ -11873,9 +11972,10 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
    * Shared with `DELETE /apps/:name` through the platform-ops seam — that
    * route runs its own inline teardown rather than calling `teardownApp`
    * (which only `removeGroup` uses), so a fix applied here alone would miss
-   * essentially every real deletion. Best-effort; never throws.
+   * essentially every real deletion. Best-effort; never throws. False when
+   * something could not be removed.
    */
-  async purgeAppArtifacts(name: string, opts: { keepData?: boolean } = {}): Promise<void> {
+  async purgeAppArtifacts(name: string, opts: { keepData?: boolean } = {}): Promise<boolean> {
     // The OTHER runtime slot (#298). Both delete paths remove the app's LIVE
     // instance by name before reaching here; the idle slot can exist too (a
     // crash mid-cutover), and must not outlive the app whose name it carries.
@@ -11926,6 +12026,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     // the app's live invites go with it — an invite always names a guest that
     // already exists (`mintInviteToken` requires a resolved guest id), so
     // reaping every guest of this app reaps every invite for it.
+    let guestsRevoked = false;
     try {
       const guestManager = getAppGuestManager();
       // Corrupt store => touch nothing. "Refuse every guest" plus "clean up
@@ -11937,6 +12038,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
         for (const guest of appGuests) {
           await guestManager.reapGuest(guest.id);
         }
+        guestsRevoked = true;
         if (appGuests.length > 0) {
           this.logger.info(
             `Revoked ${appGuests.length} guest grant(s) for deleted app '${name}'`,
@@ -11957,7 +12059,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     // before anything else ran (see retireObjectStorageOfDeletedApp), so this
     // is the safety net for a path that reaches here without having done so.
     // A no-op when the name holds no allocation.
-    await this.retireObjectStorageOfDeletedApp(name, opts.keepData);
+    const storageRetired = await this.retireObjectStorageOfDeletedApp(name, opts.keepData);
 
     const targets = [
       path.join(this.config.dropRoot, 'data', 'logs', 'webapps', name),
@@ -11973,10 +12075,12 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
       // keyed on the freed name, and it decides what the next one deletes.
       gitManifestPath(gitManifestDir(path.join(this.config.dropRoot, 'data')), name),
     ];
+    let allRemoved = true;
     for (const dir of targets) {
       try {
-        await fs.rm(dir, { recursive: true, force: true });
+        await fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
       } catch (error) {
+        allRemoved = false;
         this.logger.warn(`Failed to remove ${dir}`, 'CLEANUP', error);
       }
     }
@@ -11984,8 +12088,9 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     // A node_modules a crashed build left in the aside dir is the previous
     // tenant's code too, and may hold tenant-made read-only directories, so it
     // goes through the chmod walk rather than a bare rm. It logs its own
-    // failure; the name is still freed either way.
-    await removeAsideDir(this.nodeModulesAsideRootOf(name));
+    // failure, and the name then stays reserved.
+    const asideRemoved = await removeAsideDir(this.nodeModulesAsideRootOf(name));
+    return allRemoved && asideRemoved && guestsRevoked && storageRetired;
   }
 
   /**
@@ -12100,7 +12205,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
       );
     } else {
       try {
-        await fs.rm(path.join(this.config.appsDirectory, groupName), { recursive: true, force: true });
+        await fs.rm(path.join(this.config.appsDirectory, groupName), { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
       } catch (err) {
         this.logger.warn(`Failed to remove group container folder for '${groupName}'`, 'MONOREPO', err);
       }

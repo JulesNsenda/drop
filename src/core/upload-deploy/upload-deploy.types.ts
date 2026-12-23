@@ -19,6 +19,8 @@ export interface UploadDeployRequest {
    * off there is no boundary to enforce).
    */
   callerIsAdmin?: boolean;
+  /** An agent token's scopes, server-derived from the credential (see reservationOwner). */
+  agentScopes?: string[];
   /**
    * The credential that asked for this deploy, for guardrail keying — NOT for
    * authorization, which happened at the route or tool boundary. Absent when

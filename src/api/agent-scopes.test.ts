@@ -18,6 +18,8 @@ import {
   scopesAllowCreate,
   assertMintable,
   SCOPE_APPS_CREATE,
+  agentScopesOf,
+  reservationOwner,
 } from './agent-scopes';
 
 const ALLOW_ALL = () => true;
@@ -181,5 +183,22 @@ describe('assertMintable', () => {
     expect(assertMintable(['app:myapp:sudo'], ALLOW_ALL).ok).toBe(false);
     expect(assertMintable(['admin'], ALLOW_ALL).ok).toBe(false);
     expect(assertMintable(['app:../x:deploy'], ALLOW_ALL).ok).toBe(false);
+  });
+});
+
+describe('whose reservations count for a caller', () => {
+  it('limits only a credential with no role', () => {
+    expect(agentScopesOf({ role: 'none', scopes: ['apps:create'] })).toEqual(['apps:create']);
+    expect(agentScopesOf({ role: 'none' })).toEqual([]);
+    expect(agentScopesOf({ role: 'user', scopes: [] })).toBeUndefined();
+    expect(agentScopesOf(undefined)).toBeUndefined();
+  });
+
+  it('gives an agent token its account only on an app its scopes cover', () => {
+    expect(reservationOwner('alice', undefined, 'shop')).toBe('alice');
+    expect(reservationOwner('alice', ['app:shop:deploy'], 'shop')).toBe('alice');
+    expect(reservationOwner('alice', ['apps:create', 'app:shop:read'], 'shop')).toBeNull();
+    expect(reservationOwner('alice', ['app:shop-2:deploy'], 'shop')).toBeNull();
+    expect(reservationOwner(undefined, undefined, 'shop')).toBeNull();
   });
 });

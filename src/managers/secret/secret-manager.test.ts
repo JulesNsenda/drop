@@ -110,6 +110,31 @@ describe('SecretManager', () => {
     expect((await reread()).list('myapp')).toEqual([]);
   });
 
+  it('lists the apps that have secrets', async () => {
+    await sm.set('one', 'KEY', 'value');
+    await sm.set('two', 'KEY', 'value');
+    await sm.delete('two', 'KEY');
+
+    expect(sm.listApps()).toEqual(['one']);
+  });
+
+  it.each<[string, () => Promise<unknown>, boolean]>([
+    ['there is no file', async () => undefined, false],
+    ['the file is not JSON', () => fs.writeFile(storePath, '{ broken'), true],
+    ['the file has another shape', () => fs.writeFile(storePath, '{"a":1}'), true],
+    ['the path cannot be read as a file', () => fs.mkdir(storePath), true],
+  ])('knows when its store could not be read: %s', async (_case, arrange, unreadable) => {
+    jest.spyOn(console, 'error').mockImplementation();
+    jest.spyOn(console, 'warn').mockImplementation();
+    await fs.rm(storePath, { force: true });
+    await arrange();
+    const other = new SecretManager({ storePath, masterKey: 'test-master-key' });
+    // Where nothing can be written either, initialize throws after noting it.
+    await other.initialize().catch(() => undefined);
+
+    expect(other.isUnreadable()).toBe(unreadable);
+  });
+
   it('should set and get a secret', async () => {
     await sm.set('myapp', 'DATABASE_URL', 'postgres://localhost/mydb');
     const value = sm.get('myapp', 'DATABASE_URL');

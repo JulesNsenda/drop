@@ -33,6 +33,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   by who owns the app, so it includes apps deployed with an admin's API key or agent
   token. The dashboard no longer shows a limit for an app an admin owns.
 
+- **A deleted app's name stays reserved for its owner while its data is kept.** Only that
+  owner or an admin can create an app with the name, and a delete that removes everything
+  frees it. A new monorepo service or group under a reserved name is refused even for a
+  dropped folder or an admin's monorepo. The list is in `data/drop-svc/reserved-names.json`
+  and is part of `drop backup`; see "Names of deleted apps" in the README.
+
 ### Fixed
 
 - **A monorepo group delete honours `keepData`,** and answers 409 while one of its apps is

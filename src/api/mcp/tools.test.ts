@@ -444,6 +444,27 @@ describe('MCP tool handlers', () => {
   });
 
   describe('deploy_from_git', () => {
+    it("hands an agent token's scopes to the deploy services", async () => {
+      const agent: AuthContext = { ...alice, role: 'none', kind: 'agent', scopes: ['apps:create'] };
+      const gitDeploy = jest.fn().mockRejectedValue(new Error('stop here'));
+      jest.spyOn(gitDeployModule, 'getGitDeployService').mockReturnValue({
+        isAvailable: jest.fn().mockReturnValue(true),
+        deploy: gitDeploy,
+      } as unknown as ReturnType<typeof gitDeployModule.getGitDeployService>);
+      const upload = jest.fn().mockRejectedValue(new Error('stop here'));
+      jest
+        .spyOn(uploadDeployModule, 'getUploadDeployService')
+        .mockReturnValue({ deploy: upload } as unknown as ReturnType<
+          typeof uploadDeployModule.getUploadDeployService
+        >);
+
+      await handleDeployFromGit(agent, { url: 'https://github.com/acme/widgets' });
+      await handleDeployFiles(agent, { name: 'fresh-app', files: [{ path: 'index.js', content: 'x' }] });
+
+      expect(gitDeploy.mock.calls[0][0].agentScopes).toEqual(['apps:create']);
+      expect(upload.mock.calls[0][0].agentScopes).toEqual(['apps:create']);
+    });
+
     it('reports git unavailable as a tool error', async () => {
       jest.spyOn(gitDeployModule, 'getGitDeployService').mockReturnValue({
         isAvailable: jest.fn().mockReturnValue(false),

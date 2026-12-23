@@ -506,6 +506,7 @@ describe('DatabaseProvisioner.backupAndDeleteAppDatabase', () => {
       databaseDropped: false,
       roleDropped: false,
       reason: 'no database provisioned',
+      notProvisioned: true,
     });
     expect(mockRunPgDump).not.toHaveBeenCalled();
     expect(queryMock).not.toHaveBeenCalled();
@@ -855,6 +856,19 @@ describe('DatabaseProvisioner.loadCredentials — corrupt-file quarantine', () =
   async function quarantineFiles(): Promise<string[]> {
     return (await fs.readdir(svcDir)).filter((f) => f.includes('.corrupt-'));
   }
+
+  it.each<[string, () => Promise<unknown>, boolean]>([
+    ['there is no file', async () => undefined, false],
+    ['the file is not JSON', () => fs.writeFile(credsPath, '{ broken'), true],
+    ['the file has another shape', () => fs.writeFile(credsPath, '{"a":1}'), true],
+    ['the path cannot be read as a file', () => fs.mkdir(credsPath), true],
+  ])('knows when its registry could not be read: %s', async (_case, arrange, unreadable) => {
+    await arrange();
+    const p = new DatabaseProvisioner(makeMockServer(), dropRoot);
+    await p.initialize();
+
+    expect(p.isUnreadable()).toBe(unreadable);
+  });
 
   it('quarantines a corrupt (unparseable) db-credentials.json instead of overwriting it', async () => {
     await fs.writeFile(credsPath, '{ this is not: valid json');

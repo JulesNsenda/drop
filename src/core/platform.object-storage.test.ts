@@ -789,7 +789,7 @@ describe('DropPlatform object storage (#301)', () => {
       const storage = stubStorage();
       storage.teardownForDeletedApp.mockRejectedValueOnce(new Error('object-storage.json is unreadable'));
 
-      await expect(platform.purgeAppArtifacts(appName)).resolves.toBeUndefined();
+      await expect(platform.purgeAppArtifacts(appName)).resolves.toBe(false);
     });
   });
 });

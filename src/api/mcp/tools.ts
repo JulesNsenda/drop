@@ -27,7 +27,7 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 
 import { AuthContext, getUserById, roleHierarchy } from '../middleware/auth';
 import { canAccessScoped, tokenCallerOf } from '../access';
-import { scopesAllowCreate } from '../agent-scopes';
+import { scopesAllowCreate, agentScopesOf } from '../agent-scopes';
 import { redeployFor } from '../redeploy-for';
 import { isValidAppName } from '../middleware/validate';
 import { getStateManager } from '../../managers/app/state-manager';
@@ -598,6 +598,7 @@ export async function handleDeployFiles(
       archivePath,
       userId: auth?.userId,
       callerIsAdmin: auth?.role === 'admin',
+      agentScopes: agentScopesOf(auth),
       principalId: auth?.principalId,
       // Derived from the credential, never from tool input.
       // Deliberately not deployActorOf: that counts an OAuth session as an agent, which would mark apps a connector session creates as agentCreated.
@@ -745,6 +746,7 @@ export async function handleDeployFromGit(
         // Deliberately not deployActorOf: that counts an OAuth session as an agent, which would mark apps a connector session creates as agentCreated.
         agentCaller: auth?.kind === 'agent',
         callerIsAdmin: auth?.role === 'admin',
+        agentScopes: agentScopesOf(auth),
       },
       tokenCaller
     );

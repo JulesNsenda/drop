@@ -39,6 +39,7 @@ import {
 } from '../../managers/app/app-config';
 import { getDatabaseProvisioner } from '../../managers/database';
 import { getRedisProvisioner } from '../../managers/redis';
+import { reserveForDelete } from '../../managers/app/reserved-names';
 import { getRouterService } from '../../core/router';
 import { logActivityFor } from '../../managers/activity';
 import { NoRollbackSnapshotError, NOT_RESTORED } from '../../managers/rollback';
@@ -929,10 +930,18 @@ apps.delete('/:name', async c => {
   try {
     const keepData = c.req.query('keepData') === 'true';
 
-    // Stop the process if running
+    // The name is reserved before anything is removed, and released at the end
+    // only if nothing is left under it.
+    const reservation = await reserveForDelete(name, app.userId);
+
+    // Stop the process if running. Separate tries: a failed stop must not skip the delete.
     const pm = getAppRuntime();
     try {
       await pm.stop(name);
+    } catch {
+      // Process might not exist in PM2
+    }
+    try {
       await pm.delete(name);
     } catch {
       // Process might not exist in PM2
@@ -1006,6 +1015,8 @@ apps.delete('/:name', async c => {
             skipBackup: isEphemeral,
             ownerUserId: app.userId ?? null,
           });
+          // The step ran; whether an entry remains is asked when the delete ends.
+          reservation.cleared.database = true;
           // Re-keyed on databaseDropped, not the combined `dropped` (DROP-151):
           // `dropped` is true only when BOTH the database and its role were
           // dropped, so a database-dropped-but-role-drop-failed outcome used to
@@ -1013,7 +1024,7 @@ apps.delete('/:name', async c => {
           // longer tracked anywhere.
           if (outcome.databaseDropped) {
             dbStatus = 'dropped';
-          } else if (outcome.reason === 'no database provisioned') {
+          } else if (outcome.notProvisioned) {
             dbStatus = 'none';
           } else {
             dbStatus = 'retained';
@@ -1028,7 +1039,7 @@ apps.delete('/:name', async c => {
           }
           // The full reason (which may embed raw pg_dump stderr, i.e. a path leak)
           // is logged server-side only — never returned to the client.
-          if (!outcome.databaseDropped && outcome.reason !== 'no database provisioned') {
+          if (!outcome.databaseDropped && !outcome.notProvisioned) {
             console.warn(`[apps.delete] database retained for ${name}: ${outcome.reason}`);
           }
         }
@@ -1042,6 +1053,7 @@ apps.delete('/:name', async c => {
       // skips it (handled by the enclosing `else`).
       try {
         await getRedisProvisioner()?.deprovisionAppRedis(name);
+        reservation.cleared.redis = true;
       } catch (err) {
         console.warn(`[apps.delete] redis teardown threw for ${name}:`, err);
       }
@@ -1075,12 +1087,11 @@ apps.delete('/:name', async c => {
     }
 
     // Delete the app folder from the filesystem so the watcher doesn't re-detect it
-    if (app.path) {
-      try {
-        await fs.rm(app.path, { recursive: true, force: true });
-      } catch {
-        // Folder may already be gone
-      }
+    try {
+      if (app.path) await fs.rm(app.path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      reservation.cleared.folder = true;
+    } catch {
+      // Could not be removed: the name stays reserved
     }
 
     // Remove the name-keyed artifacts that live outside the app folder (logs,
@@ -1089,11 +1100,21 @@ apps.delete('/:name', async c => {
     // previous tenant's logs and persistent data survive under a name that is
     // now free for anyone to re-register. Best-effort — never fails the delete.
     try {
-      await getPlatformOps()?.purgeAppArtifacts(name, { keepData });
+      reservation.cleared.artifacts =
+        (await getPlatformOps()?.purgeAppArtifacts(name, { keepData })) === true;
     } catch {
       // Platform not wired (direct ApiServer construction in tests) or cleanup
       // failed; the delete itself has already succeeded.
     }
+
+    // Asked after the purge, which removes the idle runtime slot: every slot counts.
+    try {
+      reservation.cleared.runtime = !(await pm.getAllStatus()).some((p) => p.name === name);
+    } catch {
+      // The runtime cannot say: the name stays reserved
+    }
+
+    await reservation.finish(keepData);
 
     // If this app was a monorepo group child and is now the LAST remaining
     // child of its group, also remove the group's CONTAINER folder
@@ -1129,7 +1150,8 @@ apps.delete('/:name', async c => {
         }
         try {
           if (!containerLeft) {
-            await fs.rm(path.join(getAppsDirectory(), app.group), { recursive: true, force: true });
+            const groupFolder = path.join(getAppsDirectory(), app.group);
+            await fs.rm(groupFolder, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
           }
         } catch {
           // Container folder may already be gone

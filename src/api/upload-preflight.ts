@@ -34,7 +34,7 @@ import {
   InsufficientDiskError,
 } from './middleware/error';
 import { canAccessScoped } from './access';
-import { scopesAllowCreate } from './agent-scopes';
+import { scopesAllowCreate, agentScopesOf, reservationOwner } from './agent-scopes';
 import { isValidAppName } from './middleware/validate';
 import { getStateManager } from '../managers/app/state-manager';
 import { getPlatformOps, AppSuspendedError } from './platform-ops';
@@ -177,6 +177,7 @@ export async function runUploadPreflight(
         appsDirectory: getAppsDirectory(),
         stateManager,
         appConfigService: getAppConfigServiceOrNull() ?? undefined,
+        forOwner: reservationOwner(auth.userId, agentScopesOf(auth), appName),
       })
     ) {
       return { ok: false, error: new NotFoundError(`Application '${appName}' not found`) };

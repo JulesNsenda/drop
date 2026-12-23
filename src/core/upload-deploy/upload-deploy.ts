@@ -26,6 +26,7 @@ import {
 import { isValidAppName } from '../../api/middleware/validate';
 import { tryReserve, release, ownerOf, reservationPrincipal } from '../deploy-reservations';
 import { isNewNameRefused } from '../app-names';
+import { reservationOwner } from '../../api/agent-scopes';
 import { resolveGitBackedName } from '../git-backed';
 import { getStateManager } from '../../managers/app/state-manager';
 import { getAppConfigService, getAppConfigServiceOrNull } from '../../managers/app/app-config';
@@ -78,6 +79,7 @@ export class UploadDeployService {
       archivePath,
       userId,
       callerIsAdmin,
+      agentScopes,
       principalId,
       agentCaller,
       ephemeral,
@@ -149,6 +151,7 @@ export class UploadDeployService {
             appsDirectory: this.config.appsDirectory,
             stateManager: getStateManager(),
             appConfigService: getAppConfigServiceOrNull() ?? undefined,
+            forOwner: reservationOwner(userId, agentScopes, appName),
           })
         ) {
           // "Not in state" is not "free": a folder-dropped app never is in state,
@@ -261,6 +264,7 @@ export class UploadDeployService {
           appsDirectory: this.config.appsDirectory,
           stateManager,
           appConfigService: getAppConfigServiceOrNull() ?? undefined,
+          forOwner: reservationOwner(userId, agentScopes, appName),
         }))
       ) {
         throw new UploadNotFoundError(appName);

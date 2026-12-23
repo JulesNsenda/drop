@@ -11,7 +11,7 @@ export type { RedisServerConfig, RedisServerStatus } from './redis-server';
 import { RedisServer } from './redis-server';
 import { RedisProvisioner } from './redis-provisioner';
 
-export { RedisProvisioner, MIN_APP_DB, MAX_APP_DB } from './redis-provisioner';
+export { RedisProvisioner, readRedisAllocationNames, MIN_APP_DB, MAX_APP_DB } from './redis-provisioner';
 export type { RedisAllocation } from './redis-provisioner';
 
 let provisionerInstance: RedisProvisioner | null = null;

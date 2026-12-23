@@ -195,6 +195,24 @@ describe('drop restore', () => {
     await fs.rm(backupDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
+  it.each<[string, boolean]>([
+    ['renames the set-aside copies when it restores reserved-names.json', true],
+    ['leaves the set-aside copies when the backup has no reserved-names.json', false],
+  ])('%s', async (_case, inBackup) => {
+    await seedBackupFileStores(backupDir);
+    if (inBackup) await fs.writeFile(path.join(backupDir, 'reserved-names.json'), '[]');
+    const svcDir = path.join(dropRoot, 'data', 'drop-svc');
+    await fs.mkdir(svcDir, { recursive: true });
+    await fs.writeFile(path.join(svcDir, 'reserved-names.json.corrupt-1'), 'broken');
+
+    await runRestore(dropRoot, backupDir, ['--confirm']);
+
+    expect(await readDirSafe(svcDir)).toContain('apps.json');
+    const files = await readDirSafe(svcDir);
+    expect(files.includes('reserved-names.json.corrupt-1')).toBe(!inBackup);
+    expect(files.includes('before-restore.reserved-names.json.corrupt-1')).toBe(inBackup);
+  });
+
   it('refuses when the platform is running, before writing anything', async () => {
     await seedBackupFileStores(backupDir);
     mockGetDaemonStatus.mockResolvedValue({ running: true, pid: 4242 });

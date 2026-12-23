@@ -224,6 +224,24 @@ describe('RedisProvisioner', () => {
       expect(reloaded.getAllocation('app-b')?.db).toBe(2);
     });
 
+    it.each<[string, (file: string) => Promise<unknown>, boolean]>([
+      ['there is no file', async () => undefined, false],
+      ['the file is not JSON', (file) => fs.writeFile(file, '{ broken'), true],
+      ['the file has another shape', (file) => fs.writeFile(file, '{"a":1}'), true],
+      ['the path cannot be read as a file', (file) => fs.mkdir(file), true],
+    ])('knows when its file could not be read: %s', async (_case, arrange, unreadable) => {
+      jest.spyOn(console, 'error').mockImplementation();
+      jest.spyOn(console, 'warn').mockImplementation();
+      const file = path.join(tmpDir, 'data', 'drop-svc', 'redis-allocations.json');
+      await fs.mkdir(path.dirname(file), { recursive: true });
+      await arrange(file);
+
+      const p = new RedisProvisioner(server, tmpDir);
+      await p.initialize();
+
+      expect(p.isUnreadable()).toBe(unreadable);
+    });
+
     it('quarantines a corrupt allocations file instead of overwriting it', async () => {
       const allocPath = path.join(tmpDir, 'data', 'drop-svc', 'redis-allocations.json');
       await fs.mkdir(path.dirname(allocPath), { recursive: true });

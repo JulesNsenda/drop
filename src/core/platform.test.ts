@@ -3801,7 +3801,7 @@ describe('teardownApp / removeGroup (M4: group lifecycle)', () => {
       expect((platform as any).appConfigService.deleteConfig).toHaveBeenCalledWith('myapp');
       expect(fsPromises.rm).toHaveBeenCalledWith(
         path.join(appsDir, 'myapp'),
-        { recursive: true, force: true }
+        { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }
       );
     });
 
@@ -3826,11 +3826,11 @@ describe('teardownApp / removeGroup (M4: group lifecycle)', () => {
 
       expect(fsPromises.rm).toHaveBeenCalledWith(
         path.join(tempDir, 'data', 'logs', 'webapps', 'myapp'),
-        { recursive: true, force: true }
+        { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }
       );
       expect(fsPromises.rm).toHaveBeenCalledWith(
         path.join(tempDir, 'data', 'logs', 'builds', 'myapp'),
-        { recursive: true, force: true }
+        { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }
       );
     });
 
@@ -3844,7 +3844,7 @@ describe('teardownApp / removeGroup (M4: group lifecycle)', () => {
 
       expect(fsPromises.rm).toHaveBeenCalledWith(
         path.join(tempDir, 'data', 'appdata', 'myapp'),
-        { recursive: true, force: true }
+        { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }
       );
     });
 
@@ -3871,7 +3871,7 @@ describe('teardownApp / removeGroup (M4: group lifecycle)', () => {
 
       expect(fsPromises.rm).toHaveBeenCalledWith(
         path.join(tempDir, 'data', 'logs', 'webapps', 'myapp'),
-        { recursive: true, force: true }
+        { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }
       );
     });
 
@@ -3889,7 +3889,7 @@ describe('teardownApp / removeGroup (M4: group lifecycle)', () => {
       expect((platform as any).appConfigService.deleteConfig).toHaveBeenCalledWith('myapp');
       expect(fsPromises.rm).toHaveBeenCalledWith(
         path.join(appsDir, 'myapp'),
-        { recursive: true, force: true }
+        { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }
       );
     });
   });
@@ -3923,7 +3923,7 @@ describe('teardownApp / removeGroup (M4: group lifecycle)', () => {
       // The container folder (webapps/ezsign/, the root drop.yaml holder) is removed too.
       expect(fsPromises.rm).toHaveBeenCalledWith(
         path.join(appsDir, 'ezsign'),
-        { recursive: true, force: true }
+        { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }
       );
     });
 
@@ -3955,7 +3955,7 @@ describe('teardownApp / removeGroup (M4: group lifecycle)', () => {
       // The container folder removal is still attempted regardless.
       expect(fsPromises.rm).toHaveBeenCalledWith(
         path.join(appsDir, 'g'),
-        { recursive: true, force: true }
+        { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }
       );
     });
 
@@ -3973,7 +3973,7 @@ describe('teardownApp / removeGroup (M4: group lifecycle)', () => {
       expect(result.removed).toEqual([]);
       expect(fsPromises.rm).toHaveBeenCalledWith(
         path.join(appsDir, 'ghost-group'),
-        { recursive: true, force: true }
+        { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }
       );
     });
 
@@ -4022,12 +4022,12 @@ describe('teardownApp / removeGroup (M4: group lifecycle)', () => {
       // the entry's path — the name-derived rm below can't reach it.
       expect(fsPromises.rm).toHaveBeenCalledWith(
         path.join(appsDir, 'my-repo'),
-        { recursive: true, force: true }
+        { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }
       );
       // The legacy name-derived cleanup still runs as well.
       expect(fsPromises.rm).toHaveBeenCalledWith(
         path.join(appsDir, 'ezsign'),
-        { recursive: true, force: true }
+        { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }
       );
     });
   });

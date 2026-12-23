@@ -163,6 +163,19 @@ describe('drop backup — per-app database backup', () => {
     await fs.rm(dropRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
+  it('warns when a set-aside reserved-names file exists', async () => {
+    await seedDropRoot(dropRoot);
+    const svcDir = path.join(dropRoot, 'data', 'drop-svc');
+    await fs.writeFile(path.join(svcDir, 'reserved-names.json.corrupt-1'), 'broken');
+
+    await runBackup(dropRoot);
+
+    const printed = [console.log, console.warn]
+      .flatMap((fn) => (fn as jest.Mock).mock.calls.map((c) => c.join(' ')))
+      .join('\n');
+    expect(printed).toContain('reserved-names.json.corrupt-1 is a reserved-names file DROP could not read');
+  });
+
   // (a) ------------------------------------------------------------------
   it('dumps each per-app database, excluding drop_internal/postgres/templates', async () => {
     await seedDropRoot(dropRoot);

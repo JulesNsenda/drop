@@ -452,9 +452,10 @@ export interface PlatformOps {
    * inherits the previous tenant's logs and persistent data.
    *
    * Best-effort and never throws — callers treat it as cleanup, not as part of
-   * the delete's success condition.
+   * the delete's success condition. Resolves false when something could not be
+   * removed, which keeps the name reserved.
    */
-  purgeAppArtifacts(appName: string, opts?: { keepData?: boolean }): Promise<void>;
+  purgeAppArtifacts(appName: string, opts?: { keepData?: boolean }): Promise<boolean>;
 
   /**
    * Re-emit this app's Caddy route blocks from its CURRENT config and reload

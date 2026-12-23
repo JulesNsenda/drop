@@ -121,10 +121,12 @@ export class SecretManager {
 
   private async loadStore(): Promise<SecretStore> {
     let data: string;
+    this.loadFailed = false;
     try {
       data = await fs.readFile(this.config.storePath, 'utf-8');
-    } catch {
+    } catch (err) {
       // No store file yet — first run. Create a fresh store.
+      this.loadFailed = (err as NodeJS.ErrnoException).code !== 'ENOENT';
       return this.createFreshStore();
     }
 
@@ -136,6 +138,7 @@ export class SecretManager {
       // recoverable, so quarantine it for forensics before falling back to an
       // empty store rather than silently overwriting and destroying it.
       await this.quarantineCorruptStore(err);
+      this.loadFailed = true;
       return this.createFreshStore();
     }
 
@@ -143,6 +146,7 @@ export class SecretManager {
       // Parsed but not a valid store (wrong shape / truncated-yet-valid JSON) —
       // treat the same as corrupt: preserve, don't overwrite.
       await this.quarantineCorruptStore(new Error('secrets store has an unexpected shape'));
+      this.loadFailed = true;
       return this.createFreshStore();
     }
 
@@ -180,6 +184,8 @@ export class SecretManager {
   // serializes the store as it is WHEN IT RUNS, so the last one always
   // carries every earlier change.
   private writeChain: Promise<unknown> = Promise.resolve();
+
+  private loadFailed = false;
 
   private saveStore(store: SecretStore): Promise<void> {
     const run = this.writeChain.then(() => writeJsonAtomic(this.config.storePath, store, { mode: 0o600 }));
@@ -306,6 +312,17 @@ export class SecretManager {
     });
     this.writeChain = run.catch(() => undefined);
     return run;
+  }
+
+  /** Every app that has a secret. */
+  listApps(): string[] {
+    this.ensureInitialized();
+    return Object.keys(this.store!.secrets).filter((name) => this.hasSecrets(name));
+  }
+
+  /** Whether the store file could not be read, so what it holds is unknown. */
+  isUnreadable(): boolean {
+    return this.loadFailed;
   }
 
   /**

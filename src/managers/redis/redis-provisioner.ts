@@ -35,6 +35,25 @@ export interface RedisAllocation {
 export const MIN_APP_DB = 1;
 export const MAX_APP_DB = 15;
 
+/** The rows of a parsed redis-allocations.json, or null when it is not one. */
+function allocationRows(parsed: unknown): Array<Record<string, unknown>> | null {
+  const rows = (parsed as { allocations?: unknown } | null)?.allocations;
+  return Array.isArray(rows) ? (rows as Array<Record<string, unknown>>) : null;
+}
+
+/**
+ * The app names in an allocation file, for when managed Redis is not running.
+ * Null when that cannot be told.
+ */
+export async function readRedisAllocationNames(filePath: string): Promise<string[] | null> {
+  try {
+    const rows = allocationRows(JSON.parse(await fs.readFile(filePath, 'utf-8')));
+    return rows && rows.map((row) => String(row?.appName));
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT' ? [] : null;
+  }
+}
+
 /** Loopback host the provisioner itself uses to reach Redis (it runs in the DROP host process). */
 const ADMIN_HOST = '127.0.0.1';
 
@@ -49,6 +68,7 @@ export class RedisProvisioner {
    * that vacated it.
    */
   private pendingFlushDbs: Set<number> = new Set();
+  private loadFailed = false;
 
   constructor(server: RedisServer, dropRoot: string) {
     this.server = server;
@@ -151,6 +171,11 @@ export class RedisProvisioner {
 
   getAllocation(appName: string): RedisAllocation | null {
     return this.allocations.get(appName) ?? null;
+  }
+
+  /** Whether the allocation file could not be read, so what it holds is unknown. */
+  isUnreadable(): boolean {
+    return this.loadFailed;
   }
 
   listAllocations(): RedisAllocation[] {
@@ -259,10 +284,12 @@ export class RedisProvisioner {
 
   private async loadAllocations(): Promise<void> {
     let data: string;
+    this.loadFailed = false;
     try {
       data = await fs.readFile(this.allocationsPath, 'utf-8');
-    } catch {
+    } catch (err) {
       // No file yet — first run. Start empty.
+      this.loadFailed = (err as NodeJS.ErrnoException).code !== 'ENOENT';
       this.allocations.clear();
       this.pendingFlushDbs.clear();
       return;
@@ -273,24 +300,22 @@ export class RedisProvisioner {
       parsed = JSON.parse(data);
     } catch (err) {
       await this.quarantineCorrupt(err);
+      this.loadFailed = true;
       this.allocations.clear();
       this.pendingFlushDbs.clear();
       return;
     }
 
-    if (
-      !parsed ||
-      typeof parsed !== 'object' ||
-      !Array.isArray((parsed as { allocations?: unknown }).allocations)
-    ) {
+    const rows = allocationRows(parsed);
+    if (!rows) {
       await this.quarantineCorrupt(new Error('redis-allocations.json has an unexpected shape'));
+      this.loadFailed = true;
       this.allocations.clear();
       this.pendingFlushDbs.clear();
       return;
     }
 
     this.allocations.clear();
-    const rows = (parsed as { allocations: Array<Record<string, unknown>> }).allocations;
     const seenDbs = new Set<number>();
     for (const row of rows) {
       if (!row || typeof row.appName !== 'string' || typeof row.db !== 'number') {

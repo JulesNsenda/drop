@@ -88,6 +88,8 @@ export interface GitDeployRequest {
   agentCaller?: boolean;
   /** See UploadDeployRequest.callerIsAdmin — server-derived from the credential, never the body. */
   callerIsAdmin?: boolean;
+  /** See UploadDeployRequest.agentScopes — server-derived from the credential, never the body. */
+  agentScopes?: string[];
   /** See UploadDeployRequest.ephemeral. */
   ephemeral?: boolean;
   ttlMinutes?: number;
