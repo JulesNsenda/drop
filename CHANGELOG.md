@@ -27,6 +27,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A runbook for setting up a worker server** (#448). `docs/MULTI-NODE.md` takes an
+  administrator through running a DROP as a worker (`DROP_ROLE=worker`) step by step: the
+  WireGuard tunnel, the systemd ordering, the apex host file, `DROP_API_HOST`, the two
+  firewall rules, and how to read `GET /api/v1/admin/node`. Each step says how to check it
+  and how to undo it. This release only makes a server run as a worker: managing a worker
+  from another DROP is not there yet.
+
 ## [1.8.4] - 2026-12-18
 
 ### Fixed
