@@ -192,7 +192,10 @@ DROP refuses to start unless the list follows these rules:
 - A variable that is set but lists nothing (such as a lone `,`) is refused
   rather than read as "every interface".
 
-DROP also refuses to start if any address in the list cannot be bound.
+DROP also refuses to start if any address in the list cannot be bound. A worker
+(`DROP_ROLE=worker`, see [MULTI-NODE.md](MULTI-NODE.md)) is the exception: only
+its loopback addresses can stop a start. A problem with any other address keeps
+that one address closed, is reported, and is tried again.
 
 Releases before the #455 fix ignored `DROP_API_HOST` and always bound
 `0.0.0.0`. If you set it earlier, it now takes effect: an app holding
