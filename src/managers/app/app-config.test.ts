@@ -584,6 +584,75 @@ describe('AppConfigService loading and deleting config files', () => {
     expect(errors.mock.calls.join('\n')).toMatch(/shop\.YAML is not used under this name/);
   });
 
+  describe('a file that stands for an app (item 3b)', () => {
+    const DAMAGED = 'access: [unclosed';
+
+    it('names its app from a set-aside file, a file in another case and a folder, and from nothing else', async () => {
+      await put('shop.YAML', DAMAGED);
+      await put('web.yaml.unreadable-200', DAMAGED);
+      await fs.mkdir(path.join(configDir, 'api.yaml'));
+      await put('notes.yaml.bak', DAMAGED);
+      await put('old.yml', DAMAGED);
+      jest.spyOn(console, 'warn').mockImplementation();
+
+      const service = await load();
+
+      expect(service.getUnreadableApps().sort()).toEqual(['api', 'shop', 'web']);
+    });
+
+    it.each<[string, string, boolean]>([
+      ['a file under another case of the extension', 'shop.YAML', false],
+      ['a file left in place because it could not be renamed', 'shop.yaml', true],
+    ])('is not saved over: %s', async (_label, file, renameFails) => {
+      await put(file, DAMAGED);
+      if (renameFails) {
+        jest.spyOn(realFs, 'rename').mockRejectedValue(Object.assign(new Error('no'), { code: 'EPERM' }));
+      }
+      const service = await load();
+
+      await expect(service.upsertConfig('shop', { type: 'nodejs' })).rejects.toThrow(/is not saved/);
+
+      expect(await fs.readFile(path.join(configDir, file), 'utf-8')).toBe(DAMAGED);
+      expect(await listed()).toEqual([file]);
+      expect(service.getConfig('shop')).toBeUndefined();
+    });
+
+    it('goes with a deleted app: its exact name only', async () => {
+      const files = ['Shop.yaml.unreadable-2', 'shop-api.yaml.unreadable-1', 'shop.yaml.unreadable-1'];
+      for (const file of files) await put(file, DAMAGED);
+      const onChange = jest.fn();
+      const service = new AppConfigService({ configDir, webappsDir, onChange });
+      await service.initialize();
+
+      await service.deleteUnreadableFiles('shop');
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(await listed()).toEqual(['Shop.yaml.unreadable-2', 'shop-api.yaml.unreadable-1']);
+      expect(service.getUnreadableApps().sort()).toEqual(['Shop', 'shop-api']);
+      expect(onChange).toHaveBeenCalledTimes(1);
+    });
+
+    it('stays listed when it cannot be removed', async () => {
+      await put('shop.yaml.unreadable-1', DAMAGED);
+      const service = await load();
+      jest.spyOn(realFs, 'rm').mockRejectedValue(Object.assign(new Error('no'), { code: 'EPERM' }));
+
+      await service.deleteUnreadableFiles('shop');
+
+      expect(service.getUnreadableApps()).toEqual(['shop']);
+    });
+
+    it('is kept when the config of an app whose folder is gone is cleaned up at a start', async () => {
+      await put('gone.yaml', 'name: gone\n');
+      await put('gone.yaml.unreadable-1', DAMAGED);
+
+      const service = await load();
+
+      expect(await listed()).toEqual(['gone.yaml.unreadable-1']);
+      expect(service.getUnreadableApps()).toEqual(['gone']);
+    });
+  });
+
   describe('when the file system fails for a moment', () => {
     const failure = (code: string) => Object.assign(new Error(code), { code });
     const reads = () => jest.spyOn(realFs, 'readFile');

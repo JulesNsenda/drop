@@ -323,6 +323,67 @@ describe('app suspension routes', () => {
     });
   });
 
+  describe('an app whose config could not be loaded', () => {
+    beforeEach(() => {
+      jest.spyOn(appConfigModule, 'getAppConfigServiceOrNull').mockReturnValue({
+        getUnreadableApps: () => ['shop'],
+        getConfig: () => undefined,
+        getAllConfigs: () => [],
+        getDomainOwners: () => new Map<string, string>(),
+      } as never);
+    });
+
+    type Failed = { error: { code: string; message: string } };
+
+    it('says so to the owner too, without the file name', async () => {
+      // What the platform's start choke point throws.
+      ops({ restartApp: jest.fn().mockRejectedValue(new AppSuspendedError('shop', 'config-unreadable')) });
+      const res = await t.hono.request('/api/v1/apps/shop', { headers: bearer(ownerToken) });
+      expect(((await res.json()) as { data: { suspended?: unknown } }).data.suspended).toEqual({
+        kind: 'config-unreadable',
+      });
+
+      const restart = await post('/api/v1/apps/shop/restart', ownerToken);
+      expect(restart.status).toBe(409);
+      const { message } = ((await restart.json()) as Failed).error;
+      expect(message).toContain('saved settings could not be loaded');
+      expect(message).not.toContain('yaml');
+    });
+
+    it('is not lifted by an unsuspend, with or without a suspension to lift', async () => {
+      ops({ unsuspendApp: jest.fn().mockResolvedValueOnce({ unsuspended: false }).mockResolvedValue({ unsuspended: true }) });
+
+      const refused = await post('/api/v1/admin/apps/shop/unsuspend', adminToken);
+      expect(refused.status).toBe(409);
+      expect(((await refused.json()) as Failed).error.message).toContain('saved settings could not be loaded');
+
+      const lifted = await post('/api/v1/admin/apps/shop/unsuspend', adminToken);
+      expect(lifted.status).toBe(200);
+      expect(((await lifted.json()) as { data: { stillRefused?: string } }).data.stillRefused).toContain(
+        "'shop.yaml.unreadable-*'"
+      );
+    });
+
+    it('answers clearing its capabilities with the reason, not "not found", and revokes its key', async () => {
+      ops();
+      jest.spyOn(appConfigModule, 'getAppConfigService').mockReturnValue({
+        updateSystemConfig: jest.fn().mockResolvedValue(null),
+        getConfig: jest.fn().mockReturnValue(undefined),
+      } as never);
+      await createApiKey(appProvisionKeyName('shop'), 'none', undefined, ['users:create']);
+
+      const res = await t.hono.request('/api/v1/apps/shop/capabilities', {
+        method: 'PUT',
+        headers: { ...bearer(adminToken), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scopes: [] }),
+      });
+
+      expect(res.status).toBe(409);
+      expect(((await res.json()) as Failed).error.code).toBe('APP_SUSPENDED');
+      expect(listApiKeys().some((k) => k.name === appProvisionKeyName('shop'))).toBe(false);
+    });
+  });
+
   describe('PUT /apps/:name/capabilities on a suspended app', () => {
     function putScopes(scopes: string[]) {
       return t.hono.request('/api/v1/apps/shop/capabilities', {

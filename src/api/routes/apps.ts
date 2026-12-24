@@ -183,11 +183,13 @@ function sanitizeRepoUrl(repoUrl: string): string {
  * THAT the app cannot be started (and, for a real record, since when); who and
  * why is for admins. A store that is unreadable or not loaded refuses every app,
  * and only an admin is told that is the cause: anyone else just sees a
- * suspension, and no detail of the platform's own state.
+ * suspension, and no detail of the platform's own state. A config that could not
+ * be loaded is about this app, so everyone is told that.
  */
 function suspendedDto(appName: string, isAdmin: boolean): AppDto['suspended'] {
   const verdict = refusalForApp(appName);
   if (!verdict) return undefined;
+  if (verdict.reason === 'config-unreadable') return { kind: verdict.reason };
   if (verdict.reason !== 'record') return isAdmin ? { kind: verdict.reason } : { kind: 'record' };
   const via = verdict.via !== undefined ? { via: verdict.via } : {};
   const record = getSuspensionStore().get(verdict.via ?? appName);
@@ -2085,6 +2087,8 @@ apps.put('/:name/capabilities', async c => {
     grantedApiScopes: scopes,
   });
   if (!updatedConfig) {
+    // A config that could not be loaded is not "not found": say what it is. The key is revoked by now.
+    if (suspended?.reason === 'config-unreadable') return appSuspendedResponse(c, suspended);
     // App exists in state but has no persisted config yet — nothing to grant against.
     throw new NotFoundError(`Application '${name}' not found`);
   }

@@ -622,6 +622,15 @@ export function configTierOverlap(): string[] {
 /** A config file that could not be loaded, as `setAside` renames it. */
 const SET_ASIDE_FILE = /\.yaml\.unreadable-\d+$/i;
 
+/**
+ * The app a listed file stands for: `<app>.yaml` in any case, or
+ * `<app>.yaml.unreadable-<ms>`. Undefined for any other name. The one place a
+ * file name is read as an app name.
+ */
+function appNameOfListedFile(file: string): string | undefined {
+  return /^(.+)\.yaml(\.unreadable-\d+)?$/i.exec(file)?.[1];
+}
+
 /** I/O failures that may pass: a file held open for a moment, or no free handle. */
 const PASSING_ERRORS: ReadonlySet<string> = new Set(['EBUSY', 'EACCES', 'EPERM', 'EMFILE', 'EIO']);
 const mayPass = (error: unknown): boolean => PASSING_ERRORS.has((error as NodeJS.ErrnoException).code ?? '');
@@ -686,6 +695,37 @@ export class AppConfigService {
    */
   getUnreadableFiles(): string[] {
     return [...this.unreadableFiles];
+  }
+
+  /**
+   * The apps those files stand for, spelled as the files spell them. Such an app
+   * must not be served (see suspension-policy), whether or not a config for it
+   * loaded too: a file left beside it may be the one that holds its rules.
+   */
+  getUnreadableApps(): string[] {
+    const names = this.unreadableFiles.map(appNameOfListedFile);
+    return [...new Set(names.filter((name): name is string => name !== undefined))];
+  }
+
+  /**
+   * Delete the listed files of a deleted app. Its exact name only: on a
+   * case-sensitive disk `Shop` is another app. A file that cannot be removed
+   * stays listed.
+   */
+  async deleteUnreadableFiles(appName: string): Promise<void> {
+    return this.enqueueWrite(appName, async () => {
+      for (const file of this.unreadableFiles.filter(f => appNameOfListedFile(f) === appName)) {
+        try {
+          await fs.rm(path.join(this.configDir, file), { force: true });
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          console.error(`[app-config] could not delete ${printableName(file)} (${code})`);
+          continue;
+        }
+        this.unreadableFiles.splice(this.unreadableFiles.indexOf(file), 1);
+        this.notifyChange();
+      }
+    });
   }
 
   /**
@@ -818,6 +858,16 @@ export class AppConfigService {
    * incident in this repo started.
    */
   private async saveConfig(config: AppConfig): Promise<void> {
+    // A listed file that stands where this one would be written (a failed rename,
+    // or `shop.YAML` on a case-insensitive disk) is the only copy of the app's
+    // settings: never written over.
+    const target = `${config.name}.yaml`.toLowerCase();
+    if (!this.configs.has(config.name) && this.unreadableFiles.some(f => f.toLowerCase() === target)) {
+      throw new Error(
+        `The config of '${printableName(config.name)}' is not saved: its file could not be loaded ` +
+          '(data/appconf/webapps). Repair or remove that file with DROP stopped.'
+      );
+    }
     const configPath = this.getConfigPath(config.name);
     const content = yaml.stringify(config, { indent: 2 });
     // M1 review item 5 (round-2 diff pass): 0600, matching secrets.json — a

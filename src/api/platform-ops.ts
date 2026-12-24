@@ -56,13 +56,14 @@ export class AppInProgressError extends Error {
  * (a start, restart, deploy step or the health prober) until it is unsuspended.
  * Thrown by the platform's single start choke point, so no start path can skip it.
  *
- * `reason` says WHY: a `record` is an administrator's act; `store-unreadable`
- * means the suspension store cannot be read, so every app is refused until it is
- * repaired; `not-loaded` means it has not been loaded yet (early boot). They must
- * not be conflated, or an operator hunts for an administrator who suspended an
- * app that nobody suspended.
+ * `reason` says WHY: a `record` is an administrator's act; `config-unreadable`
+ * means the app's own config file could not be loaded, so its rules are unknown;
+ * `store-unreadable` means the suspension store cannot be read, so every app is
+ * refused until it is repaired; `not-loaded` means it has not been loaded yet
+ * (early boot). They must not be conflated, or an operator hunts for an
+ * administrator who suspended an app that nobody suspended.
  */
-export type AppSuspendedReason = SuspensionRefusal;
+export type AppSuspendedReason = SuspensionRefusal | 'config-unreadable';
 
 export class AppSuspendedError extends Error {
   readonly code = 'APP_SUSPENDED';
@@ -78,7 +79,11 @@ export class AppSuspendedError extends Error {
         ? via !== undefined && via !== appName
           ? `Application '${appName}' is suspended because '${via}' is suspended by an administrator`
           : `Application '${appName}' is suspended by an administrator`
-        : reason === 'not-loaded'
+        : reason === 'config-unreadable'
+          ? `Application '${appName}' is refused: its saved settings could not be loaded. An operator must ` +
+            `repair or remove its file in data/appconf/webapps ('${appName}.yaml' or ` +
+            `'${appName}.yaml.unreadable-*') with DROP stopped`
+          : reason === 'not-loaded'
           ? `Starting '${appName}' is refused: suspension store not loaded yet`
           : `The suspension store is unreadable, so starting '${appName}' is refused until it is repaired`
     );
@@ -89,12 +94,18 @@ export class AppSuspendedError extends Error {
    * What a caller who is not an administrator may be told. A `record` is an
    * administrator's act and already shows on the app; the suspension store's own
    * state (unreadable, not loaded) is the platform's, and is for admins and the
-   * server log only.
+   * server log only. `config-unreadable` is about the app, so it is said, without
+   * the file name.
    */
   get tenantMessage(): string {
-    return this.reason === 'record'
-      ? this.message
-      : `Starting '${this.appName}' is refused right now; contact your administrator`;
+    if (this.reason === 'record') return this.message;
+    if (this.reason === 'config-unreadable') {
+      return (
+        `Application '${this.appName}' is refused: its saved settings could not be loaded. ` +
+        'An operator must repair or remove the settings file with DROP stopped'
+      );
+    }
+    return `Starting '${this.appName}' is refused right now; contact your administrator`;
   }
 
   /** The one renderer: the specific text for an administrator, the tenant-safe one for anyone else. */

@@ -28,7 +28,8 @@ import { normalizePublicUrl } from '../../utils/url-validator';
 import { getPublicUrl, setPublicUrl, isAccessGateEnabled, getIsolationMode } from '../runtime-config';
 import { getMailCredentialStore, clearMailCredential } from '../../managers/mailer/mail-credential';
 import { sendMeteredMail } from './mail-quota';
-import { getPlatformOps } from '../platform-ops';
+import { getPlatformOps, AppSuspendedError } from '../platform-ops';
+import { appSuspendedResponse } from './suspension-response';
 import { refusalForApp, childrenOf } from '../../core/suspension-policy';
 import { getAppConfigServiceOrNull } from '../../managers/app/app-config';
 import {
@@ -391,9 +392,13 @@ admin.post('/apps/:name/unsuspend', async (c) => {
     const message = err instanceof Error ? err.message : 'Unsuspend failed';
     return c.json(error(ErrorCodes.INTERNAL_ERROR, `Could not lift the suspension of '${appName}': ${message}`), 500);
   }
+  // Lifting a suspension never lifts this one: only repairing or removing the file does.
+  const holder = refusalForApp(appName);
+  const unloaded =
+    holder?.reason === 'config-unreadable' ? new AppSuspendedError(appName, holder.reason) : undefined;
   if (!lifted) {
+    if (unloaded) return appSuspendedResponse(c, unloaded);
     // A member of a suspended group has no record of its own: say whose it is.
-    const holder = refusalForApp(appName);
     const detail =
       holder?.reason === 'record' && holder.via !== undefined
         ? `Application '${appName}' has no suspension of its own: it is suspended because '${holder.via}' is suspended. Lift that one.`
@@ -407,7 +412,7 @@ admin.post('/apps/:name/unsuspend', async (c) => {
     detail: 'App suspension lifted by admin',
   });
 
-  return c.json(success({ appName, suspended: false }));
+  return c.json(success({ appName, suspended: false, ...(unloaded ? { stillRefused: unloaded.message } : {}) }));
 });
 
 // GET /admin/settings - Platform settings: the public base URL / OAuth

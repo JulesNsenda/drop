@@ -62,7 +62,7 @@ describe('suspension policy: refusalForApp', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  function depsOf(apps: FakeApp[]): SuspensionPolicyDeps {
+  function depsOf(apps: FakeApp[], unreadable: string[] = []): SuspensionPolicyDeps {
     const inState = apps.filter((a) => !a.configOnly);
     return {
       store,
@@ -76,6 +76,7 @@ describe('suspension policy: refusalForApp', () => {
           return a ? { name: a.name, group: a.cfgGroup ?? a.group, groupContainer: a.groupContainer } : undefined;
         },
         getDomainOwners: () => new Map<string, string>(),
+        getUnreadableApps: () => unreadable,
         getAllConfigs: () =>
           apps.map((a) => ({ name: a.name, group: a.cfgGroup ?? a.group, groupContainer: a.groupContainer })),
       } as unknown as SuspensionPolicyDeps['configs'],
@@ -87,6 +88,60 @@ describe('suspension policy: refusalForApp', () => {
     group: name,
     isGroupContainer: true,
     ...extra,
+  });
+
+  describe('an app whose config could not be loaded', () => {
+    const held = { reason: 'config-unreadable' };
+
+    it('is refused ignoring case, and only it', () => {
+      const deps = depsOf([{ name: 'site' }, { name: 'blog' }], ['Site']);
+
+      expect(refusalForApp('site', deps)).toEqual(held);
+      expect(refusalForApp('blog', deps)).toBeNull();
+    });
+
+    it('answers after its own record and ahead of a store that cannot answer', async () => {
+      await store.suspend('site', 'admin');
+      expect(refusalForApp('site', depsOf([], ['site']))).toEqual({ reason: 'record' });
+
+      const unloaded = new SuspensionStore(path.join(dir, 'unloaded.json'));
+      const deps = { ...depsOf([{ name: 'site' }], ['site']), store: unloaded };
+      expect(refusalForApp('site', deps)).toEqual(held);
+      expect(refusalForApp('blog', deps)).toEqual({ reason: 'not-loaded' });
+      expect(isStillEnforced('site', deps)).toBe(true);
+    });
+
+    it('holds neither its container nor its children, whatever the store holds', async () => {
+      await store.suspend('elsewhere', 'admin');
+      const apps = [container('mono'), { name: 'mono-api', group: 'mono' }];
+
+      expect(refusalForApp('mono', depsOf(apps, ['mono-api']))).toBeNull();
+      expect(refusalForApp('mono-api', depsOf(apps, ['mono']))).toBeNull();
+      expect([...enforcementTargets(depsOf(apps, ['mono'])).keys()]).toEqual(['mono']);
+    });
+
+    it('is enforced under its own name, and as an orphan when nothing of ours knows it', () => {
+      const deps = depsOf([{ name: 'site' }], ['site', 'ghost']);
+
+      expect([...enforcementTargets(deps).keys()]).toEqual(['site']);
+      expect([...suspendedOrphans(['ghost', 'site', 'blog'], deps)]).toEqual(['ghost']);
+      expect(isSuspendedOrphan('ghost', deps)).toBe(true);
+    });
+
+    it("leaves a group's host to the group when the damaged app is its container", () => {
+      const apps = [container('mono'), { name: 'mono-api', group: 'mono' }];
+      const claims = hostClaims('localhost', depsOf(apps, ['mono']));
+
+      expect(claimedAgainst(claims, 'mono.localhost', 'mono-api')).toBe(false);
+      expect(claimedAgainst(claims, 'mono.localhost', 'intruder')).toBe(true);
+    });
+
+    it("keeps a new group off its name, and so off its host", () => {
+      expect(refusalForExpansion('repo', 'Shop', true, depsOf([], ['shop']))).toEqual({
+        verdict: { reason: 'config-unreadable', via: 'shop' },
+        hasMembers: false,
+      });
+    });
   });
 
   describe("an app's own record", () => {
@@ -934,7 +989,8 @@ describe('suspension policy: pins', () => {
     expect(between).not.toMatch(/\bawait\b/);
     // The check is the record gate, read synchronously.
     const gate = text.slice(text.indexOf('private isRouteWithheld('), text.indexOf('private async handleConfigureRoute('));
-    expect(gate).toContain("refusalForApp(appName)?.reason !== 'record'");
+    expect(gate).toContain('const reason = refusalForApp(appName)?.reason;');
+    expect(gate).toContain('if (!holdsApp(reason)) return false;');
     expect(gate).not.toMatch(/\bawait\b/);
   });
 
