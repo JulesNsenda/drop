@@ -13,7 +13,7 @@ import type { AddressInfo, Socket } from 'net';
 import { DEFAULT_API_HOSTS } from '../core/startup-constraints';
 import { isLoopbackHost } from '../utils/ip-address';
 import { PrivateListener, type PrivateListenerOptions, type PrivateListenerStatus } from './private-listener';
-import { createPrivateFetch, RefusalLog, type ListenerLog } from './private-surface';
+import { createPrivateFetch, createWorkerLoopbackFetch, RefusalLog, type ListenerLog } from './private-surface';
 import type { NodeDoor, NodeDoorRefusals } from './node-wire.types';
 import * as fs from 'fs';
 import * as fsp from 'fs/promises';
@@ -79,9 +79,14 @@ const MCP_PATH_RE = /^\/api\/v1\/mcp$/;
 /** deploy_files allows up to 1.5 MB of summed file content — comfortably over the global 1 MB body cap. */
 const MCP_MAX_BODY_BYTES = 2 * 1024 * 1024;
 
-/** What a listener serves: the whole app, or only the private surface, behind its connection guard. */
+/**
+ * What a listener serves, fixed when it binds: the whole app; on a worker's
+ * loopback, the whole app to local callers and the private surface to what a
+ * proxy forwarded; or only the private surface, behind its connection guard.
+ */
 type ListenOptions =
   | { kind: 'full' }
+  | { kind: 'worker-loopback'; refusals: RefusalLog }
   | { kind: 'private'; refusals: RefusalLog; onConnection: (socket: Socket) => void };
 
 /** The private listener's options as the caller gives them; the server supplies how to bind and counts what is refused. */
@@ -92,9 +97,10 @@ export type ApiPrivateListenerConfig = Omit<PrivateListenerOptions, 'bind' | 'on
  *
  * - `standalone`: one listener per address (`PlatformConfig.apiHosts`, from
  *   `DROP_API_HOST`), all fatal: a failure rejects `start()`.
- * - `worker`: only the loopback addresses are fatal. The private (WireGuard)
- *   addresses belong to a `PrivateListener`: gated, answering a tiny surface,
- *   retried when they cannot bind, and never able to fail `start()`.
+ * - `worker`: only the loopback addresses are fatal, and they give a request a
+ *   proxy forwarded (Caddy) no more than the private surface. The private
+ *   (WireGuard) addresses belong to a `PrivateListener`: gated, answering a
+ *   tiny surface, retried when they cannot bind, and never able to fail `start()`.
  */
 export type ApiListenConfig =
   | { role: 'standalone'; hosts: string[] }
@@ -168,6 +174,8 @@ export class ApiServer {
   private readonly listenConfig: ApiListenConfig;
   /** Null on a standalone node. */
   private readonly privateListener: PrivateListener | null;
+  /** What a fatal listener serves: the whole app, or a worker's loopback door. */
+  private readonly fatalListenOptions: ListenOptions;
   /** One refusal log per restricted door; empty on a standalone node. */
   private readonly refusalLogs: Partial<Record<NodeDoor, RefusalLog>> = {};
 
@@ -230,11 +238,18 @@ export class ApiServer {
     this.app = new Hono();
 
     const priv = this.listenConfig.role === 'worker' ? this.listenConfig.privateListener : null;
-    this.privateListener = priv ? this.createPrivateListener(priv) : null;
+    const log: ListenerLog = priv?.log ?? ((level, message) => console[level === 'info' ? 'log' : level](message));
+    this.privateListener = priv ? this.createPrivateListener(priv, log) : null;
+    this.fatalListenOptions = priv ? this.workerLoopbackOptions(log) : { kind: 'full' };
   }
 
-  private createPrivateListener(config: ApiPrivateListenerConfig): PrivateListener {
-    const log: ListenerLog = config.log ?? ((level, message) => console[level === 'info' ? 'log' : level](message));
+  private workerLoopbackOptions(log: ListenerLog): ListenOptions {
+    const refusals = new RefusalLog('Worker loopback', log);
+    this.refusalLogs.loopback = refusals;
+    return { kind: 'worker-loopback', refusals };
+  }
+
+  private createPrivateListener(config: ApiPrivateListenerConfig, log: ListenerLog): PrivateListener {
     const refusals = new RefusalLog('Private API', log);
     this.refusalLogs.private = refusals;
     return new PrivateListener({
@@ -324,12 +339,12 @@ export class ApiServer {
 
     // SEC-3 (Tier B): what a tenant container may reach on the control plane.
     //
-    // Registered BEFORE the request logger and the audit log so a refused
-    // container request is still logged as the 404 it becomes, and before
-    // `setupRoutes` so it covers the discovery routes and the dashboard as well
-    // as `/api/*`. Docker-only: under `none` isolation there is no drop-net,
-    // and every address the check could match would be an operator's own
-    // network. See container-origin.ts for why this is a denylist and what
+    // Registered BEFORE the request logger and the audit log, so a request it
+    // refuses reaches neither: the 404 is not logged or audited anywhere. And
+    // before `setupRoutes`, so it covers the discovery routes and the dashboard
+    // as well as `/api/*`. Docker-only: under `none` isolation there is no
+    // drop-net, and every address the check could match would be an operator's
+    // own network. See container-origin.ts for why this is a denylist and what
     // `DROP_API_HOST=127.0.0.1` does instead.
     if (this.config.isolation === 'docker') {
       this.app.use('*', containerOriginGate());
@@ -933,8 +948,8 @@ export class ApiServer {
       throw new Error('API server has no address to listen on');
     }
     // A worker's fatal list must stay loopback-only: an address that slipped in
-    // here would be bound as a full-surface listener with no gate, no peer check
-    // and no retry. That is a programming error, not an operator setting.
+    // here would be bound outside the private listener, with no gate, no peer
+    // check and no retry. That is a programming error, not an operator setting.
     const strays = this.listenConfig.role === 'worker' ? hosts.filter(h => !isLoopbackHost(h)) : [];
     if (strays.length > 0) {
       throw new Error(`A worker's loopbackHosts must be loopback addresses, got: ${strays.join(', ')}`);
@@ -944,7 +959,7 @@ export class ApiServer {
     // listeners already open, so the platform never runs on part of the list.
     try {
       for (const host of hosts) {
-        this.servers.push(await this.listen(host, { kind: 'full' }));
+        this.servers.push(await this.listen(host, this.fatalListenOptions));
       }
     } catch (err) {
       // A failed start is final for the private door: once stopped it stays shut,
@@ -965,7 +980,8 @@ export class ApiServer {
   }
 
   /**
-   * Open one listener. A `full` one serves the whole app. A `private` one answers
+   * Open one listener. A `full` one serves the whole app. A `worker-loopback`
+   * one does too, except to a request a proxy forwarded. A `private` one answers
    * only `PRIVATE_SURFACE_PATHS` (the rest never reaches the app), whatever else
    * is configured; `onConnection` sees each accepted socket before a byte is read
    * from it.
@@ -974,7 +990,7 @@ export class ApiServer {
     return new Promise((resolve, reject) => {
       const server = serve(
         {
-          fetch: options.kind === 'private' ? createPrivateFetch(this.app.fetch, options.refusals) : this.app.fetch,
+          fetch: this.fetchFor(options),
           port: this.config.port,
           hostname: host,
         },
@@ -991,6 +1007,13 @@ export class ApiServer {
       };
       server.once('error', onError);
     });
+  }
+
+  /** The app's fetch behind the door of this kind of listener. */
+  private fetchFor(options: ListenOptions): Hono['fetch'] {
+    if (options.kind === 'private') return createPrivateFetch(this.app.fetch, options.refusals);
+    if (options.kind === 'worker-loopback') return createWorkerLoopbackFetch(this.app.fetch, options.refusals);
+    return this.app.fetch;
   }
 
   /** The address of every open fatal listener (all of a standalone node's, a worker's loopback ones), in listing order. */

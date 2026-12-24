@@ -111,7 +111,7 @@ describe('the WorkerNode listener config on a real ApiServer', () => {
 
     // 127.0.0.1 is outside it: the connection is dropped before a byte is read.
     expect(await requestFrom('127.0.0.1', port, '/api/v1/health')).toBe('');
-    expect(server.getRefusalCounts()).toEqual({ private: { requests: 1, connections: 1 } });
+    expect(server.getRefusalCounts()).toEqual({ private: { requests: 1, connections: 1 }, loopback: { requests: 0, connections: 0 } });
     // Three connections later, still only the gate pass has read the interfaces.
     expect(networkInterfaces).toHaveBeenCalledTimes(1);
   });

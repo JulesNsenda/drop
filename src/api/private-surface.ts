@@ -1,20 +1,24 @@
 /**
- * The private (WireGuard) listener's whole surface, enforced structurally: its
- * servers are bound with `createPrivateFetch`, so a route that is not in this
- * set cannot be reached through that door however the app's own routing or
+ * What the network may reach on a worker, enforced structurally: each restricted
+ * listener is bound with its door's fetch, so a route that is not in this set
+ * cannot be reached through that door however the app's own routing or
  * middleware are arranged.
  *
  * M1 offers the node's health and its self-description, both read-only. The set
  * widens in M3, together with the control-plane proxy that needs it.
  *
  * This file owns what the network may reach (`requestAllowed`) and how a
- * refusal is counted and logged (`RefusalLog`, one per door). Until the worker's loopback
- * door lands (#448), a request Caddy forwards to a worker's loopback
- * listener still reaches the full API; that door will share both helpers
- * instead of copying them.
+ * refusal is counted and logged (`RefusalLog`, one per door). There are two
+ * doors, and they share both:
+ * - the private (WireGuard) listeners: every request is network
+ *   (`createPrivateFetch`);
+ * - a worker's loopback listeners: a request is network when a proxy forwarded
+ *   it (`createWorkerLoopbackFetch`), so what Caddy relays from the internet
+ *   gets no more than the private door gives.
  */
 
 import { getPath } from 'hono/utils/url';
+import { isLoopbackHost, stripV4Mapped } from '../utils/ip-address';
 import type { LogLevel } from '../utils/logger';
 import type { NodeDoorRefusals } from './node-wire.types';
 import { ErrorCodes, error } from './types';
@@ -142,24 +146,66 @@ function peerOf(env: unknown): string | undefined {
   return (env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming?.socket?.remoteAddress;
 }
 
+/** Count a refusal against its door and answer the 404. */
+function refuse(request: Request, remote: string | undefined, refusals: RefusalLog | undefined): Response {
+  let path = '(unparseable)';
+  try {
+    path = new URL(request.url).pathname;
+  } catch {
+    // logged as unparseable
+  }
+  refusals?.request(request.method, path, remote);
+  return notFoundResponse();
+}
+
+type AppFetch<Env> = (request: Request, env: Env) => Response | Promise<Response>;
+
 /**
  * Wrap the app's fetch so only `PRIVATE_SURFACE_PATHS` reach it. The runtime
  * bindings (`env`, which carries the raw socket) are passed through untouched:
  * the middleware behind the door reads the peer address from them.
  */
-export function createPrivateFetch<Env>(
-  fetch: (request: Request, env: Env) => Response | Promise<Response>,
-  refusals?: RefusalLog
-): (request: Request, env: Env) => Response | Promise<Response> {
+export function createPrivateFetch<Env>(fetch: AppFetch<Env>, refusals?: RefusalLog): AppFetch<Env> {
   return (request, env) => {
     if (requestAllowed(request)) return fetch(request, env);
-    let path = '(unparseable)';
-    try {
-      path = new URL(request.url).pathname;
-    } catch {
-      // logged as unparseable
-    }
-    refusals?.request(request.method, path, peerOf(env));
-    return notFoundResponse();
+    return refuse(request, peerOf(env), refusals);
+  };
+}
+
+/**
+ * The headers that show a proxy forwarded the request. Caddy sets
+ * `X-Forwarded-For` and `X-Forwarded-Host` itself on every `reverse_proxy` and
+ * `forward_auth` hop, after it has dropped whatever the client sent or named in
+ * `Connection`, so a client cannot have them removed (measured on Caddy
+ * 2.11.4). `Forwarded` is the standard spelling other proxies use.
+ */
+export const FORWARDING_HEADERS: readonly string[] = ['x-forwarded-for', 'forwarded', 'x-forwarded-host'];
+
+/**
+ * Whether a request on a worker's loopback listener came from the network: a
+ * proxy forwarded it, or its peer is not this host. The header's presence is
+ * the evidence, never its value: Caddy sends an empty `X-Forwarded-Host` for a
+ * request that had no `Host`. A request that cannot be read counts as network.
+ */
+export function isNetworkRequest(request: Request, remote: string | undefined): boolean {
+  try {
+    if (remote === undefined || !isLoopbackHost(stripV4Mapped(remote))) return true;
+    return FORWARDING_HEADERS.some(name => request.headers.has(name));
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Wrap the app's fetch for a worker's loopback listener. A local caller (the
+ * CLI, a health probe, an `ssh -L` tunnel) reaches the whole app. A network
+ * request gets the private door's surface, so a Caddy host file that proxies to
+ * the API exposes nothing more than the private door does.
+ */
+export function createWorkerLoopbackFetch<Env>(fetch: AppFetch<Env>, refusals?: RefusalLog): AppFetch<Env> {
+  return (request, env) => {
+    const remote = peerOf(env);
+    if (!isNetworkRequest(request, remote) || requestAllowed(request)) return fetch(request, env);
+    return refuse(request, remote, refusals);
   };
 }

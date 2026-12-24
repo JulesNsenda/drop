@@ -27,6 +27,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A worker gives a request Caddy forwarded only its private surface** (#448). On a node
+  started with `DROP_ROLE=worker`, a request that reaches the API's loopback listener
+  through a proxy is answered as on the private listener: `GET` and `HEAD` on
+  `/api/v1/health` and `/api/v1/admin/node`, and a 404 for everything else. A request counts
+  as forwarded when it carries `X-Forwarded-For`, `X-Forwarded-Host` or `Forwarded`; Caddy
+  adds the first two to everything it proxies, whatever the client sent. So a Caddy host
+  file that points at the API, the installer's apex route included, no longer publishes a
+  worker's dashboard, login, webhooks, OAuth, MCP or app-access endpoints. Local callers
+  (the `drop` CLI, a health probe on `localhost`, an `ssh -L` tunnel) reach the whole API
+  as before, and a standalone node is unchanged. Refusals are counted, logged at a limited
+  rate, and reported by the node under `privateListener.refused.loopback`.
+
 ## [1.8.4] - 2026-12-18
 
 ### Fixed
