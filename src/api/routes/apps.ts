@@ -2090,14 +2090,18 @@ apps.put('/:name/capabilities', async c => {
   }
 
   // Here and not at the end: the stored grant has changed, whatever happens next.
-  await logActivityFor(auth, {
+  const recorded = logActivityFor(auth, {
     action: 'grant-capabilities',
     appName: name,
     ...(suspended ? { detail: 'Narrowed while the app is suspended; not restarted' } : {}),
   });
 
   // Again: a start already under way may have minted a key from the old scopes since.
-  if (narrowing && !(await revokeAppKey(name))) {
+  // Before the record is awaited: a later grant's start would mint its key in that
+  // wait, and this revocation would take it.
+  const revoking = narrowing ? revokeAppKey(name) : Promise.resolve(true);
+  const [, revoked] = await Promise.all([recorded, revoking]);
+  if (!revoked) {
     return c.json(
       error(
         ErrorCodes.INTERNAL_ERROR,

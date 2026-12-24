@@ -192,6 +192,7 @@ import {
   deleteApiKeysByName,
   deleteUngrantedProvisionKeys,
   isAdminPrincipalId,
+  owedKeyRevocations,
 } from '../api/middleware/auth';
 import { revokeAppProvisionKey } from '../api/middleware/provision-key';
 import { printableName } from '../utils/printable-name';
@@ -13546,7 +13547,8 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     // branch at all, so the previous key stayed valid indefinitely — and the
     // app is skip-eligible on top of that (grantedApiScopesCount is now 0).
     try {
-      await deleteApiKeysByName(appProvisionKeyName(appName));
+      // A revocation that failed earlier is made good once this removal is saved.
+      if (await deleteApiKeysByName(appProvisionKeyName(appName))) owedKeyRevocations.delete(appName);
     } catch (err) {
       this.logger.warn(`Could not delete previous provisioning key for ${appName}`, 'SECURITY', err);
     }

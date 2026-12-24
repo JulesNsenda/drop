@@ -571,17 +571,32 @@ describe('AppConfigService loading and deleting config files', () => {
     expect(await listed()).toEqual(expect.arrayContaining(['api.YML', 'shop.yml', 'web.yml']));
   });
 
-  it('lists a config file whose extension is not in lower case, without renaming it, at every load', async () => {
-    await put('shop.YAML', 'access:\n  mode: drop-users\n  allow: []\n');
+  it('sets aside a config file whose extension is not in lower case, so that no save lands on it', async () => {
+    const content = 'access:\n  mode: drop-users\n  allow: []\n';
+    await put('shop.YAML', content);
+
+    const service = await load();
+
+    const [aside] = service.getUnreadableFiles();
+    expect(aside).toMatch(/^shop\.YAML\.unreadable-\d+$/);
+    expect(errors.mock.calls.join('\n')).toMatch(/shop\.YAML is not used under this name/);
+    // On a disk that ignores case this is the same name as shop.YAML.
+    await service.upsertConfig('shop', { type: 'nodejs' });
+    expect(await fs.readFile(path.join(configDir, aside), 'utf-8')).toBe(content);
+    expect((await load()).getUnreadableFiles()).toEqual([aside]);
+  });
+
+  it('lists a file named only .yaml and loads no app without a name from it', async () => {
+    await put('.yaml', 'port: 1\n');
 
     for (let boot = 0; boot < 2; boot++) {
       const service = await load();
       expect(service.getAllConfigs()).toEqual([]);
-      expect(service.getUnreadableFiles()).toEqual(['shop.YAML']);
+      expect(service.getUnreadableFiles()).toEqual(['.yaml']);
     }
 
-    expect(await listed()).toEqual(['shop.YAML']);
-    expect(errors.mock.calls.join('\n')).toMatch(/shop\.YAML is not used under this name/);
+    expect(await listed()).toEqual(['.yaml']);
+    expect(errors.mock.calls.join('\n')).toMatch(/\.yaml names no app/);
   });
 
   describe('when the file system fails for a moment', () => {
@@ -602,15 +617,24 @@ describe('AppConfigService loading and deleting config files', () => {
       }
     );
 
-    it('sets a file aside after three reads that fail', async () => {
-      await put('shop.yaml', 'port: 1\n');
-      const read = reads().mockRejectedValue(failure('EBUSY'));
+    it.each(['EBUSY', 'EACCES', 'EPERM', 'EMFILE', 'EIO'])(
+      'leaves a file where it is, and lists it, after three reads that fail with %s',
+      async code => {
+        await put('shop.yaml', 'port: 1\n');
+        const read = reads().mockRejectedValue(failure(code));
 
-      const service = await load();
+        const service = await load();
 
-      expect(service.getUnreadableFiles()).toEqual([expect.stringMatching(/^shop\.yaml\.unreadable-/)]);
-      expect(read).toHaveBeenCalledTimes(3);
-    });
+        expect(service.getUnreadableFiles()).toEqual(['shop.yaml']);
+        expect(service.getConfig('shop')).toBeUndefined();
+        expect(read).toHaveBeenCalledTimes(3);
+        expect(await listed()).toEqual(['shop.yaml']);
+        expect(errors.mock.calls.join('\n')).toMatch(new RegExp(`could not load shop\\.yaml \\(${code}\\), left in place`));
+
+        read.mockRestore();
+        expect((await load()).getConfig('shop')?.port).toBe(1);
+      }
+    );
 
     it.each<[string, string, (() => void) | null]>([
       ['a file that does not parse', 'access: [unclosed', null],

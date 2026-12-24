@@ -315,6 +315,29 @@ describe('PUT /apps/:name/capabilities', () => {
       expect(await works(late)).toBe(false);
     });
 
+    it('does not wait for the record, so a key minted for a later grant in that wait survives', async () => {
+      setPlatformOps(makeOps());
+      const old = await granted();
+      let written: () => void = () => undefined;
+      let asked: () => void = () => undefined;
+      const recording = new Promise<void>(resolve => (asked = resolve));
+      jest.mocked(activity.logActivityFor).mockImplementationOnce(() => {
+        asked();
+        return new Promise<void>(resolve => (written = resolve));
+      });
+
+      const narrowing = Promise.resolve(putCapabilities([]));
+      await recording;
+      // The route has gone on to revoke; a later grant's start mints after that.
+      await new Promise(resolve => setImmediate(resolve));
+      const later = (await createApiKey(appProvisionKeyName('test-app'), 'none', undefined, ['users:create'])).key;
+      written();
+
+      expect((await narrowing).status).toBe(200);
+      expect(await works(old)).toBe(false);
+      expect(await works(later)).toBe(true);
+    });
+
     it('is revoked when the stored value is not a list', async () => {
       setPlatformOps(makeOps());
       const key = await granted('users:create');

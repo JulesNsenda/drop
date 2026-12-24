@@ -163,6 +163,7 @@ describe('workerStateViolations', () => {
     expect(lines[1]).toMatch(/may be running without its access rule/);
     expect(lines[1]).toMatch(/Stop DROP \(this takes every app offline\), then repair the file/);
     expect(lines[1]).toMatch(/newer file of that name may exist by then/);
+    expect(lines[1]).toMatch(/do not overwrite it, then delete the set-aside file\)/);
     expect(lines[1]).toMatch(/remove it if the app has been deleted since\. Then restart DROP\.$/);
   });
 

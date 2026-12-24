@@ -707,14 +707,19 @@ export class AppConfigService {
       if (SET_ASIDE_FILE.test(file)) {
         console.error(`[app-config] ${shown} is still set aside: repair or remove it`);
         this.unreadableFiles.push(file);
+      } else if (file === '.yaml') {
+        // It would be an app with no name.
+        console.error(`[app-config] ${shown} names no app: rename or remove it`);
+        this.unreadableFiles.push(file);
       } else if (file.endsWith('.yaml')) {
         const appName = path.basename(file, '.yaml');
         const config = await this.loadConfig(file, appName);
         if (config) this.configs.set(appName, config);
       } else if (/\.yaml$/i.test(file)) {
-        // Meant as a config, under a name DROP does not use: left as it is, and listed.
+        // Meant as a config, under a name DROP does not use. Set aside: on a disk that
+        // ignores case, a save under the usual name would write over it.
         console.error(`[app-config] ${shown} is not used under this name: a config file ends .yaml in lower case`);
-        this.unreadableFiles.push(file);
+        await this.setAside(file, { code: 'NOT_LOWER_CASE' });
       } else if (/\.yml$/i.test(file)) {
         console.warn(`[app-config] ${shown} is not read: DROP reads app configs from .yaml files only`);
       }
@@ -750,8 +755,10 @@ export class AppConfigService {
     const filePath = path.join(this.configDir, file);
     let kept = file;
     try {
-      // A directory, say, stays where it is: no write can replace it.
-      if ((await fs.stat(filePath)).isFile()) {
+      // A directory, say, stays where it is: no write can replace it. So does a file
+      // that only could not be read just now: it is probably sound, and renamed it
+      // would stay out of use after the next start.
+      if (!mayPass(reason) && (await fs.stat(filePath)).isFile()) {
         const aside = `${file}.unreadable-${Date.now()}`;
         await withRetry(() => fs.rename(filePath, path.join(this.configDir, aside)), mayPass);
         kept = aside;
