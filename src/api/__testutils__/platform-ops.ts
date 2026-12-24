@@ -41,6 +41,13 @@ export function makePlatformOpsStub(overrides?: Partial<PlatformOps>): PlatformO
     nodeStatus: jest.fn().mockReturnValue({
       role: 'standalone',
       roleKnown: true,
+      version: '0.0.0-test',
+      isolation: 'none',
+      domainSuffix: 'localhost',
+      apiCompat: { min: 1, max: 1 },
+      surfaceVersion: 1,
+      instanceId: null,
+      time: '2026-01-01T00:00:00.000Z',
       privateListener: {
         state: 'n/a',
         configured: [],

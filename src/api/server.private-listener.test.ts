@@ -418,7 +418,6 @@ describe('ApiServer private listener', () => {
         'GET /api/v1/apps/x/../../health HTTP/1.1',
         'GET /api/v1/%2e%2e/v1/health HTTP/1.1',
         'GET /api/v1/%2E%2E/v1/health HTTP/1.1',
-        'GET /api/v1/admin/node#x HTTP/1.1',
         'GET /api/v1/health%23x HTTP/1.1',
         'GET /api/v1/health/../apps HTTP/1.1',
         'GET /api/v1/admin/x/%2e%2e/settings HTTP/1.1',
@@ -447,6 +446,21 @@ describe('ApiServer private listener', () => {
           }
         }
       );
+
+      // Not in the list above: the door and Hono both drop a fragment, so this
+      // spelling is `/admin/node` itself, which the door offers. It must get that
+      // route's answer and no other (here a 503: this suite wires no platform).
+      itNet('GET /api/v1/admin/node#x reaches the allow-listed route it spells, and nothing else', async () => {
+        const port = await openServer();
+        const plain = await raw(port, 'GET /api/v1/admin/node HTTP/1.1');
+        expect(plain).toEqual({
+          status: 503,
+          body: JSON.stringify({ success: false, error: { code: 'INTERNAL_ERROR', message: 'Platform not available' } }),
+        });
+
+        expect(await raw(port, 'GET /api/v1/admin/node#x HTTP/1.1')).toEqual(plain);
+        expect(server!.getRefusalCounts()).toEqual({ private: { requests: 0, connections: 0 } });
+      });
 
       itNet('a plain /api/v1/health still answers 200 on a raw socket', async () => {
         const port = await openServer();

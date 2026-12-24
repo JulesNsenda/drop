@@ -209,6 +209,8 @@ import {
   reportDaemonHardening,
 } from './startup-constraints';
 import { WorkerNode } from './worker-node';
+import { describeNode } from './node-description';
+import { loadNodeInstanceId } from './node-instance';
 import {
   createContainerExecCommand,
   hasBuildContainer,
@@ -1102,6 +1104,8 @@ export class DropPlatform {
   private apiServer: ApiServer | null = null;
   /** What this node is (`DROP_ROLE`), and everything that follows from it. */
   private readonly node: WorkerNode;
+  /** This node's id (see node-instance.ts). Null until `start()` has read it, and when its file cannot be used. */
+  private nodeInstanceId: string | null = null;
   private buildLogService: BuildLogService | null = null;
   private logRetention: LogRetentionService | null = null;
   /** Periodic per-app disk accounting (Step 8c). */
@@ -1348,6 +1352,7 @@ export class DropPlatform {
       // Enable file logging now that directories exist
       const logDir = path.join(this.config.dropRoot, 'data', 'logs', 'drop-svc');
       this.logger.enableFileLogging(logDir);
+      await this.loadNodeInstance();
 
       // Prune old logs so a long-lived box can't fill its disk (per-app, Caddy,
       // build and platform logs all live under data/logs). Sweeps now + daily.
@@ -2208,6 +2213,13 @@ export class DropPlatform {
     await this.ensureFiles(dataDir);
   }
 
+  /** Reads this node's id, minting it on the first boot. Never fails the boot: an unusable file is a warning. */
+  private async loadNodeInstance(): Promise<void> {
+    this.nodeInstanceId = await loadNodeInstanceId(this.config.dropRoot, (message) =>
+      this.logger.warn(message, 'CONFIG')
+    );
+  }
+
   private async ensureFiles(dataDir: string): Promise<void> {
     // 1. Create encryption.key if it doesn't exist
     const encryptionKeyPath = path.join(dataDir, 'drop-svc', 'encryption.key');
@@ -2770,7 +2782,14 @@ backup:
       resumeFromQuiesce: () => this.resumeFromQuiesce(),
       isQuiesced: () => this.isQuiesced(),
       nodeStatus: () =>
-        this.node.status(this.apiServer?.getPrivateListenerStatus(), this.apiServer?.getRefusalCounts()),
+        describeNode(
+          this.node.status(this.apiServer?.getPrivateListenerStatus(), this.apiServer?.getRefusalCounts()),
+          {
+            isolation: this.config.isolation,
+            domainSuffix: this.config.domainSuffix || 'localhost',
+            instanceId: this.nodeInstanceId,
+          }
+        ),
     });
 
     // Loopback is up and the ops are wired: a worker may now try its private

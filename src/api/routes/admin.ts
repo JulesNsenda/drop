@@ -1110,6 +1110,22 @@ admin.delete('/quiesce', async (c) => {
 });
 
 /**
+ * GET /admin/node — what this node is, and why its private listener is or is
+ * not open (multi-node M1). The platform composes the body.
+ *
+ * Read-only, and not `interactiveSessionOnly`: this is the one admin route a
+ * worker's private door admits, and what calls it there holds an admin API key.
+ */
+admin.get('/node', (c) => {
+  const ops = getPlatformOps();
+  if (!ops) {
+    return c.json(error(ErrorCodes.INTERNAL_ERROR, 'Platform not available'), 503);
+  }
+
+  return c.json(success(ops.nodeStatus()));
+});
+
+/**
  * PUT /admin/settings/sql-console — the conscious acceptance the database
  * panel's query console requires (DROP-163).
  *
