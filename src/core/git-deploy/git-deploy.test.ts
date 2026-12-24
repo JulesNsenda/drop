@@ -160,14 +160,17 @@ const ADMIN: TokenCaller = { admin: true, interactive: true };
 const ALICE: TokenCaller = { userId: 'alice', admin: false };
 const BOB: TokenCaller = { userId: 'bob', admin: false };
 
+type TestRequest = Omit<GitDeployRequest, 'reservationOwnerId'> & { reservationOwnerId?: string | null };
+
 /**
  * The service with an admin caller filled in where a test is about something
  * other than ownership. The real signatures take the caller as a REQUIRED
  * argument; the ownership tests pass theirs explicitly.
  */
 class AdminService extends GitDeployService {
-  deploy(request: GitDeployRequest, caller: TokenCaller = ADMIN) {
-    return super.deploy(request, caller);
+  // Unset, the reservation owner is what the API derives for a caller who is no agent: the user.
+  deploy(request: TestRequest, caller: TokenCaller = ADMIN) {
+    return super.deploy({ reservationOwnerId: request.userId ?? null, ...request }, caller);
   }
   redeploy(appName: string, actor: DeployActor = {}, caller: TokenCaller | null = ADMIN) {
     return super.redeploy(appName, actor, caller);

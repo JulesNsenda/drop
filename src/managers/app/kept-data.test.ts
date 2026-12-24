@@ -119,6 +119,47 @@ describe('what is kept under a name', () => {
     expect(unreadable).toEqual([]);
   });
 
+  it('does not count directories alone, at any depth', async () => {
+    for (const dir of ['uploads', 'logs', path.join('cache', 'deep')]) {
+      await fs.mkdir(path.join(dataDir, 'appdata', 'shop', dir), { recursive: true });
+    }
+
+    expect((await keptUnder('shop', dataDir)).kept).toEqual([]);
+    expect((await namesWithKeptData(dataDir)).names).toEqual([]);
+
+    await fs.writeFile(path.join(dataDir, 'appdata', 'shop', 'cache', 'deep', 'data.db'), 'x');
+
+    expect((await keptUnder('shop', dataDir)).kept).toEqual(['appdata']);
+    expect((await namesWithKeptData(dataDir)).names).toEqual(['shop']);
+  });
+
+  it('follows a linked app directory, both for one name and at boot', async () => {
+    const target = path.join(dataDir, 'elsewhere');
+    await fs.mkdir(target);
+    await fs.writeFile(path.join(target, 'data.db'), 'x');
+    await fs.mkdir(path.join(dataDir, 'appdata'));
+    await fs.symlink(target, path.join(dataDir, 'appdata', 'shop'), 'junction');
+
+    expect((await keptUnder('shop', dataDir)).kept).toEqual(['appdata']);
+    expect((await namesWithKeptData(dataDir)).names).toEqual(['shop']);
+  });
+
+  it('cannot say when a directory further down cannot be listed', async () => {
+    await fs.mkdir(path.join(dataDir, 'appdata', 'shop', 'locked'), { recursive: true });
+    readdirMock.mockImplementation(async (dir: string, opts?: object) => {
+      if (dir.endsWith('locked')) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+      return realReaddir(dir, opts as never);
+    });
+
+    expect((await keptUnder('shop', dataDir)).unreadable).toEqual(['appdata']);
+  });
+
+  it('ignores the secrets DROP keeps under names of its own', async () => {
+    secrets.listApps.mockReturnValue(['__drop_git_tokens', 'secret-app']);
+
+    expect((await namesWithKeptData(dataDir)).names).toEqual(['secret-app']);
+  });
+
   it('counts a listed app directory that cannot itself be listed as holding something', async () => {
     await appData('locked');
     readdirMock.mockImplementation(async (dir: string, opts?: object) => {

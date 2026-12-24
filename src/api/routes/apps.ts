@@ -52,6 +52,8 @@ import {
   getPublicUrl,
 } from '../runtime-config';
 import { isPathWithin } from '../../utils/paths';
+import { removeTree } from '../../utils/remove-tree';
+import { agentScopesOf, reservationOwner } from '../agent-scopes';
 import { setCustomDomain, customDomainStatus, assertCustomDomainAllowed } from '../custom-domain';
 import { isReservedHost } from '../../utils/reserved-hosts';
 import { computeAppUrl } from '../../utils/app-url';
@@ -650,6 +652,7 @@ apps.post('/:name/source', async c => {
       archivePath,
       userId: auth?.userId,
       callerIsAdmin: auth?.role === 'admin',
+      reservationOwnerId: reservationOwner(auth?.userId, agentScopesOf(auth), name),
       principalId: auth?.principalId,
       agentCaller: auth?.kind === 'agent',
     });
@@ -927,8 +930,35 @@ apps.delete('/:name', async c => {
       409
     );
   }
+  // The containers held for a delete of their group's last service.
+  const containerHolds = new Map<string, () => void>();
+  const isLastService = (): boolean =>
+    !!app.group &&
+    !stateManager.getAllApps().some(a => a.group === app.group && !a.isGroupContainer && a.name !== name);
+  // Holds each container of the group the requester may access; returns one that is busy.
+  // Group tags are tenant-influenced, so another user's container is never touched.
+  const holdContainers = (): string | undefined => {
+    let busy: string | undefined;
+    for (const container of stateManager.getAllApps()) {
+      if (!container.isGroupContainer || container.group !== app.group) continue;
+      if (containerHolds.has(container.name) || !canAccess(auth, container)) continue;
+      const release = deleteOps?.tryReserveApp(container.name);
+      if (release) containerHolds.set(container.name, release);
+      else if (deleteOps) busy = container.name;
+    }
+    return busy;
+  };
   try {
     const keepData = c.req.query('keepData') === 'true';
+
+    // Held before anything is removed, so a busy one refuses the whole delete.
+    const busyContainer = isLastService() ? holdContainers() : undefined;
+    if (busyContainer) {
+      return c.json(
+        error(ErrorCodes.CONFLICT, `Application '${busyContainer}' is building or deploying — retry once it settles`),
+        409
+      );
+    }
 
     // The name is reserved before anything is removed, and released at the end
     // only if nothing is left under it.
@@ -1088,7 +1118,7 @@ apps.delete('/:name', async c => {
 
     // Delete the app folder from the filesystem so the watcher doesn't re-detect it
     try {
-      if (app.path) await fs.rm(app.path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      if (app.path) await removeTree(app.path);
       reservation.cleared.folder = true;
     } catch {
       // Could not be removed: the name stays reserved
@@ -1116,46 +1146,15 @@ apps.delete('/:name', async c => {
 
     await reservation.finish(keepData);
 
-    // If this app was a monorepo group child and is now the LAST remaining
-    // child of its group, also remove the group's CONTAINER folder
-    // (webapps/<group>/, holding the root drop.yaml with `services:`) — left
-    // behind, it would regenerate the just-deleted child on the watcher's next
-    // scan. The container's own state entry carries the group tag too and must
-    // not count as a sibling; with no real children left it goes as well, or it
-    // would linger as an invisible orphan.
-    if (app.group) {
-      const groupApps = stateManager.getAllApps().filter(a => a.group === app.group);
-      const remainingSiblings = groupApps.filter(a => !a.isGroupContainer);
-      if (remainingSiblings.length === 0) {
-        // Only containers the requester may access: group tags are
-        // tenant-influenced, so a child delete must not cascade into another
-        // user's colliding container entry/folder.
-        // A container that is busy is left in place, with its folder.
-        const ops = getPlatformOps();
-        let containerLeft = false;
-        for (const container of groupApps.filter(a => a.isGroupContainer && canAccess(auth, a))) {
-          const release = ops?.tryReserveApp(container.name);
-          if (release === null) {
-            console.warn(`[apps.delete] container '${container.name}' is busy and was left in place`);
-            containerLeft = true;
-            continue;
-          }
-          try {
-            await ops?.teardownApp(container.name, { keepData });
-          } catch (err) {
-            console.warn(`[apps.delete] teardown of container '${container.name}' failed:`, err);
-          } finally {
-            release?.();
-          }
-        }
-        try {
-          if (!containerLeft) {
-            const groupFolder = path.join(getAppsDirectory(), app.group);
-            await fs.rm(groupFolder, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-          }
-        } catch {
-          // Container folder may already be gone
-        }
+    // The group's last service is gone: its containers and folder go too, or the
+    // watcher's next scan would make the service again.
+    if (isLastService()) {
+      // Not held above when the other services were being deleted at the same time.
+      holdContainers();
+      try {
+        await deleteOps?.removeEmptiedGroup(app.group!, [...containerHolds.keys()], { keepData });
+      } catch (err) {
+        console.warn(`[apps.delete] removal of the emptied group '${app.group}' failed:`, err);
       }
     }
 
@@ -1165,6 +1164,7 @@ apps.delete('/:name', async c => {
     });
     return c.json(success({ message: `Application '${name}' removed`, database: dbStatus }));
   } finally {
+    containerHolds.forEach(release => release());
     releaseApp?.();
   }
 });

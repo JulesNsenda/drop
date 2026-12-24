@@ -61,6 +61,7 @@ import {
   writeTenantFile,
 } from '../../utils/tenant-file';
 import { chmodDirNoFollow } from '../../utils/safe-open';
+import { removeTree } from '../../utils/remove-tree';
 
 /** Marker file inside node_modules; its validity is exactly the tree's lifetime. */
 export const TOOLCHAIN_MARKER = '.drop-toolchain';
@@ -336,8 +337,9 @@ export const NODE_MODULES_ASIDE_DIR = '.node-modules-aside';
  * a link is neither chmod'd nor descended into, even one swapped in mid-walk at
  * the last component; a swapped PARENT is the residual, covered by the
  * no-tenant-writer precondition, which holds because the aside dir is outside
- * the tree), and the rm
- * is retried once. Returns whether the tree is gone; never throws, and logs only
+ * the tree), and the tree
+ * is removed again by removeTree, which also tries again after a passing lock
+ * (any other first error goes straight to it). Returns whether the tree is gone; never throws, and logs only
  * a generic line (no path).
  */
 export async function removeAsideDir(aside: string): Promise<boolean> {
@@ -347,19 +349,20 @@ export async function removeAsideDir(aside: string): Promise<boolean> {
       await makeWritable(path.join(entry, child));
     }
   };
-  const options = { recursive: true, force: true, maxRetries: 5, retryDelay: 100 };
   try {
     try {
-      await fs.rm(aside, options);
+      await fs.rm(aside, { recursive: true, force: true });
       return true;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
-      if (code !== 'EACCES' && code !== 'EPERM') throw err;
+      if (code === 'EACCES' || code === 'EPERM') {
+        await makeWritable(aside).catch((walkErr: NodeJS.ErrnoException) => {
+          if (walkErr.code !== 'ENOENT' && walkErr.code !== 'ENOTDIR') throw walkErr;
+        });
+      }
     }
-    await makeWritable(aside).catch((err: NodeJS.ErrnoException) => {
-      if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') throw err;
-    });
-    await fs.rm(aside, options);
+    // Writable now, or locked for a moment (Windows).
+    await removeTree(aside);
     return true;
   } catch {
     console.warn('[toolchain] could not remove a moved-aside node_modules');

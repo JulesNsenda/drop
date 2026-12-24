@@ -1,6 +1,6 @@
 /**
  * What is still kept under an app name: a database entry, a Redis allocation,
- * a non-empty `data/appdata/<name>`, secrets. A source that cannot be read is
+ * files in `data/appdata/<name>`, secrets. A source that cannot be read is
  * reported as such, never as empty.
  */
 
@@ -51,20 +51,29 @@ function secretNames(): string[] | null {
   }
 }
 
-/** Whether a directory has anything in it. Throws when it cannot be listed. */
-async function hasEntries(dir: string): Promise<boolean> {
+/**
+ * Whether there is anything but directories at any depth: every started app has
+ * empty ones. Links are not followed. Throws when a directory cannot be listed.
+ */
+async function holdsFiles(dir: string): Promise<boolean> {
+  let entries;
   try {
-    return (await fs.readdir(dir)).length > 0;
+    entries = await fs.readdir(dir, { withFileTypes: true });
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
     throw err;
   }
+  if (entries.some((entry) => !entry.isDirectory())) return true;
+  for (const entry of entries) {
+    if (await holdsFiles(path.join(dir, entry.name))) return true;
+  }
+  return false;
 }
 
 /** Asks about one name by path, so a case-insensitive file system answers for itself. */
 async function appDataOf(dataDir: string, name: string): Promise<string[] | null> {
   try {
-    return (await hasEntries(path.join(dataDir, 'appdata', name))) ? [name] : [];
+    return (await holdsFiles(path.join(dataDir, 'appdata', name))) ? [name] : [];
   } catch {
     return null;
   }
@@ -76,8 +85,9 @@ async function appDataNames(dataDir: string): Promise<string[] | null> {
   try {
     const names: string[] = [];
     for (const entry of await fs.readdir(root, { withFileTypes: true })) {
-      if (!entry.isDirectory() || !isValidAppName(entry.name)) continue;
-      if (await hasEntries(path.join(root, entry.name)).catch(() => true)) names.push(entry.name);
+      // An app's own directory may be a link, as `appDataOf` also accepts.
+      if (!(entry.isDirectory() || entry.isSymbolicLink()) || !isValidAppName(entry.name)) continue;
+      if (await holdsFiles(path.join(root, entry.name)).catch(() => true)) names.push(entry.name);
     }
     return names;
   } catch (err) {

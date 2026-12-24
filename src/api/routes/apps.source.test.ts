@@ -205,6 +205,7 @@ describe('POST /apps/:name/source (upload deploy)', () => {
       archivePath: expect.any(String),
       userId: aliceId,
       callerIsAdmin: false,
+      reservationOwnerId: aliceId,
       // Threaded for the deploy guardrail, so a looping agent is keyed on its
       // own credential rather than on the human it acts for.
       principalId: `jwt:${aliceId}`,
@@ -517,6 +518,7 @@ describe('POST /apps/:name/source (upload deploy)', () => {
         archivePath: expect.any(String),
         userId: undefined,
         callerIsAdmin: false,
+        reservationOwnerId: null,
         principalId: undefined,
         // With auth disabled there is no credential at all, so nothing can be
         // an agent — and an app created here is never auto-reapable.

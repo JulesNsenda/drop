@@ -356,6 +356,7 @@ describe('expandMonorepo re-materializing a live child', () => {
       // A legacy child: on disk, in state, no owner — exactly the box's shape.
       await stateManager.registerApp(childName, childPath(), 'static');
       await stateManager.updateApp(childName, { group: repoName, status: 'running' });
+      await acs.upsertSystemConfig(childName, { type: 'static', path: childPath(), group: repoName });
       expect(stateManager.getApp(childName)?.userId).toBeUndefined();
 
       await expect(expand()).resolves.toBeUndefined();

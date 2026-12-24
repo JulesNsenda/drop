@@ -30,7 +30,6 @@ import { landTracked, readManifest, writeManifest, gitManifestDir } from './land
 import { writeJsonAtomic } from '../../utils/atomic-write';
 import { logActivityFor } from '../../managers/activity';
 import { getDeployTracker } from '../../managers/deploy-tracker';
-import { reservationOwner } from '../../api/agent-scopes';
 import { getPlatformOps, AppInProgressError, AppSuspendedError } from '../../api/platform-ops';
 import { refusalForApp, preSwapEpisodeCode } from '../suspension-policy';
 import { getStateManager } from '../../managers/app/state-manager';
@@ -487,7 +486,7 @@ export class GitDeployService {
     return isNameTaken(appName, {
       stateManager,
       appConfigService: getAppConfigServiceOrNull() ?? undefined,
-      forOwner: reservationOwner(request.userId, request.agentScopes, appName),
+      forOwner: request.reservationOwnerId,
     });
   }
 
@@ -540,7 +539,7 @@ export class GitDeployService {
         appsDirectory: this.config.appsDirectory,
         stateManager,
         appConfigService: getAppConfigServiceOrNull() ?? undefined,
-        forOwner: reservationOwner(request.userId, request.agentScopes, appName),
+        forOwner: request.reservationOwnerId,
       })
     ) {
       throw new Error(`Application '${appName}' already exists`);

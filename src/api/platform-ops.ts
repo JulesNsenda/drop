@@ -434,10 +434,12 @@ export interface PlatformOps {
   removeGroup(groupName: string, opts?: { keepData?: boolean }): Promise<{ removed: string[] }>;
 
   /**
-   * The platform's own teardown of one app, for a group container that goes
-   * with its last app. The caller holds it (`tryReserveApp`).
+   * After a group's last service was deleted: remove the group's containers that
+   * the caller holds (`tryReserveApp`), then the folder named after the group.
+   * A container not held, or one that is an app of its own again, stays, and so
+   * does the folder.
    */
-  teardownApp(appName: string, opts?: { keepData?: boolean }): Promise<void>;
+  removeEmptiedGroup(groupName: string, heldContainers: string[], opts?: { keepData?: boolean }): Promise<void>;
 
   /**
    * Remove the name-keyed artifacts a deleted app leaves outside its own

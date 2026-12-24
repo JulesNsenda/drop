@@ -47,6 +47,16 @@ import { getSuspensionStore, resetSuspensionStore } from '../../managers/suspens
 import { makePlatformOpsStub } from '../../api/__testutils__/platform-ops';
 
 import { loadEmptySuspensionStore } from '../__testutils__/suspension';
+import type { UploadDeployRequest } from './upload-deploy.types';
+
+type TestRequest = Omit<UploadDeployRequest, 'reservationOwnerId'> & { reservationOwnerId?: string | null };
+
+// Unset, the reservation owner is what the API derives for a caller who is no agent: the user.
+class TestUploadService extends UploadDeployService {
+  deploy(request: TestRequest) {
+    return super.deploy({ reservationOwnerId: request.userId ?? null, ...request });
+  }
+}
 
 // An unloaded suspension store fails closed; these tests never start the platform that loads it.
 beforeEach(loadEmptySuspensionStore);
@@ -55,7 +65,7 @@ describe('UploadDeployService', () => {
   let tempDir: string;
   let appsDir: string;
   let stagingDir: string;
-  let service: UploadDeployService;
+  let service: TestUploadService;
 
   beforeEach(async () => {
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'drop-upload-test-'));
@@ -80,7 +90,7 @@ describe('UploadDeployService', () => {
     getPrincipalQuota(path.join(tempDir, 'principal-quotas.json'));
 
     resetUploadDeployService();
-    service = new UploadDeployService({
+    service = new TestUploadService({
       appsDirectory: appsDir,
       tempDirectory: stagingDir,
       maxUncompressedBytes: 10 * 1024 * 1024,

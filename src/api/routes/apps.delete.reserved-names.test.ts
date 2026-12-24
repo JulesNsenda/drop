@@ -16,6 +16,7 @@ import * as apiServerModule from '../server';
 import { createUser, resetAuth } from '../middleware/auth';
 import { resetRateLimits } from '../middleware/rate-limit';
 import { resetPlatformOps } from '../platform-ops';
+import { reservationOwner } from '../agent-scopes';
 import * as runtimeConfigModule from '../runtime-config';
 import { getTestToken } from '../__testutils__/auth';
 import { getStateManager, resetStateManager } from '../../managers/app/state-manager';
@@ -49,6 +50,8 @@ jest.mock('fs/promises', () => {
 
 const realRm = jest.requireActual('fs/promises').rm as typeof fs.rm;
 const rmMock = fs.rm as unknown as jest.Mock;
+// Real servers, provisioners and disk: the default 5 s is too little on a loaded machine.
+jest.setTimeout(30_000);
 
 describe("a deleted app's name stays reserved while its data is kept", () => {
   let tempDir: string;
@@ -111,7 +114,7 @@ describe("a deleted app's name stays reserved while its data is kept", () => {
       return 'abc123';
     });
     return service.deploy(
-      { repoUrl: `https://github.com/user/${name}`, userId: users[user].id },
+      { repoUrl: `https://github.com/user/${name}`, userId: users[user].id, reservationOwnerId: users[user].id },
       { userId: users[user].id, admin: false }
     );
   }
@@ -126,7 +129,10 @@ describe("a deleted app's name stays reserved while its data is kept", () => {
       ...(group ? { group: group.group, isGroupContainer: group.container === true } : {}),
     } as never);
     await getAppConfigService().upsertSystemConfig(name, { type: 'static', path: folderOf(name) });
-    if (group?.container) return;
+    if (group?.container) {
+      await fs.writeFile(path.join(folderOf(name), 'drop.yaml'), 'services:\n  web:\n    path: web\n');
+      return;
+    }
     (database as any).provisionedDatabases.set(name, {
       appName: name,
       credentials: { database: `drop_${name.toLowerCase().replace(/-/g, '_')}`, user: 'u', password: 'p' },
@@ -507,7 +513,7 @@ describe("a deleted app's name stays reserved while its data is kept", () => {
         appName: 'shop',
         archivePath: await archive(),
         userId: users.alice.id,
-        agentScopes: scopes,
+        reservationOwnerId: reservationOwner(users.alice.id, scopes, 'shop'),
       });
       if (accepted) await expect(uploaded).resolves.toMatchObject({ isNew: true });
       else await expect(uploaded).rejects.toThrow("Application 'shop' not found");
@@ -521,7 +527,11 @@ describe("a deleted app's name stays reserved while its data is kept", () => {
         return 'abc123';
       });
       const cloned = service.deploy(
-        { repoUrl: 'https://github.com/user/shop', userId: users.alice.id, agentScopes: scopes },
+        {
+          repoUrl: 'https://github.com/user/shop',
+          userId: users.alice.id,
+          reservationOwnerId: reservationOwner(users.alice.id, scopes, 'shop'),
+        },
         { userId: users.alice.id, admin: false }
       );
       if (accepted) await expect(cloned).resolves.toMatchObject({ appName: 'shop' });
@@ -541,7 +551,11 @@ describe("a deleted app's name stays reserved while its data is kept", () => {
 
       await expect(
         service.deploy(
-          { repoUrl: 'https://github.com/user/late', userId: users.alice.id, agentScopes: notCovering },
+          {
+            repoUrl: 'https://github.com/user/late',
+            userId: users.alice.id,
+            reservationOwnerId: reservationOwner(users.alice.id, notCovering, 'late'),
+          },
           { userId: users.alice.id, admin: false }
         )
       ).rejects.toThrow("Application 'late' already exists");
@@ -596,14 +610,28 @@ describe("a deleted app's name stays reserved while its data is kept", () => {
     expect(await records()).toEqual([]);
   });
 
-  it('retries the removals of the app folder, its data and its parked node_modules', async () => {
+  it('keeps the name when the deploy details cannot be retained', async () => {
     await seed('shop', 'alice');
+    jest.spyOn(getDeployDetailStore(), 'retainForApp').mockRejectedValue(new Error('disk full'));
 
     expect((await del('alice', 'shop')).status).toBe(200);
 
-    for (const dir of [folderOf('shop'), appDataOf('shop'), asideOf('shop')]) {
-      expect(rmMock).toHaveBeenCalledWith(dir, expect.objectContaining({ maxRetries: 5 }));
-    }
+    expect(await records()).toEqual([{ name: 'shop', ownerUserId: users.alice.id }]);
+  });
+
+  it('tries the removals of the app folder, its data and its parked node_modules again after a passing lock', async () => {
+    await seed('shop', 'alice');
+    const dirs = [folderOf('shop'), appDataOf('shop'), asideOf('shop')];
+    const locked = new Set(dirs);
+    rmMock.mockImplementation(async (p: string, opts?: object) => {
+      if (locked.delete(p)) throw Object.assign(new Error('locked'), { code: 'EBUSY' });
+      return realRm(p, opts);
+    });
+
+    expect((await del('alice', 'shop')).status).toBe(200);
+
+    for (const dir of dirs) expect(rmMock.mock.calls.filter(([p]) => p === dir)).toHaveLength(2);
+    expect(await records()).toEqual([]);
   });
 
   // The boot step looks at the data, not at who once owned it.
@@ -831,6 +859,22 @@ describe("a deleted app's name stays reserved while its data is kept", () => {
       expect(await records()).toEqual(heldByAlice());
     });
 
+    it('tries the removals of the container and group folders again after a passing lock', async () => {
+      await fs.mkdir(folderOf('grp'), { recursive: true });
+      const dirs = [folderOf('grp-repo'), folderOf('grp')];
+      const locked = new Set(dirs);
+      rmMock.mockImplementation(async (p: string, opts?: object) => {
+        if (locked.delete(p)) throw Object.assign(new Error('locked'), { code: 'EBUSY' });
+        return realRm(p, opts);
+      });
+
+      expect((await del('alice', 'grp-api')).status).toBe(200);
+      expect((await del('alice', 'grp-web')).status).toBe(200);
+
+      for (const dir of dirs) expect(await exists(dir)).toBe(false);
+      expect(await records()).toEqual([]);
+    });
+
     it('frees the container too when nothing is left of the group', async () => {
       expect((await del('alice', 'grp-api')).status).toBe(200);
       expect((await del('alice', 'grp-web')).status).toBe(200);
@@ -873,17 +917,35 @@ describe("a deleted app's name stays reserved while its data is kept", () => {
       expect(await upload('alice', 'grp-repo')).toBe(202);
     });
 
-    it('leaves a busy container, and its folder, when the last app goes', async () => {
+    it("answers 409 to the last app's delete while the container is busy, removing nothing", async () => {
       await fs.mkdir(folderOf('grp'), { recursive: true });
+      expect((await del('alice', 'grp-api')).status).toBe(200);
       const release = priv().tryReserveApp('grp-repo');
+
+      expect((await del('alice', 'grp-web')).status).toBe(409);
+
+      expect(getStateManager().getApp('grp-web')).toBeDefined();
+      expect(database.hasAppDatabase('grp-web')).toBe(true);
+      expect(await exists(folderOf('grp-web'))).toBe(true);
+      expect(await exists(folderOf('grp'))).toBe(true);
+      expect(await records()).toEqual([]);
+
+      release();
+      expect((await del('alice', 'grp-web')).status).toBe(200);
+      expect(getStateManager().getApp('grp-repo')).toBeUndefined();
+      expect(await exists(folderOf('grp'))).toBe(false);
+    });
+
+    it('leaves an app that is no longer a container, and its data, when the leftover apps go', async () => {
+      giveContainerData();
+      await fs.writeFile(path.join(folderOf('grp-repo'), 'drop.yaml'), 'type: static\n');
 
       expect((await del('alice', 'grp-api')).status).toBe(200);
       expect((await del('alice', 'grp-web')).status).toBe(200);
 
       expect(getStateManager().getApp('grp-repo')).toBeDefined();
+      expect(database.hasAppDatabase('grp-repo')).toBe(true);
       expect(await exists(folderOf('grp-repo'))).toBe(true);
-      expect(await exists(folderOf('grp'))).toBe(true);
-      release();
     });
 
     it('answers 409 to a group delete while the container is busy, removing nothing', async () => {

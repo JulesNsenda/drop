@@ -186,6 +186,65 @@ describe('platform: reserved app names', () => {
       expect(await exists(childFolder())).toBe(false);
     });
 
+    /** The child has its state entry of the group only: no config, no folder, no record. */
+    async function entryOnly(containerOwner: string | undefined, entryOwner: string | undefined): Promise<void> {
+      await existingChild(containerOwner);
+      await getReservedNameStore().release('mono-web');
+      await stateManager.updateApp('mono-web', { userId: entryOwner });
+      await acs.deleteConfig('mono-web');
+      await fs.rm(childFolder(), { recursive: true });
+    }
+
+    it('that has only a state entry, unowned under an owned container, is refused', async () => {
+      await entryOnly('bob', undefined);
+
+      await expandContainer('bob', '<h1>v2</h1>');
+
+      expect(await exists(childFolder())).toBe(false);
+    });
+
+    it.each<[string, () => unknown, boolean]>([
+      ['with no record', () => undefined, true],
+      ['with a record', () => getReservedNameStore().reserve('mono-web', 'carol'), false],
+      [
+        'while the reservations are unreadable',
+        async () => {
+          await fs.writeFile(reservedFile(), '{ broken');
+          resetReservedNameStore();
+          await getReservedNameStore(reservedFile()).load();
+        },
+        true,
+      ],
+    ])('that has only a state entry, with no owner anywhere, is decided %s', async (_case, change, created) => {
+      await entryOnly(undefined, undefined);
+      await change();
+
+      await expandContainer(undefined, '<h1>v2</h1>');
+
+      expect(await exists(childFolder())).toBe(created);
+    });
+
+    it.each<[string, string | undefined]>([
+      ['an owned', 'bob'],
+      ['an ownerless', undefined],
+    ])('of %s monorepo is rebuilt on a redeploy, whatever else is reserved', async (_case, owner) => {
+      await existingChild(owner);
+      await getReservedNameStore().reserve('mono', 'carol');
+
+      await expandContainer(owner, '<h1>v2</h1>');
+
+      expect(await page()).toBe('<h1>v2</h1>');
+    });
+
+    it('is not created for an agent-created container under its account\'s reserved name', async () => {
+      await acs.upsertSystemConfig('mono', { agentCreated: true, path: path.join(appsDir, 'mono') });
+
+      const log = await warned(() => expandContainer('alice'));
+
+      expect(await exists(childFolder())).toBe(false);
+      expect(log).toContain("the name 'mono-web' is reserved");
+    });
+
     const warned = async (run: () => Promise<unknown>): Promise<string> => {
       priv().logger.warn = jest.fn();
       await run().catch(() => undefined);
@@ -229,14 +288,14 @@ describe('platform: reserved app names', () => {
   });
 
   describe('a new group', () => {
-    const expand = async (owner: string): Promise<void> => {
+    const expand = async (owner: string, group = 'grp'): Promise<void> => {
       const repo = path.join(appsDir, 'mono');
       await fs.mkdir(path.join(repo, 'web'), { recursive: true });
       await fs.writeFile(path.join(repo, 'web', 'index.html'), 'web');
       await stateManager.registerApp('mono', repo, 'unknown');
       await stateManager.updateApp('mono', { userId: owner });
       await priv().expandMonorepo(repo, 'mono', {
-        group: 'grp',
+        group,
         services: { web: { path: 'web', type: 'static' } },
       });
     };
@@ -253,6 +312,46 @@ describe('platform: reserved app names', () => {
       await expand('alice');
 
       expect(await exists(path.join(appsDir, 'grp-web'))).toBe(true);
+    });
+
+    it("is not created under its account's reserved name by an agent-created container", async () => {
+      await acs.upsertSystemConfig('mono', { agentCreated: true, path: path.join(appsDir, 'mono') });
+
+      await expect(expand('alice')).rejects.toThrow();
+    });
+
+    /** What onboarding the folder as a plain app left behind. */
+    const livePlainApp = () =>
+      acs.upsertConfig('mono', { type: 'static', path: path.join(appsDir, 'mono'), hostname: 'mono.localhost' });
+
+    it('of the name of a plain app that becomes a monorepo is not refused by a record on it', async () => {
+      await getReservedNameStore().reserve('mono', 'carol');
+      await livePlainApp();
+
+      await expand('bob', 'mono');
+
+      expect(await exists(path.join(appsDir, 'mono-web'))).toBe(true);
+    });
+
+    it.each<[string, string, () => unknown]>([
+      ['nothing is configured', 'bob', () => undefined],
+      // What an agent's upload or git deploy writes before the first expansion.
+      [
+        'only the agent mark is configured, even for its owner',
+        'alice',
+        () => acs.upsertSystemConfig('mono', { agentCreated: true, path: path.join(appsDir, 'mono') }),
+      ],
+    ])("of the container's own name is refused by a record on it when %s", async (_case, owner, configure) => {
+      await getReservedNameStore().reserve('mono', 'alice');
+      await configure();
+
+      await expect(expand(owner, 'mono')).rejects.toThrow();
+    });
+
+    it("of another name is refused by a record, also for a plain app that becomes a monorepo", async () => {
+      await livePlainApp();
+
+      await expect(expand('bob')).rejects.toThrow();
     });
   });
 

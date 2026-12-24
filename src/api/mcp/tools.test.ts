@@ -444,7 +444,7 @@ describe('MCP tool handlers', () => {
   });
 
   describe('deploy_from_git', () => {
-    it("hands an agent token's scopes to the deploy services", async () => {
+    it("hands the deploy services the reservation owner an agent token's scopes allow", async () => {
       const agent: AuthContext = { ...alice, role: 'none', kind: 'agent', scopes: ['apps:create'] };
       const gitDeploy = jest.fn().mockRejectedValue(new Error('stop here'));
       jest.spyOn(gitDeployModule, 'getGitDeployService').mockReturnValue({
@@ -461,8 +461,16 @@ describe('MCP tool handlers', () => {
       await handleDeployFromGit(agent, { url: 'https://github.com/acme/widgets' });
       await handleDeployFiles(agent, { name: 'fresh-app', files: [{ path: 'index.js', content: 'x' }] });
 
-      expect(gitDeploy.mock.calls[0][0].agentScopes).toEqual(['apps:create']);
-      expect(upload.mock.calls[0][0].agentScopes).toEqual(['apps:create']);
+      // Its scopes cover neither app, so it takes no reserved name.
+      expect(gitDeploy.mock.calls[0][0].reservationOwnerId).toBeNull();
+      expect(upload.mock.calls[0][0].reservationOwnerId).toBeNull();
+
+      const covering = { ...agent, scopes: ['apps:create', 'app:widgets:deploy', 'app:fresh-app:deploy'] };
+      await handleDeployFromGit(covering, { url: 'https://github.com/acme/widgets.git' });
+      await handleDeployFiles(covering, { name: 'fresh-app', files: [{ path: 'index.js', content: 'x' }] });
+
+      expect(gitDeploy.mock.calls[1][0].reservationOwnerId).toBe(alice.userId);
+      expect(upload.mock.calls[1][0].reservationOwnerId).toBe(alice.userId);
     });
 
     it('reports git unavailable as a tool error', async () => {

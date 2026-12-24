@@ -95,4 +95,86 @@ describe('group delete and keepData', () => {
 
     expect(removeGroup).toHaveBeenCalledWith('grp', { keepData: true });
   });
+
+  describe('the group emptied by its last service', () => {
+    const appsDir = () => path.join(tempDir, 'apps');
+    const container = () => path.join(appsDir(), 'grp-repo');
+    const groupFolder = () => path.join(appsDir(), 'grp');
+    const SERVICES = 'services:\n  web:\n    path: web\n';
+    let getAllStatus: jest.Mock;
+
+    const empty = (held = ['grp-repo'], opts?: { keepData?: boolean }) =>
+      priv().removeEmptiedGroup('grp', held, opts);
+
+    beforeEach(async () => {
+      getAllStatus = jest.fn().mockResolvedValue([]);
+      priv().runtime = {
+        getAllStatus,
+        stop: jest.fn(),
+        delete: jest.fn().mockResolvedValue(undefined),
+        getLiveInstance: jest.fn(() => 'a'),
+        setLiveInstance: jest.fn(),
+      };
+      await stateManager.removeApp('grp-web');
+      await stateManager.removeApp('grp-api');
+      await fs.mkdir(container(), { recursive: true });
+      await fs.writeFile(path.join(container(), 'drop.yaml'), SERVICES);
+      await fs.mkdir(groupFolder(), { recursive: true });
+    });
+
+    it('takes a held container that is still only a container, and the group folder', async () => {
+      await empty();
+
+      expect(stateManager.getAllApps()).toEqual([]);
+      expect(await exists(container())).toBe(false);
+      expect(await exists(groupFolder())).toBe(false);
+      expect(dropDatabase).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps the data of the container with keepData', async () => {
+      await empty(['grp-repo'], { keepData: true });
+
+      expect(dropDatabase).not.toHaveBeenCalled();
+      expect(await exists(dataDirOf('grp-repo'))).toBe(true);
+    });
+
+    const HELD = ['grp-repo'];
+
+    it.each<[string, () => unknown, string[]]>([
+      ['is not held by the caller', () => undefined, []],
+      // A container that became a plain app keeps its tag.
+      ['no longer declares services', () => fs.writeFile(path.join(container(), 'drop.yaml'), 'type: static\n'), HELD],
+      ['has an instance in the runtime', () => getAllStatus.mockResolvedValue([{ name: 'grp-repo' }]), HELD],
+      ['cannot be checked in the runtime', () => getAllStatus.mockRejectedValue(new Error('down')), HELD],
+    ])('leaves a container that %s, its data and both folders', async (_case, change, held) => {
+      await change();
+
+      await empty(held);
+
+      expect(stateManager.getApp('grp-repo')).toBeDefined();
+      expect(await exists(container())).toBe(true);
+      expect(await exists(dataDirOf('grp-repo'))).toBe(true);
+      expect(await exists(groupFolder())).toBe(true);
+      expect(dropDatabase).not.toHaveBeenCalled();
+    });
+
+    it('does nothing while the group still has a service', async () => {
+      await stateManager.registerApp('grp-web', path.join(appsDir(), 'grp-web'), 'static');
+      await stateManager.updateApp('grp-web', { group: 'grp' });
+
+      await empty();
+
+      expect(stateManager.getApp('grp-repo')).toBeDefined();
+      expect(await exists(groupFolder())).toBe(true);
+    });
+
+    it('leaves a group folder an app holds by name', async () => {
+      await stateManager.registerApp('grp', groupFolder(), 'static');
+
+      await empty();
+
+      expect(stateManager.getApp('grp-repo')).toBeUndefined();
+      expect(await exists(groupFolder())).toBe(true);
+    });
+  });
 });

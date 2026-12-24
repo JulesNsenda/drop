@@ -573,7 +573,8 @@ describe('removeAsideDir', () => {
     try {
       expect(await removeAsideDir(dir)).toBe(false);
       expect(open.mock.calls.map((c) => String(c[0]))).not.toContain(dir);
-      expect(rm).toHaveBeenCalledTimes(1);
+      // The plain rm, then removeTree's tries of a passing lock.
+      expect(rm).toHaveBeenCalledTimes(7);
     } finally {
       open.mockRestore();
       rm.mockRestore();
@@ -1105,9 +1106,10 @@ describe('ensureFreshNodeModules (the dependency step and its settle handle)', (
     it('trash that cannot be removed is debris the next build sweeps, never a restore candidate', async () => {
       await seed(OLD);
       const step = await ensureFreshNodeModules(ctx(), false);
+      // A lock that outlasts every try.
       const rm = jest
         .spyOn(realFs, 'rm')
-        .mockRejectedValueOnce(Object.assign(new Error('EBUSY'), { code: 'EBUSY' }));
+        .mockRejectedValue(Object.assign(new Error('EBUSY'), { code: 'EBUSY' }));
       const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
       try {
         await step.commit();

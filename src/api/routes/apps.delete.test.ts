@@ -17,6 +17,8 @@ import { getStateManager, resetStateManager } from '../../managers/app/state-man
 import { getAppConfigService, resetAppConfigService } from '../../managers/app/app-config';
 import * as runtimeModule from '../../managers/runtime';
 import type { AppRuntime } from '../../managers/runtime';
+import { createPlatform } from '../../core/platform';
+import { AppConfigService } from '../../managers/app/app-config';
 import * as databaseModule from '../../managers/database';
 import type { DatabaseProvisioner } from '../../managers/database';
 import { ownerDumpDirName } from '../../managers/database/database-provisioner';
@@ -257,6 +259,17 @@ describe('DELETE /api/v1/apps/:name — group-aware (M4)', () => {
     return makePlatformOpsStub(overrides);
   }
 
+  /** The platform's own removal of an emptied group, over this test's state. */
+  async function platformRemoval(): Promise<PlatformOps['removeEmptiedGroup']> {
+    const appsDirectory = path.join(tempDir, 'webapps');
+    const platform = createPlatform({ dropRoot: tempDir, appsDirectory, logLevel: 'error' }) as any;
+    const configs = new AppConfigService({ configDir: path.join(tempDir, 'appconf'), webappsDir: appsDirectory });
+    await configs.initialize();
+    platform.stateManager = getStateManager();
+    platform.appConfigService = configs;
+    return (group, held, opts) => platform.removeEmptiedGroup(group, held, opts);
+  }
+
   beforeEach(async () => {
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'drop-delete-group-test-'));
     jest.spyOn(console, 'log').mockImplementation();
@@ -412,10 +425,10 @@ describe('DELETE /api/v1/apps/:name — group-aware (M4)', () => {
     expect(removeGroup).toHaveBeenCalledWith('grp', { keepData: true });
   });
 
-  it("tears the container down through the platform when its last app is deleted", async () => {
-    // What the teardown removes is covered end to end (apps.delete.reserved-names).
-    const teardownApp = jest.fn().mockResolvedValue(undefined);
-    setPlatformOps(makeOps({ removeGroup, teardownApp }));
+  it("hands the held containers to the platform when the group's last app is deleted", async () => {
+    // What the platform removes is covered in platform.group-delete and end to end.
+    const removeEmptiedGroup = jest.fn().mockResolvedValue(undefined);
+    setPlatformOps(makeOps({ removeGroup, removeEmptiedGroup }));
     const sm = getStateManager();
     await sm.registerApp('grp-repo', path.join(tempDir, 'webapps', 'grp-repo'));
     await sm.updateApp('grp-repo', { userId: ownerId, group: 'grp', isGroupContainer: true });
@@ -424,11 +437,11 @@ describe('DELETE /api/v1/apps/:name — group-aware (M4)', () => {
       await hono.request(`/api/v1/apps/${name}`, { method: 'DELETE', headers: authHeader(ownerToken) });
     }
 
-    expect(teardownApp.mock.calls).toEqual([['grp-repo', { keepData: false }]]);
+    expect(removeEmptiedGroup.mock.calls).toEqual([['grp', ['grp-repo'], { keepData: false }]]);
   });
 
   it('removes the group container folder when the deleted app was the LAST remaining child', async () => {
-    setPlatformOps(makeOps({ removeGroup }));
+    setPlatformOps(makeOps({ removeGroup, removeEmptiedGroup: await platformRemoval() }));
     // `fs/promises` is a built-in ESM namespace here — its properties aren't
     // configurable, so `jest.spyOn(fs, 'rm')` throws. Assert the real,
     // observable effect (the container folder is actually gone) instead.
@@ -454,7 +467,7 @@ describe('DELETE /api/v1/apps/:name — group-aware (M4)', () => {
   });
 
   it('does NOT remove the group container folder while siblings remain', async () => {
-    setPlatformOps(makeOps({ removeGroup }));
+    setPlatformOps(makeOps({ removeGroup, removeEmptiedGroup: await platformRemoval() }));
     const containerDir = path.join(tempDir, 'webapps', 'grp');
     await fs.mkdir(containerDir, { recursive: true });
     await fs.writeFile(path.join(containerDir, 'drop.yaml'), 'services:\n  backend: {}\n  frontend: {}\n');
@@ -524,15 +537,15 @@ describe('DELETE /api/v1/apps/:name — group-aware (M4)', () => {
     });
 
     it('deleting the LAST real child also tears down the container', async () => {
-      const teardownApp = jest.fn().mockResolvedValue(undefined);
-      setPlatformOps(makeOps({ removeGroup, teardownApp }));
+      const removeEmptiedGroup = jest.fn().mockResolvedValue(undefined);
+      setPlatformOps(makeOps({ removeGroup, removeEmptiedGroup }));
 
       await hono.request('/api/v1/apps/grp-backend', {
         method: 'DELETE',
         headers: authHeader(ownerToken),
       });
       // Container survives while a sibling remains.
-      expect(teardownApp).not.toHaveBeenCalled();
+      expect(removeEmptiedGroup).not.toHaveBeenCalled();
 
       const res = await hono.request('/api/v1/apps/grp-frontend', {
         method: 'DELETE',
@@ -540,7 +553,80 @@ describe('DELETE /api/v1/apps/:name — group-aware (M4)', () => {
       });
 
       expect(res.status).toBe(200);
-      expect(teardownApp).toHaveBeenCalledWith('grp-repo', { keepData: false });
+      expect(removeEmptiedGroup).toHaveBeenCalledWith('grp', ['grp-repo'], { keepData: false });
+    });
+
+    const del = (name: string) =>
+      hono.request(`/api/v1/apps/${name}`, { method: 'DELETE', headers: authHeader(ownerToken) });
+
+    it('409s the delete of the last child, and removes nothing, while a container is busy', async () => {
+      const removeEmptiedGroup = jest.fn().mockResolvedValue(undefined);
+      const releases: string[] = [];
+      const tryReserveApp = jest.fn((name: string) =>
+        name === 'grp-other' ? null : () => void releases.push(name)
+      );
+      setPlatformOps(makeOps({ removeGroup, removeEmptiedGroup, tryReserveApp }));
+      const sm = getStateManager();
+      await sm.registerApp('grp-other', path.join(tempDir, 'webapps', 'grp-other'));
+      await sm.updateApp('grp-other', { userId: ownerId, group: 'grp', isGroupContainer: true });
+      const folder = path.join(tempDir, 'webapps', 'grp-frontend');
+      await fs.mkdir(folder, { recursive: true });
+
+      // Not the last child: a busy container is not in its way.
+      expect((await del('grp-backend')).status).toBe(200);
+      releases.length = 0;
+      const res = await del('grp-frontend');
+
+      expect(res.status).toBe(409);
+      expect(((await res.json()) as { error: { message: string } }).error.message).toContain('grp-other');
+      expect(sm.getApp('grp-frontend')).toBeDefined();
+      await expect(fs.access(folder)).resolves.toBeUndefined();
+      expect(removeEmptiedGroup).not.toHaveBeenCalled();
+      // The child and the container that was held are both let go.
+      expect(releases.sort()).toEqual(['grp-frontend', 'grp-repo']);
+    });
+
+    it('holds the containers from before anything is removed until the platform has finished', async () => {
+      const events: string[] = [];
+      const tryReserveApp = jest.fn((name: string) => {
+        events.push(`hold ${name}`);
+        return () => void events.push(`release ${name}`);
+      });
+      setPlatformOps(
+        makeOps({
+          removeGroup,
+          tryReserveApp,
+          retireObjectStorage: jest.fn(async () => void events.push('removing')),
+          removeEmptiedGroup: jest.fn(async () => void events.push('emptied')),
+        })
+      );
+      await getStateManager().removeApp('grp-backend');
+
+      expect((await del('grp-frontend')).status).toBe(200);
+
+      expect(events).toEqual([
+        'hold grp-frontend',
+        'hold grp-repo',
+        'removing',
+        'emptied',
+        'release grp-repo',
+        'release grp-frontend',
+      ]);
+    });
+
+    it('still removes the emptied group when the other child went while this one was being deleted', async () => {
+      const removeEmptiedGroup = jest.fn().mockResolvedValue(undefined);
+      setPlatformOps(
+        makeOps({
+          removeGroup,
+          removeEmptiedGroup,
+          retireObjectStorage: jest.fn(async () => void (await getStateManager().removeApp('grp-backend'))),
+        })
+      );
+
+      expect((await del('grp-frontend')).status).toBe(200);
+
+      expect(removeEmptiedGroup.mock.calls).toEqual([['grp', ['grp-repo'], { keepData: false }]]);
     });
 
     // IDOR guards: group tags are tenant-influenced (drop.yaml group:/name:),
@@ -562,8 +648,8 @@ describe('DELETE /api/v1/apps/:name — group-aware (M4)', () => {
     });
 
     it("last-child delete does NOT cascade into another user's colliding container", async () => {
-      const teardownApp = jest.fn().mockResolvedValue(undefined);
-      setPlatformOps(makeOps({ removeGroup, teardownApp }));
+      const removeEmptiedGroup = jest.fn().mockResolvedValue(undefined);
+      setPlatformOps(makeOps({ removeGroup, removeEmptiedGroup }));
       const victim = await createUser({ username: 'victim-owner2', role: 'user', credential: { password: 'password123' } });
       const sm = getStateManager();
       await sm.updateApp('grp-repo', { userId: victim.id });
@@ -580,7 +666,8 @@ describe('DELETE /api/v1/apps/:name — group-aware (M4)', () => {
       // The requester's own children are gone, but the foreign container survives.
       expect(res.status).toBe(200);
       expect(getStateManager().getApp('grp-repo')).toBeDefined();
-      expect(teardownApp).not.toHaveBeenCalled();
+      // Not held, so the platform leaves it and the folder.
+      expect(removeEmptiedGroup.mock.calls).toEqual([['grp', [], { keepData: false }]]);
     });
   });
 });

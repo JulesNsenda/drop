@@ -100,6 +100,7 @@ import {
   publishRedeployUpdate,
 } from './git-deploy';
 import { UploadDeployService, getUploadDeployService, resetUploadDeployService } from './upload-deploy';
+import { removeTree } from '../utils/remove-tree';
 import { getActivityLog, resetActivityLog } from '../managers/activity';
 import { tryLogActivity } from '../managers/activity';
 import {
@@ -2772,7 +2773,7 @@ backup:
       rollbackApp: (name) => this.rollbackApp(name),
       describeRollback: (name) => this.describeRollback(name),
       removeGroup: (name, opts) => this.removeGroup(name, opts),
-      teardownApp: (name, opts) => this.teardownApp(name, opts),
+      removeEmptiedGroup: (name, held, opts) => this.removeEmptiedGroup(name, held, opts),
       purgeAppArtifacts: (name, opts) => this.purgeAppArtifacts(name, opts),
       attachService: (name, serviceId) => this.attachService(name, serviceId),
       detachService: (name, serviceId) => this.detachService(name, serviceId),
@@ -5193,6 +5194,14 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
       );
     }
 
+    // Whose reservations this container takes new names with. An agent-created one
+    // takes none: its owner's account is not the agent's to use.
+    const reservationOwnerId =
+      this.appConfigService?.getConfig(repoName)?.agentCreated === true ? null : (containerOwner ?? null);
+    // A plain app that became a monorepo of its own name keeps it. `hostname` is written
+    // when a plain app is onboarded, so a config that has one is from an earlier deploy.
+    const keepsOwnName = group === repoName && this.appConfigService?.getConfig(repoName)?.hostname !== undefined;
+
     // A suspension holding this GROUP. AFTER the provenance, adoption and claimant
     // guards, so a foreign container naming someone else's group is refused by
     // those and never learns (in a tenant-readable episode) that a member of it
@@ -5215,7 +5224,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
         ? `the name is a suspension record (${expansion.verdict.via})`
         : expansion.hostOwner !== undefined
           ? `its host is already held by '${expansion.hostOwner}'`
-          : getReservedNameStore().refusesNewName(group, containerOwner ?? null)
+          : !keepsOwnName && getReservedNameStore().refusesNewName(group, reservationOwnerId)
             ? reservedNameReason(group)
             : undefined;
     if (newGroupConflict) {
@@ -5346,25 +5355,34 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
         // is the same hostname to Caddy, where duplicate site blocks can wedge
         // the reload box-wide (a case-sensitive filesystem would not stop it).
         // "This group's own" means a config of this group (checked above) or a
-        // state entry tagged with it. With no config service the recorded names
-        // cannot be read, and isNameTaken fails closed.
+        // state entry tagged with it and owned as the container is. With no config
+        // service the recorded names cannot be read, and isNameTaken fails closed.
         //
-        // An own entry keeps its name. One whose owner is not the container's (or
-        // is not on record) still answers to a reservation held for someone else,
-        // but never to a reservation file that merely cannot be read.
+        // An existing config keeps its name. One whose owner is not the container's
+        // (or is not on record) still answers to a reservation held for someone
+        // else, but never to a reservation file that merely cannot be read.
         const childApp = this.stateManager?.getApp(childName);
-        const ownEntry = existing !== undefined || sameName(childApp?.group, group);
-        const nameRefused = ownEntry
-          ? childApp?.userId !== containerOwner &&
-            getReservedNameStore().heldForAnother(childName, containerOwner ?? null)
-          : isNameTaken(childName, {
-              stateManager: this.stateManager as AppStateManager,
-              appConfigService: this.appConfigService ?? undefined,
-              ownGroup: group,
-              forOwner: containerOwner ?? null,
-            });
+        let nameRefused: boolean;
+        if (existing !== undefined) {
+          nameRefused =
+            childApp?.userId !== containerOwner &&
+            getReservedNameStore().heldForAnother(childName, containerOwner ?? null);
+        } else if (childApp && sameName(childApp.group, group)) {
+          // No config vouches for the entry, so its owner must; with none on
+          // either side, the reservation decides.
+          nameRefused =
+            childApp.userId !== containerOwner ||
+            (!containerOwner && getReservedNameStore().heldForAnother(childName, null));
+        } else {
+          nameRefused = isNameTaken(childName, {
+            stateManager: this.stateManager as AppStateManager,
+            appConfigService: this.appConfigService ?? undefined,
+            ownGroup: group,
+            forOwner: reservationOwnerId,
+          });
+        }
         if (nameRefused) {
-          const reason = getReservedNameStore().refusesNewName(childName, containerOwner ?? null)
+          const reason = getReservedNameStore().refusesNewName(childName, reservationOwnerId)
             ? reservedNameReason(childName)
             : `the name '${childName}' is already held by another app, group or container`;
           this.logger.warn(`Skipping service '${svcName}': ${reason}`, 'MONOREPO');
@@ -11935,7 +11953,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     }
 
     try {
-      await fs.rm(appPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      await removeTree(appPath);
       reservation.cleared.folder = true;
     } catch {
       // Could not be removed: the name stays reserved
@@ -11999,10 +12017,12 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     // stops a retained record later resolving to the NEXT tenant's output
     // (SEC-3). Hooked here rather than at the two delete call sites because
     // this method is the single funnel both of them go through.
+    let detailsRetained = true;
     try {
       await getDeployDetailStore().retainForApp(name, opts);
     } catch (error) {
       // Never block a delete that is already happening.
+      detailsRetained = false;
       this.logger.warn(`Failed to retain deploy details for ${name}`, 'CLEANUP', error);
     }
 
@@ -12078,7 +12098,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     let allRemoved = true;
     for (const dir of targets) {
       try {
-        await fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+        await removeTree(dir);
       } catch (error) {
         allRemoved = false;
         this.logger.warn(`Failed to remove ${dir}`, 'CLEANUP', error);
@@ -12090,7 +12110,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     // goes through the chmod walk rather than a bare rm. It logs its own
     // failure, and the name then stays reserved.
     const asideRemoved = await removeAsideDir(this.nodeModulesAsideRootOf(name));
-    return allRemoved && asideRemoved && guestsRevoked && storageRetired;
+    return allRemoved && detailsRetained && asideRemoved && guestsRevoked && storageRetired;
   }
 
   /**
@@ -12165,9 +12185,66 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
       }
     }
 
+    await this.removeGroupFolder(groupName);
+  }
+
+  /**
+   * After a group's last service was deleted: remove the containers the caller
+   * holds, then the folder named after the group. A container not held, or one
+   * that is an app of its own again, stays, and the folder stays with it.
+   */
+  private async removeEmptiedGroup(
+    groupName: string,
+    heldContainers: string[],
+    opts: { keepData?: boolean } = {}
+  ): Promise<void> {
+    const groupApps = this.stateManager?.getAllApps().filter((a) => a.group === groupName) ?? [];
+    if (groupApps.some((a) => !a.isGroupContainer)) return;
+    let containerLeft = false;
+    for (const container of groupApps) {
+      if (!heldContainers.includes(container.name) || !(await this.isOnlyContainer(container.name))) {
+        this.logger.warn(`Container '${container.name}' of group '${groupName}' was left in place`, 'MONOREPO');
+        containerLeft = true;
+        continue;
+      }
+      try {
+        await this.teardownApp(container.name, opts);
+      } catch (err) {
+        containerLeft = true;
+        this.logger.error(
+          `Failed to tear down container '${container.name}' of group '${groupName}'`,
+          'MONOREPO',
+          err
+        );
+      }
+    }
+    if (!containerLeft) await this.removeGroupFolder(groupName);
+  }
+
+  /**
+   * Whether an entry tagged as a container is still nothing else: its drop.yaml
+   * declares services and the runtime has no instance of it. A container that
+   * became a plain app keeps the tag.
+   */
+  private async isOnlyContainer(name: string): Promise<boolean> {
+    const folder =
+      this.appConfigService?.getConfig(name)?.path ??
+      this.stateManager?.getApp(name)?.path ??
+      path.join(this.config.appsDirectory, name);
+    try {
+      if (!isMonorepoContainer(await parseDropYaml(folder))) return false;
+      const known = await this.runtime?.getAllStatus();
+      return known !== undefined && !known.some((p) => p.name === name);
+    } catch {
+      return false;
+    }
+  }
+
+  /** Remove `<appsDirectory>/<group>`, unless an app holds that name. */
+  private async removeGroupFolder(groupName: string): Promise<void> {
     // The name-derived sweep, for an UNMARKED PHANTOM: a container folder left
     // by an older platform version with no state entry of its own. Every
-    // container that HAS an entry was already removed above through its own
+    // container that HAS an entry is removed by the caller through its own
     // recorded path, and `teardownApp` deregisters state + config — so by this
     // point a legitimately torn-down container no longer holds its name.
     //
@@ -12205,7 +12282,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
       );
     } else {
       try {
-        await fs.rm(path.join(this.config.appsDirectory, groupName), { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+        await removeTree(path.join(this.config.appsDirectory, groupName));
       } catch (err) {
         this.logger.warn(`Failed to remove group container folder for '${groupName}'`, 'MONOREPO', err);
       }

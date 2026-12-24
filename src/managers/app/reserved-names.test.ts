@@ -12,7 +12,7 @@ import * as atomicWrite from '../../utils/atomic-write';
 
 jest.mock('fs/promises', () => {
   const actual = jest.requireActual('fs/promises');
-  return { ...actual, rename: jest.fn(actual.rename) };
+  return { ...actual, rename: jest.fn(actual.rename), readdir: jest.fn(actual.readdir) };
 });
 
 describe('reserved app names', () => {
@@ -41,6 +41,12 @@ describe('reserved app names', () => {
   };
   const onDisk = async (): Promise<Array<{ name: string; ownerUserId: string | null }>> =>
     JSON.parse(await fs.readFile(file, 'utf-8'));
+
+  it('counts as unreadable when its directory cannot be listed for set-aside files', async () => {
+    jest.mocked(fs.readdir).mockRejectedValueOnce(Object.assign(new Error('denied'), { code: 'EACCES' }));
+
+    expect((await loaded()).isUnreadable()).toBe(true);
+  });
 
   describe('records', () => {
     it('keeps them across a reload, owner and spelling as given', async () => {

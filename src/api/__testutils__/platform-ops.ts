@@ -59,7 +59,7 @@ export function makePlatformOpsStub(overrides?: Partial<PlatformOps>): PlatformO
     isGroupBusy: jest.fn().mockReturnValue(false),
     removeGroup: jest.fn().mockResolvedValue({ removed: [] }),
     purgeAppArtifacts: jest.fn().mockResolvedValue(true),
-    teardownApp: jest.fn().mockResolvedValue(undefined),
+    removeEmptiedGroup: jest.fn().mockResolvedValue(undefined),
     reconfigureRoute: jest.fn().mockResolvedValue(undefined),
     assessAccessGate: jest.fn().mockResolvedValue({
       enforceable: true,

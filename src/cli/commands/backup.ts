@@ -271,7 +271,7 @@ export function createBackupCommand(): Command {
         const svcDir = path.join(dataDir, 'drop-svc');
         let filesCopied = 0;
         for (const file of await setAsideReservedNames(svcDir)) {
-          output.warn(
+          failures.push(
             `${path.join(svcDir, file)} is a reserved-names file DROP could not read; it is not backed up. ` +
               'See "Names of deleted apps" in the README.'
           );
