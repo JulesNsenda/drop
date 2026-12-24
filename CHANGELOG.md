@@ -121,6 +121,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   box restored from another node's backup keeps its own id. If the file cannot be
   read or does not hold an id, the node reports `null`, logs one warning and leaves
   the file as it is: restore it, or remove it and restart to get a new id.
+- **A runbook for setting up a worker server** (#448). `docs/MULTI-NODE.md` takes an
+  administrator through running a DROP as a worker (`DROP_ROLE=worker`) step by step: the
+  WireGuard tunnel, the systemd ordering, the apex host file, `DROP_API_HOST`, the two
+  firewall rules, and how to read `GET /api/v1/admin/node`. Each step says how to check it
+  and how to undo it. This release only makes a server run as a worker: managing a worker
+  from another DROP is not there yet.
 
 ## [1.8.4] - 2026-12-18
 
