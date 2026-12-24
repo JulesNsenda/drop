@@ -102,6 +102,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (the `drop` CLI, a health probe on `localhost`, an `ssh -L` tunnel) reach the whole API
   as before, and a standalone node is unchanged. Refusals are counted, logged at a limited
   rate, and reported by the node under `privateListener.refused.loopback`.
+- **`GET /api/v1/admin/node`: what this node is (#448).** A read-only, admin-only
+  route that reports the node's role (`standalone` or `worker`, and whether
+  `DROP_ROLE` was recognised), its DROP version, isolation mode and domain suffix,
+  the multi-node API versions it speaks (`apiCompat`), the version of the route set
+  its private listener offers (`surfaceVersion`), its clock, and an `instanceId`.
+  On a worker, `privateListener` says whether the private listener is open, which
+  addresses it was given and which are listening, why it may not open right now
+  (`violations`, checked for each read: reading it changes nothing), what its last
+  check acted on, which addresses could not be bound, and how many requests and
+  connections it turned away. On a standalone node its state is `n/a`. The body
+  holds no secret. An admin API key can read it, and it is one of the two routes a
+  worker answers on its private address.
+
+  The `instanceId` is a UUID minted at the first start and kept in
+  `data/drop-svc/node.json` (mode `0600`). It tells one installation from another
+  and proves nothing about a caller. It is deliberately not part of a backup, so a
+  box restored from another node's backup keeps its own id. If the file cannot be
+  read or does not hold an id, the node reports `null`, logs one warning and leaves
+  the file as it is: restore it, or remove it and restart to get a new id.
 
 ## [1.8.4] - 2026-12-18
 

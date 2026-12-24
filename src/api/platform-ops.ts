@@ -526,7 +526,7 @@ export interface PlatformOps {
   /** Whether the pipeline is currently held. */
   isQuiesced(): boolean;
 
-  /** The node's role and private-listener state. */
+  /** The body of `GET /admin/node`: what this node is, and its private-listener state. A read: it changes nothing. */
   nodeStatus(): NodeStatus;
 }
 

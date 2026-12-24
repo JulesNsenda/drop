@@ -15,7 +15,7 @@ import * as os from 'os';
 import type { GateVerdict, PrivateListenerStatus } from '../api/private-listener';
 import type { ListenerLog, ListenerLogLevel } from '../api/private-surface';
 import type { ApiListenConfig } from '../api/server';
-import type { NodeStatus } from '../api/node-wire.types';
+import type { NodeRoleStatus } from '../api/node-wire.types';
 import type { AppConfig } from '../managers/app/app-config';
 import { DOCKER_RESERVED_SUBNETS } from '../managers/runtime/container-config';
 import { subnetSetOf } from '../utils/ip-address';
@@ -152,11 +152,11 @@ export class WorkerNode {
     return this.identity.role === 'worker' ? this.gate().violations : [];
   }
 
-  /** What this node reports about itself, from the API server's listener status and refusal counts. */
+  /** What this node reports about its role and its door, from the API server's listener status and refusal counts. */
   status(
     listener: PrivateListenerStatus | null = null,
-    refused: NodeStatus['privateListener']['refused'] = {}
-  ): NodeStatus {
+    refused: NodeRoleStatus['privateListener']['refused'] = {}
+  ): NodeRoleStatus {
     const { role, roleKnown } = this.identity;
     // A worker whose API server has not started has a door, and it is shut.
     const state = role === 'worker' ? (listener?.state ?? 'closed') : 'n/a';
