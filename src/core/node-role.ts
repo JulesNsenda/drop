@@ -49,7 +49,7 @@ export interface NodeIdentity {
 export function unknownRoleMessage(raw: string | undefined): string {
   return (
     `DROP_ROLE='${raw ?? ''}' is not 'standalone' or 'worker': running as a worker with its private API ` +
-    `listener closed. Set DROP_ROLE=worker. To run standalone instead, unset DROP_ROLE AND set ` +
+    `listener closed, and the dashboard and API cannot be reached through Caddy. Set DROP_ROLE=worker. To run standalone instead, unset DROP_ROLE AND set ` +
     `DROP_API_HOST=127.0.0.1: a standalone node binds every listed address with the full API, and refuses ` +
     `to boot if one is missing.`
   );
