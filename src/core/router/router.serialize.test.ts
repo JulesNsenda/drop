@@ -139,6 +139,33 @@ describe('RouterService write serialization', () => {
       expect(result.outcome).toBe('rejected');
     });
 
+    it('leaves the routes and the file as they were when Caddy rejects the switch', async () => {
+      jest.spyOn(console, 'error').mockImplementation();
+      const router = makeRouter();
+      await settle(router.addRoute(route('alpha', 4001)));
+      fetchMock.mockResolvedValue({ ok: false, status: 400, text: async () => 'bad' });
+
+      await settle(router.setUpstream('alpha', 'localhost:4101', { mcpAuth: undefined }));
+
+      expect(router.getRoute('alpha-alpha-example-test')?.upstream).toBe('localhost:4001');
+      expect(landed[landed.length - 1]).toContain('localhost:4001');
+    });
+
+    it('does not bring back a route removed while Caddy was rejecting the switch', async () => {
+      jest.spyOn(console, 'error').mockImplementation();
+      const router = makeRouter();
+      await settle(router.addRoute(route('alpha', 4001)));
+      fetchMock.mockImplementationOnce(async () => {
+        await router.removeRoutesForApp('alpha');
+        return { ok: false, status: 400, text: async () => 'bad' };
+      });
+
+      expect((await settle(router.setUpstream('alpha', 'localhost:4101'))).outcome).toBe('rejected');
+
+      expect(router.getRoutes()).toEqual([]);
+      expect(landed[landed.length - 1]).not.toContain('alpha.example.test');
+    });
+
     it('reports unavailable when Caddy is not running', async () => {
       const router = makeRouter();
       await settle(router.addRoute(route('alpha', 4001)));

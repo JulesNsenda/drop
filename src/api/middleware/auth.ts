@@ -2666,14 +2666,16 @@ const PROVISION_KEY_NAME = /^app:([^:]+):provision$/;
 
 /**
  * Delete the minted key of every app that `isGranted` says no to. Resolves their names;
- * none while the credentials are not loaded.
+ * none while the credentials are not loaded. A key someone made and named alike stays:
+ * DROP mints an app's key with no owner and no role.
  */
 export async function deleteUngrantedProvisionKeys(isGranted: (appName: string) => boolean): Promise<string[]> {
   if (!credentials || !config) return [];
   const names = new Set<string>();
   await deleteKeysWhere((key) => {
     const appName = PROVISION_KEY_NAME.exec(key.name)?.[1];
-    if (appName === undefined || isGranted(appName)) return false;
+    const mintedByDrop = key.role === 'none' && !key.ownerUserId;
+    if (appName === undefined || !mintedByDrop || isGranted(appName)) return false;
     names.add(appName);
     return true;
   });

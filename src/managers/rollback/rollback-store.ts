@@ -175,6 +175,16 @@ export class RollbackStore {
   }
 
   /**
+   * Run a read-only check on the snapshot's tree, before a restore would put it
+   * back. Does nothing without a snapshot. Under the app's lock.
+   */
+  inSnapshot(appName: string, check: (tree: string) => Promise<void>): Promise<void> {
+    return this.withLock(appName, async () => {
+      if (await this.get(appName)) await check(this.treeDir(appName));
+    });
+  }
+
+  /**
    * Copy `appPath` as the app's last-good tree, replacing any older snapshot.
    * Never throws: a snapshot is a convenience, and failing one must never fail
    * the deploy that asked for it.

@@ -42,6 +42,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   apps are not affected, including the rest of its monorepo group. A file already set aside
   and left beside a newer `<app>.yaml` holds the app too: check it and remove it.
 
+### Added
+
+- On a node started with `DROP_ROLE=worker`, setting or widening an access rule,
+  sharing an app, inviting a guest and granting API scopes are refused with 409
+  `NOT_SUPPORTED_ON_WORKER`, and a deploy whose `drop.yaml` has `mcp.auth: drop`
+  fails before anything is built. Narrowing, clearing and revoking still work.
+
+### Changed
+
+- A redeploy applies changes to `mcp`. A restart, a rollback and a promotion take
+  the setting of the version they start.
+
 ## [1.8.4] - 2026-12-18
 
 ### Fixed

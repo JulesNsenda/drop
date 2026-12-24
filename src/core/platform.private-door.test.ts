@@ -288,8 +288,10 @@ describe('the WorkerNode listener config on a real ApiServer', () => {
       const state = () => served.server.getPrivateListenerStatus()!.state;
       expect(state()).toBe('open');
 
-      // A save plants it, and a save clears it.
-      await configs.setAccessPolicy('shop', () => ({ mode: 'drop-users', allow: [] }));
+      // A save plants it, and a save clears it. A worker's store refuses to set a
+      // rule, so it is put past the store and published by an ordinary save.
+      Object.assign(configs.getConfig('shop')!, { access: { mode: 'drop-users', allow: [] } });
+      await configs.updateConfig('shop', { port: 3001 });
       await until(() => state() === 'closed');
       expect(served.server.getPrivateListenerStatus()!.lastCheck!.violations).toEqual([
         expect.stringMatching(/App 'shop': Access rules/),
@@ -302,7 +304,8 @@ describe('the WorkerNode listener config on a real ApiServer', () => {
       expect(await requestFrom('127.0.0.3', served.port, '/api/v1/health')).toMatch(/^HTTP\/1\.1 200/);
 
       // A delete clears it too.
-      await configs.upsertSystemConfig('shop', { grantedApiScopes: ['users:create'] });
+      Object.assign(configs.getConfig('shop')!, { grantedApiScopes: ['users:create'] });
+      await configs.updateConfig('shop', { port: 3002 });
       await until(() => state() === 'closed');
       await configs.deleteConfig('shop');
       await until(() => state() === 'open');
