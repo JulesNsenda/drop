@@ -13,6 +13,8 @@
  * `assertStartupConstraints` (`ensureDirectories`, stubbed to reject), which is
  * the furthest `start()` can be driven without booting Postgres and Caddy: they
  * show whether the constraints let a worker through, and what it logged on the way.
+ * The instance id ones stand in for the directories and stop `start()` one step
+ * later, right after its read of `node.json`.
  */
 import * as path from 'path';
 import * as fs from 'fs/promises';
@@ -45,13 +47,22 @@ import { WG_INTERFACES } from './__testutils__/network-interfaces';
 import { createPlatform, DropPlatform, PlatformConfig } from './platform';
 import { resetAppConfigService } from '../managers/app/app-config';
 import { getPlatformOps, resetPlatformOps } from '../api/platform-ops';
+import { PRIVATE_SURFACE_VERSION } from '../api/private-surface';
+import { nodeFilePath } from './node-instance';
+import { getPlatformVersion } from '../utils/version';
 
 interface Internals {
   revokeSuspendedKeys: () => Promise<void>;
   startApiServer: () => Promise<void>;
   openAppConfigService: () => Promise<void>;
   ensureDirectories: () => Promise<void>;
-  logger: { info: (...args: unknown[]) => void; warn: (...args: unknown[]) => void; error: (...args: unknown[]) => void };
+  loadNodeInstance: () => Promise<void>;
+  logger: {
+    info: (...args: unknown[]) => void;
+    warn: (...args: unknown[]) => void;
+    error: (...args: unknown[]) => void;
+    enableFileLogging: (logDir: string) => void;
+  };
 }
 
 describe('DropPlatform node role (multi-node M1)', () => {
@@ -376,6 +387,12 @@ describe('DropPlatform node role (multi-node M1)', () => {
       expect(getPlatformOps()!.nodeStatus()).toEqual({
         role: 'worker',
         roleKnown: true,
+        version: getPlatformVersion(),
+        isolation: 'docker',
+        domainSuffix: 'localhost',
+        apiCompat: { min: 1, max: 1 },
+        surfaceVersion: PRIVATE_SURFACE_VERSION,
+        instanceId: null,
         privateListener: {
           state: 'open',
           addresses: ['10.99.0.2'],
@@ -385,17 +402,24 @@ describe('DropPlatform node role (multi-node M1)', () => {
           bindErrors: [],
           refused: { private: { requests: 0, connections: 0 } },
         },
+        time: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z$/),
       });
     });
 
-    it('reports n/a for a standalone node', async () => {
+    it('reports n/a for a standalone node, with its own isolation and domain suffix', async () => {
       mockServer.getPrivateListenerStatus.mockReturnValueOnce(null);
       mockServer.getRefusalCounts.mockReturnValueOnce({});
-      await serverConfigFor(makePlatform());
+      await serverConfigFor(makePlatform({ isolation: 'none', domainSuffix: 'drop.example' }));
 
       expect(getPlatformOps()!.nodeStatus()).toEqual({
         role: 'standalone',
         roleKnown: true,
+        version: getPlatformVersion(),
+        isolation: 'none',
+        domainSuffix: 'drop.example',
+        apiCompat: { min: 1, max: 1 },
+        surfaceVersion: PRIVATE_SURFACE_VERSION,
+        instanceId: null,
         privateListener: {
           state: 'n/a',
           addresses: [],
@@ -405,7 +429,78 @@ describe('DropPlatform node role (multi-node M1)', () => {
           bindErrors: [],
           refused: {},
         },
+        time: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z$/),
       });
+    });
+
+    it('is a read: it does not run the door’s check', async () => {
+      process.env.DROP_ROLE = 'worker';
+      process.env.DROP_API_HOST = '127.0.0.1,10.99.0.2';
+      stubInterfaces();
+      await serverConfigFor(makePlatform({ isolation: 'docker', enableApiAuth: true }));
+      mockServer.reevaluate.mockClear();
+
+      getPlatformOps()!.nodeStatus();
+      getPlatformOps()!.nodeStatus();
+
+      expect(mockServer.reevaluate).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('the instance id', () => {
+    const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+    /**
+     * Run the real `start()` through its read of the node's id and no further:
+     * the directories are stood in for, and the step itself runs and then stops
+     * the boot. Resolves to the id the platform reports afterwards.
+     */
+    async function bootedInstanceId(platform: DropPlatform): Promise<string | null> {
+      const internals = platform as unknown as Internals;
+      jest.spyOn(internals, 'ensureDirectories').mockImplementation(async () => {
+        await fs.mkdir(path.dirname(nodeFilePath(tempDir)), { recursive: true });
+      });
+      // A real file log would hold a handle inside the temp directory.
+      jest.spyOn(internals.logger, 'enableFileLogging').mockImplementation(() => undefined);
+      const load = internals.loadNodeInstance.bind(internals);
+      jest.spyOn(internals, 'loadNodeInstance').mockImplementation(async () => {
+        await load();
+        throw new Error('read the node instance');
+      });
+      await expect(platform.start()).rejects.toThrow('read the node instance');
+
+      (createApiServer as jest.Mock).mockClear();
+      await serverConfigFor(platform);
+      return getPlatformOps()!.nodeStatus().instanceId;
+    }
+
+    it('is minted by the first boot, and is the same after a restart', async () => {
+      const first = await bootedInstanceId(makePlatform());
+
+      expect(first).toMatch(UUID);
+      expect(JSON.parse(await fs.readFile(nodeFilePath(tempDir), 'utf8'))).toEqual({ instanceId: first });
+      expect(await bootedInstanceId(makePlatform())).toBe(first);
+    });
+
+    it('is on a worker as on a standalone node', async () => {
+      process.env.DROP_ROLE = 'worker';
+      process.env.DROP_API_HOST = '127.0.0.1,10.99.0.2';
+
+      // `isolation: none`, as in the `start()` cases above: docker would need Caddy on this machine.
+      expect(await bootedInstanceId(makePlatform({ isolation: 'none', enableApi: true }))).toMatch(UUID);
+    });
+
+    it('is null, with one warning and the file untouched, when node.json cannot be used: the boot goes on', async () => {
+      await fs.mkdir(path.dirname(nodeFilePath(tempDir)), { recursive: true });
+      await fs.writeFile(nodeFilePath(tempDir), '{"instanceId":');
+      const platform = makePlatform();
+      const warn = jest.spyOn((platform as unknown as Internals).logger, 'warn');
+
+      // `bootedInstanceId` asserts the boot got past the read: the file did not fail it.
+      expect(await bootedInstanceId(platform)).toBeNull();
+
+      expect(warn.mock.calls.filter(([message]) => /node\.json/.test(String(message)))).toHaveLength(1);
+      expect(await fs.readFile(nodeFilePath(tempDir), 'utf8')).toBe('{"instanceId":');
     });
   });
 

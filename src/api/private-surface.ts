@@ -22,6 +22,13 @@ import { ErrorCodes, error } from './types';
 /** Exact paths (no prefix, no trailing slash, no encoded variants) reachable by GET and HEAD. */
 export const PRIVATE_SURFACE_PATHS: readonly string[] = ['/api/v1/health', '/api/v1/admin/node'];
 
+/**
+ * Bump with every change to what the door admits (the paths above or the
+ * methods below). `/admin/node` reports it, so a control plane can tell a
+ * worker that does not offer a route yet from a route that answers 404.
+ */
+export const PRIVATE_SURFACE_VERSION = 1;
+
 /** Whether a request may pass the private door. Compares the raw path, so any other spelling is refused. */
 export function privateSurfaceAllows(method: string, pathname: string): boolean {
   return (method === 'GET' || method === 'HEAD') && PRIVATE_SURFACE_PATHS.includes(pathname);

@@ -1,9 +1,9 @@
 /**
- * The node status wire shape (multi-node M1): the role and private listener
- * part of `GET /api/v1/admin/node`. The platform's `nodeStatus()` returns it and
- * composes the rest of that payload, not the route. A leaf module with zero
- * imports, like `services-wire.types.ts`, so it does not follow the listener's
- * internals.
+ * The node status wire shape (multi-node M1): the body of
+ * `GET /api/v1/admin/node`. `WorkerNode` reports the role and private listener
+ * part (`NodeRoleStatus`); the platform's `nodeStatus()` composes the rest, not
+ * the route. A leaf module with zero imports, like `services-wire.types.ts`, so
+ * it does not follow the listener's internals.
  */
 
 /**
@@ -27,7 +27,13 @@ export interface NodeBindError {
   error: string;
 }
 
-export interface NodeStatus {
+/** The multi-node API versions a node speaks, both ends included. */
+export interface NodeApiCompat {
+  min: number;
+  max: number;
+}
+
+export interface NodeRoleStatus {
   role: 'standalone' | 'worker';
   /** False when `DROP_ROLE` was not recognised, so the node runs as a worker. */
   roleKnown: boolean;
@@ -51,4 +57,23 @@ export interface NodeStatus {
     /** Refusals per door; empty on a standalone node. */
     refused: Partial<Record<NodeDoor, NodeDoorRefusals>>;
   };
+}
+
+/** Holds no secret and no path, apart from what a violation names to tell the operator what to fix. */
+export interface NodeStatus extends NodeRoleStatus {
+  /** The DROP release this node runs. */
+  version: string;
+  isolation: 'none' | 'docker';
+  domainSuffix: string;
+  apiCompat: NodeApiCompat;
+  /** Which set of routes the private door offers; it changes whenever that set does. */
+  surfaceVersion: number;
+  /**
+   * This installation's id, minted at its first boot. Null when the node's file
+   * for it cannot be used. An identifier, not an authenticator: knowing it
+   * proves nothing about a caller.
+   */
+  instanceId: string | null;
+  /** This node's clock at the read, as an ISO 8601 UTC timestamp. */
+  time: string;
 }
