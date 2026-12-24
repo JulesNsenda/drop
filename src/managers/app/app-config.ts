@@ -634,12 +634,18 @@ export interface AppConfigServiceOptions {
    * awaited: a hook that is slow, throws or rejects has no effect on the write.
    */
   onChange?: () => unknown;
+  /**
+   * Why a write is refused, or undefined to let it through. `after` is the whole
+   * config as it would be saved. Not asked about deletes.
+   */
+  refuseWrite?: (before: AppConfig | undefined, after: AppConfig) => Error | undefined;
 }
 
 export class AppConfigService {
   private readonly configDir: string;
   private readonly webappsDir: string;
   private readonly onChange: AppConfigServiceOptions['onChange'];
+  private readonly refuseWrite: AppConfigServiceOptions['refuseWrite'];
   private configs: Map<string, AppConfig> = new Map();
   private initialized = false;
   private readonly unreadableFiles: string[] = [];
@@ -655,6 +661,17 @@ export class AppConfigService {
     this.configDir = options.configDir;
     this.webappsDir = options.webappsDir;
     this.onChange = options.onChange;
+    this.refuseWrite = options.refuseWrite;
+  }
+
+  /**
+   * Throws what a write of `changes` to the app would be refused with. For a
+   * caller that would have something to undo by the time it wrote.
+   */
+  assertWritable(appName: string, changes: Partial<AppConfig>): void {
+    const existing = this.configs.get(appName);
+    const refused = this.refuseWrite?.(existing, { ...existing, ...changes } as AppConfig);
+    if (refused) throw refused;
   }
 
   /**
@@ -1015,6 +1032,8 @@ export class AppConfigService {
           : {}),
       } as AppConfig;
 
+      const refused = this.refuseWrite?.(existing, config);
+      if (refused) throw refused;
       await this.saveConfig(config);
       return config;
     });

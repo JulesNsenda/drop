@@ -36,6 +36,9 @@ import {
 import { getProcfileWebCommand } from './detector/procfile';
 import { BuilderService, getBuilder, resetBuilder } from './builder';
 import { RouterService, RouteConflictError, getRouterService, resetRouterService } from './router';
+import type { McpAuthConfig } from './router/router.types';
+import { workerDeployRefusal, workerWriteRefusal } from './worker-state';
+import { isDeepStrictEqual } from 'util';
 import { AppRuntime, AppProcessInfo, AppStartSpec, getAppRuntime, resetAppRuntime } from '../managers/runtime';
 import {
   instanceName,
@@ -1041,6 +1044,11 @@ interface UpdateProgress {
   episodeClosed: boolean;
   /** The old version has been taken away (replaceLiveProcess returned): a refusal after this left nothing serving. */
   replaced?: boolean;
+}
+
+/** The path Caddy guards for this stored `mcp`, or undefined when it asks for no guard. */
+function mcpGuardPath(mcp: AppConfig['mcp']): string | undefined {
+  return mcp?.source === 'declared' && mcp.auth === 'drop' ? mcp.path : undefined;
 }
 
 /**
@@ -2691,6 +2699,8 @@ backup:
       // A worker's private door depends on what the apps use, so a write re-runs its
       // gate. Before the API server exists there is no door to move.
       onChange: this.node.isWorker ? () => this.apiServer?.reevaluate() : undefined,
+      // And it takes no write that asks for more of what it does not support.
+      refuseWrite: this.node.isWorker ? workerWriteRefusal : undefined,
     });
     await this.appConfigService.initialize();
     this.logger.info(`App config service initialized (${this.appConfigService.getAllConfigs().length} configs loaded)`, 'CONFIG');
@@ -6060,6 +6070,8 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
       // must not escape and leave the app wedged in appsInProgress — the catch
       // below releases the guard. (The success path intentionally keeps the
       // guard and hands off to handleStartApp, which owns the final release.)
+      // On a worker, before anything is written or built (#448).
+      await this.assertDeployableHere(appPath);
       if (this.stateManager) {
         await this.stateManager.setAppStatus(appName, 'building');
       }
@@ -6079,25 +6091,10 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
         | 'static'
         | 'docker'
         | 'unknown';
-      // MCP endpoint (Step 11). Resolved on every build so removing the
-      // dependency or the `mcp:` block clears it — hence the explicit
-      // `undefined`, which is how pendingPromotion is cleared too.
-      //
-      // ROUTING READS THIS. `handleConfigureRoute` emits a Caddy forward_auth
-      // guard when `source === 'declared' && auth === 'drop'`, and `mcp.path`
-      // is rendered into the generated Caddyfile — so it must stay
-      // MCP_PATH_REGEX-validated at the parser, and any future writer of this
-      // field (an API setter, an MCP tool) inherits that requirement.
-      const mcpEndpoint = detectMcp(
-        await readMcpInputs(appPath, (await parseDropYaml(appPath)).config?.mcp)
-      );
+      // `mcp` is not stored here but just before the start (applyMcp), so that a
+      // failed build changes neither it nor the guard of a version still serving.
       if (this.appConfigService) {
-        await this.appConfigService.updateConfig(appName, {
-          type: detectedType,
-          mcp: mcpEndpoint
-            ? { path: mcpEndpoint.path, auth: mcpEndpoint.auth, source: mcpEndpoint.source }
-            : undefined,
-        });
+        await this.appConfigService.updateConfig(appName, { type: detectedType });
       }
       if (this.stateManager) {
         await this.stateManager.updateApp(appName, { type: detectedType });
@@ -6647,6 +6644,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
         redisEnvVars,
         buildOutputDir
       );
+      await this.applyMcp(appName, appPath, port);
       await this.noteRuntimeLogStart(appName);
       const status = await this.startInstance(spec);
 
@@ -6826,6 +6824,63 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     if (refusalForApp(appName)?.reason !== 'record') return false;
     this.logger.info(`Not routing ${appName}: it is suspended`, 'ROUTER');
     return true;
+  }
+
+  /**
+   * The guard Caddy is to put on the app's MCP endpoint, as this stored `mcp` asks
+   * for it. `mcp.path` is rendered into the generated Caddyfile, so it must stay
+   * MCP_PATH_REGEX-validated at the parser, and any future writer of the field (an
+   * API setter, an MCP tool) inherits that requirement.
+   */
+  private mcpGuardFor(appName: string, mcpConfig: AppConfig['mcp']): McpAuthConfig | undefined {
+    // DROP-guarded MCP endpoint (Step 11, PR 2b). `source: 'declared'` AND
+    // `auth: 'drop'` — the same pair the verify endpoint requires, so the
+    // Caddy guard and the gateway can never disagree about which apps are
+    // protected. Inference is deliberately excluded: enrolling an app into a
+    // login gate because it depends on the MCP SDK is a decision its owner
+    // never made.
+    const apiPortUsable = Number.isInteger(this.config.apiPort) && this.config.apiPort > 0;
+    if (mcpConfig?.source === 'declared' && mcpConfig.auth === 'drop' && !apiPortUsable) {
+      // `apiPort` comes from parseInt(env), and `??` does not catch NaN. A
+      // `forward_auth localhost:NaN` fails to parse the WHOLE Caddyfile, not
+      // just this block — every site on the box loses its config. Refuse the
+      // guard instead, and say so: an app that asked to be protected and is
+      // not must never be silent.
+      this.logger.error(
+        `App '${appName}' declares mcp.auth: drop but the API port is not usable ` +
+          `(${String(this.config.apiPort)}); refusing to emit the auth guard. ` +
+          'Its MCP endpoint is NOT protected.',
+        'ROUTER'
+      );
+    }
+    const mcpGuard =
+      mcpConfig?.source === 'declared' && mcpConfig.auth === 'drop' && apiPortUsable
+        ? {
+            path: mcpConfig.path,
+            appName,
+            // 127.0.0.1, not `localhost`: on an IPv6-preferring resolver
+            // `localhost` is ::1, which a Node listener bound to 0.0.0.0 does
+            // not serve. Go's dialer usually falls back, but this removes the
+            // dependency on that.
+            verifyUpstream: `127.0.0.1:${this.config.apiPort}`,
+          }
+        : undefined;
+
+    if (mcpGuard && this.config.isolation !== 'docker') {
+      // The guard lives only in Caddy. Outside docker isolation an app binds
+      // its own port on the host, so the endpoint stays reachable directly on
+      // that port with no OAuth at all. Under docker, containers publish to
+      // 127.0.0.1 only and inter-container traffic is disabled, which closes
+      // it. Emit the guard either way — an edge control beats none — but do
+      // not let an operator believe it is complete.
+      this.logger.warn(
+        `App '${appName}' has a DROP-guarded MCP endpoint, but this platform is not in ` +
+          'docker isolation: the app port is reachable directly, bypassing the guard.',
+        'ROUTER'
+      );
+    }
+
+    return mcpGuard;
   }
 
   /**
@@ -7055,53 +7110,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
             }
           : undefined;
 
-      // DROP-guarded MCP endpoint (Step 11, PR 2b). `source: 'declared'` AND
-      // `auth: 'drop'` — the same pair the verify endpoint requires, so the
-      // Caddy guard and the gateway can never disagree about which apps are
-      // protected. Inference is deliberately excluded: enrolling an app into a
-      // login gate because it depends on the MCP SDK is a decision its owner
-      // never made.
-      const mcpConfig = this.appConfigService?.getConfig(appName)?.mcp;
-      const apiPortUsable = Number.isInteger(this.config.apiPort) && this.config.apiPort > 0;
-      if (mcpConfig?.source === 'declared' && mcpConfig.auth === 'drop' && !apiPortUsable) {
-        // `apiPort` comes from parseInt(env), and `??` does not catch NaN. A
-        // `forward_auth localhost:NaN` fails to parse the WHOLE Caddyfile, not
-        // just this block — every site on the box loses its config. Refuse the
-        // guard instead, and say so: an app that asked to be protected and is
-        // not must never be silent.
-        this.logger.error(
-          `App '${appName}' declares mcp.auth: drop but the API port is not usable ` +
-            `(${String(this.config.apiPort)}); refusing to emit the auth guard. ` +
-            'Its MCP endpoint is NOT protected.',
-          'ROUTER'
-        );
-      }
-      const mcpGuard =
-        mcpConfig?.source === 'declared' && mcpConfig.auth === 'drop' && apiPortUsable
-          ? {
-              path: mcpConfig.path,
-              appName,
-              // 127.0.0.1, not `localhost`: on an IPv6-preferring resolver
-              // `localhost` is ::1, which a Node listener bound to 0.0.0.0 does
-              // not serve. Go's dialer usually falls back, but this removes the
-              // dependency on that.
-              verifyUpstream: `127.0.0.1:${this.config.apiPort}`,
-            }
-          : undefined;
-
-      if (mcpGuard && this.config.isolation !== 'docker') {
-        // The guard lives only in Caddy. Outside docker isolation an app binds
-        // its own port on the host, so the endpoint stays reachable directly on
-        // that port with no OAuth at all. Under docker, containers publish to
-        // 127.0.0.1 only and inter-container traffic is disabled, which closes
-        // it. Emit the guard either way — an edge control beats none — but do
-        // not let an operator believe it is complete.
-        this.logger.warn(
-          `App '${appName}' has a DROP-guarded MCP endpoint, but this platform is not in ` +
-            'docker isolation: the app port is reachable directly, bypassing the guard.',
-          'ROUTER'
-        );
-      }
+      const mcpGuard = this.mcpGuardFor(appName, this.appConfigService?.getConfig(appName)?.mcp);
 
       // Reserved-hostname guard on the FINAL domain list, whatever produced
       // it. The custom-domain branch above already runs requested `domains`
@@ -9120,6 +9129,9 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
       // M5.1 deploy transaction: keep old version serving while the new build
       // runs. Only stop the old process after a successful build — on failure,
       // restore the `running` status so the old version stays live.
+      // On a worker, before anything is written or built (#448): the catch below
+      // leaves a running app serving.
+      await this.assertDeployableHere(appPath);
       await this.stateManager!.setAppStatus(appName, 'building');
 
       // Re-detect and rebuild the app
@@ -9286,6 +9298,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
         detection,
         buildResult.outputPath ?? undefined
       );
+      await this.applyMcp(appName, buildPath, port);
       await this.noteRuntimeLogStart(appName);
       const status = await this.startInstance(spec);
 
@@ -9616,7 +9629,23 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     let started = false;
     let persisted = false;
     const previousOutput = this.appConfigService?.getConfig(appName)?.outputDirectory;
+    // The MCP guard moves with the traffic, in the same Caddy load. The stored
+    // value is never weaker than what may be serving: a guard is stored before
+    // the switch, its removal only after it.
+    const previousMcp = this.appConfigService?.getConfig(appName)?.mcp;
+    let nextMcp: { mcp: AppConfig['mcp'] } | undefined; // set only when it changes
+    let storesFirst = false;
+    let guardMoves = false;
+    const guardPatch = (mcp: AppConfig['mcp']): [] | [{ mcpAuth: McpAuthConfig | undefined }] =>
+      guardMoves ? [{ mcpAuth: this.mcpGuardFor(appName, mcp) }] : [];
     try {
+      const read = await this.readMcp(targetPath);
+      if (read && this.appConfigService?.getConfig(appName) && !isDeepStrictEqual(previousMcp, read.mcp)) {
+        if (this.node.isWorker) this.appConfigService.assertWritable(appName, { mcp: read.mcp });
+        nextMcp = read;
+        storesFirst = mcpGuardPath(read.mcp) !== undefined;
+        guardMoves = mcpGuardPath(previousMcp) !== mcpGuardPath(read.mcp);
+      }
       spec = (await this.buildFreshStartSpec(appName, targetPath, detection, outputPath, newPort)).spec;
       spec.instance = newInstance;
       // A leftover of the idle slot (an earlier cutover that died) must go.
@@ -9639,13 +9668,14 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
       await this.appConfigService?.updateConfig(appName, {
         port: newPort,
         ...(outputPath ? { outputDirectory: outputPath } : {}),
+        ...(storesFirst ? { mcp: nextMcp!.mcp } : {}),
       });
       persisted = true;
 
       // Again: the writes above are awaits. Throwing here rolls the config back
       // below; traffic has not moved.
       this.gateBeforeSwap(appName, ctx);
-      const switched = await this.router?.setUpstream(appName, `localhost:${newPort}`);
+      const switched = await this.router?.setUpstream(appName, `localhost:${newPort}`, ...guardPatch(nextMcp?.mcp));
       if (switched?.outcome === 'rejected') {
         throw new CutoverError('Caddy rejected the config that switched traffic to the new version', false);
       }
@@ -9658,6 +9688,10 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
         await this.appConfigService
           ?.updateConfig(appName, { port: oldPort, outputDirectory: previousOutput })
           .catch(() => undefined);
+        // Its own write: a worker refuses to restore a guard, and that must not lose the port.
+        if (storesFirst) {
+          await this.appConfigService?.updateConfig(appName, { mcp: previousMcp }).catch(() => undefined);
+        }
       }
       if (started) await runtime.delete(newRef).catch(() => undefined);
       if (this.usedPorts.get(newPort) === appName) this.usedPorts.delete(newPort);
@@ -9670,6 +9704,11 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     // Traffic is on the new instance. Let in-flight requests to the old one
     // finish, then remove it.
     this.cutovers.delete(appName);
+    if (nextMcp && !storesFirst) {
+      await this.appConfigService
+        ?.updateConfig(appName, { mcp: nextMcp.mcp })
+        .catch((err) => this.logger.warn(`Could not store the mcp setting of ${appName}`, 'CUTOVER', err));
+    }
     await new Promise((resolve) => setTimeout(resolve, this.cutoverDrainMs()));
     // Not replaceLiveProcess: that is app-addressed and fails on survival; this
     // is slot-addressed and best-effort, traffic having already switched.
@@ -10097,6 +10136,8 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
       if (toolchainId && (await store.snapshotIsStale(appName, toolchainId))) {
         throw new StaleDependenciesError(appName);
       }
+      // And so would an `mcp` this node refuses (see assertMcpStorable).
+      await store.inSnapshot(appName, (tree) => this.assertMcpStorable(appName, tree));
 
       // Before restoreInto too: a failed pull refuses the rollback rather than
       // leaving the restored tree under the old, still-running instance (#423).
@@ -10170,6 +10211,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     }
     // Before either branch: the one that cannot cut over rotates the releases first.
     await this.assertDependenciesCurrent(appName, release.path);
+    await this.assertMcpStorable(appName, release.path);
     const meta = await this.releaseRollbackMeta(appName, release);
 
     const oldPort = await this.cutoverEligibility(appName, release.path);
@@ -10236,6 +10278,64 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     if (!this.detector || !this.runtime?.prepareStart) return;
     const detection = await this.detector.detect(appPath, { silent: true });
     await this.runtime.prepareStart(detection.type);
+  }
+
+  /**
+   * What the tree at `treePath` says about the app's MCP endpoint, as
+   * `AppConfig.mcp` holds it: from drop.yaml, else inferred from its manifests
+   * (Step 11). `mcp` is undefined for a tree with neither, which is how removing
+   * the block clears it. Null when drop.yaml cannot be parsed: a typo must not
+   * lift a guard.
+   */
+  private async readMcp(treePath: string): Promise<{ mcp: AppConfig['mcp'] } | null> {
+    const dropYaml = await parseDropYaml(treePath);
+    if (!dropYaml.success) return null;
+    const found = detectMcp(await readMcpInputs(treePath, dropYaml.config?.mcp));
+    return { mcp: found && { path: found.path, auth: found.auth, source: found.source } };
+  }
+
+  /** On a worker, refuses to deploy a tree whose `mcp` it does not support. */
+  private async assertDeployableHere(treePath: string): Promise<void> {
+    if (!this.node.isWorker) return;
+    const refused = workerDeployRefusal((await this.readMcp(treePath))?.mcp);
+    if (refused) throw refused;
+  }
+
+  /**
+   * For a restart, a rollback or a promotion: throws, before anything is taken
+   * down or recorded, when the store would refuse the tree's `mcp` (a worker).
+   */
+  private async assertMcpStorable(appName: string, treePath: string): Promise<void> {
+    if (!this.node.isWorker) return;
+    const read = await this.readMcp(treePath);
+    if (read) this.appConfigService?.assertWritable(appName, { mcp: read.mcp });
+  }
+
+  /**
+   * Store the `mcp` of the tree about to serve, and re-emit the app's routes when
+   * that changes their guard. Call it after the build and before the start. The
+   * old version is taken down before the guard changes, and the routes carry the
+   * new one before the new version can listen, so neither is ever reachable
+   * without the guard it asks for. A cutover does its own (see cutoverTo).
+   */
+  private async applyMcp(appName: string, treePath: string, port: number): Promise<void> {
+    const read = await this.readMcp(treePath);
+    const config = this.appConfigService?.getConfig(appName);
+    if (!this.appConfigService || !config || !read || isDeepStrictEqual(config.mcp, read.mcp)) return;
+    if (this.node.isWorker) this.appConfigService.assertWritable(appName, { mcp: read.mcp });
+    const reroute =
+      mcpGuardPath(config.mcp) !== mcpGuardPath(read.mcp) &&
+      (this.router?.getRoutes().some((r) => r.owner === appName) ?? false);
+    if (reroute) await this.replaceLiveProcess(appName);
+    await this.appConfigService.updateConfig(appName, { mcp: read.mcp });
+    if (!reroute) return;
+    await this.handleConfigureRoute(appName, port, { routeOnly: true });
+    // Route writes reload Caddy after a debounce: it must hold a new guard before
+    // the start. A guard it rejects stops the start.
+    const loaded = await this.router!.reloadNow();
+    if (loaded === 'rejected' && mcpGuardPath(read.mcp) !== undefined) {
+      throw new Error(`Caddy rejected the config that guards the MCP endpoint of ${appName}`);
+    }
   }
 
   /**
@@ -10688,6 +10788,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
 
     // Before the delete below: a refused restart leaves a running app running.
     await this.assertDependenciesCurrent(appName, appPath);
+    await this.assertMcpStorable(appName, appPath);
 
     // Fetch what the new start needs (Docker: its runtime image) while the old
     // version still serves, as buildAndSwap does: the delete below is what
@@ -10714,6 +10815,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
       await this.replaceLiveProcess(appName);
 
       const { spec, port } = await this.buildFreshStartSpec(appName, appPath, detection);
+      await this.applyMcp(appName, appPath, port);
       // Also here, even though a plain restart opens no deploy episode and
       // the store will discard it — so that a start site is never the one
       // that was forgotten if restarts later become addressable.
@@ -12631,6 +12733,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
       ? pending.releasePath
       : this.servingPathOf(appName, config, this.stateManager?.getApp(appName));
     await this.assertDependenciesCurrent(appName, heldPath);
+    await this.assertMcpStorable(appName, heldPath);
     // Also before the hold is cleared: a failed pull keeps the build held, rather
     // than discarding it while the old version still serves (#423).
     await this.prepareStartAt(heldPath);

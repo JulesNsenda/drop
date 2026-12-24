@@ -281,25 +281,38 @@ export class RouterService {
    * For a traffic cutover (#298): the caller must know the switch has taken
    * effect before it stops the instance traffic used to go to, and a 500 ms
    * debounce that swallows its outcome cannot tell it that. Only the upstream
-   * changes; every other field of each route is kept as it was.
+   * changes, and the MCP guard when `patch` names it (`mcpAuth: undefined` removes
+   * it), so that both reach Caddy in one load; every other field of each route is
+   * kept as it was.
    *
    * Resolves `{ routes: 0 }` with outcome `disabled` when the owner has no
-   * routes (nothing to switch).
+   * routes (nothing to switch). A `rejected` outcome leaves the routes as they
+   * were, so the next reload does not publish the refused change.
    */
   async setUpstream(
     owner: string,
-    upstream: string
+    upstream: string,
+    patch?: Pick<RouteConfig, 'mcpAuth'>
   ): Promise<{ routes: number; outcome: CaddyReloadOutcome }> {
-    let count = 0;
-    for (const [key, route] of this.routes.entries()) {
-      if (route.owner !== owner) continue;
-      this.routes.set(key, { ...route, upstream, updatedAt: new Date() });
-      count++;
-    }
+    const previous = [...this.routes.entries()].filter(([, route]) => route.owner === owner);
+    const count = previous.length;
     if (count === 0) return { routes: 0, outcome: 'disabled' };
+    const switched = previous.map(([key, route]) => {
+      const next = { ...route, ...patch, upstream, updatedAt: new Date() };
+      this.routes.set(key, next);
+      return { key, route, next };
+    });
 
     await this.regenerateConfig();
     const outcome = await this.reloadNow();
+    if (outcome === 'rejected') {
+      // Only what is still as set here: a route removed or rewritten while Caddy
+      // was answering (a suspension, a delete) stays that way.
+      for (const { key, route, next } of switched) {
+        if (this.routes.get(key) === next) this.routes.set(key, route);
+      }
+      await this.regenerateConfig();
+    }
     eventBus.publish('route:updated' as never, {
       appName: owner,
       action: 'update',

@@ -29,6 +29,7 @@ import {
 } from '../platform-ops';
 import { getSuspensionStore } from '../../managers/suspension';
 import { refusalForApp } from '../../core/suspension-policy';
+import { NotSupportedOnWorkerError } from '../../core/worker-state';
 import { getSecretManager } from '../../managers/secret';
 import { getDeployTracker } from '../../managers/deploy-tracker';
 import { migrateAppRuntime } from '../../managers/runtime/runtime-migrator';
@@ -1179,6 +1180,7 @@ apps.post('/:name/start', async c => {
         409
       );
     }
+    if (err instanceof NotSupportedOnWorkerError) throw err;
     const message = err instanceof Error ? err.message : 'Failed to start';
     return c.json(error(ErrorCodes.INTERNAL_ERROR, message), 500);
   }
@@ -1282,6 +1284,7 @@ apps.post('/:name/promote', async c => {
         409
       );
     }
+    if (err instanceof NotSupportedOnWorkerError) throw err;
     const message = err instanceof Error ? err.message : 'Promote failed';
     if (message.includes('awaiting promotion')) {
       return c.json(error(ErrorCodes.BAD_REQUEST, message), 400);
@@ -1328,6 +1331,7 @@ apps.post('/:name/restart', async c => {
         409
       );
     }
+    if (err instanceof NotSupportedOnWorkerError) throw err;
     const message = err instanceof Error ? err.message : 'Failed to restart';
     return c.json(error(ErrorCodes.INTERNAL_ERROR, message), 500);
   }
@@ -1494,6 +1498,7 @@ apps.post('/:name/rollback', async c => {
     if (err instanceof AppNeedsConfigError) {
       return c.json(error(ErrorCodes.CONFLICT, needsConfigDetail(err, name)), 409);
     }
+    if (err instanceof NotSupportedOnWorkerError) throw err;
     const message = err instanceof Error ? err.message : 'Failed to roll back';
     return c.json(error(ErrorCodes.INTERNAL_ERROR, message), 500);
   }
@@ -1797,6 +1802,12 @@ apps.put('/:name/access', async c => {
     return c.json(error(ErrorCodes.CONFLICT, `Application '${name}' has an operation in progress`), 409);
   }
 
+  // On a worker a widening PUT says so, whatever the gate check below would say.
+  const asked = ((await c.req.json().catch(() => null)) as { allow?: unknown } | null)?.allow;
+  if (Array.isArray(asked)) {
+    getAppConfigService().assertWritable(name, { access: { mode: 'drop-users', allow: asked } });
+  }
+
   // The enforceability refusal comes BEFORE allow-list validation. Reversed,
   // an auth-disabled box answers "Unknown user id(s)" — `getUserById` returns
   // null for everything when there are no credentials — and the operator is
@@ -2054,6 +2065,8 @@ apps.put('/:name/capabilities', async c => {
   // A hand-edited value that is not a list is not one the new scopes can be compared with.
   const held = Array.isArray(stored) ? stored : null;
   if (suspended && scopes.some(s => !held?.includes(s))) return appSuspendedResponse(c, suspended);
+  // Before the key is revoked below: a grant the store would refuse (a worker) changes nothing.
+  getAppConfigService().assertWritable(name, { grantedApiScopes: scopes });
 
   // The key the app was last started with carries the old, wider scopes, and a restart may
   // be refused or fail: a narrowing revokes it before anything else can. So does clearing,
@@ -2136,6 +2149,7 @@ apps.put('/:name/capabilities', async c => {
           409
         );
       }
+      if (err instanceof NotSupportedOnWorkerError) throw err;
       const message = err instanceof Error ? err.message : 'Failed to restart';
       return c.json(error(ErrorCodes.INTERNAL_ERROR, message), 500);
     }

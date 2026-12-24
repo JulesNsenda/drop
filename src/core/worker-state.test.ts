@@ -5,7 +5,14 @@
  * how a config file is loaded, or set aside, in `app-config.test.ts`.
  */
 import { ORDINARY_APPS, appConfig } from './__testutils__/app-configs';
-import { WORKER_UNSUPPORTED, workerStateViolations, type WorkerUnsupportedFeature } from './worker-state';
+import {
+  NotSupportedOnWorkerError,
+  WORKER_UNSUPPORTED,
+  workerDeployRefusal,
+  workerStateViolations,
+  workerWriteRefusal,
+  type WorkerUnsupportedFeature,
+} from './worker-state';
 
 const ACCESS = { mode: 'drop-users', allow: [] };
 const DROP_MCP = { path: '/mcp', auth: 'drop', source: 'declared' };
@@ -65,11 +72,12 @@ describe('WORKER_UNSUPPORTED', () => {
   });
 
   it('says what is unsupported without naming an app or a remedy, so a refused write can say it too', () => {
-    for (const { what, remedy } of WORKER_UNSUPPORTED) {
+    for (const { id, what, remedy } of WORKER_UNSUPPORTED) {
       expect(what).toMatch(/not supported on a worker\.$/);
       expect(what).not.toContain('shop');
       expect(what).not.toMatch(/\/api\/|data\/|DELETE|PUT/);
-      expect(remedy('shop')).toContain('/shop');
+      // The mcp remedy is a change to drop.yaml, so it has no app to name.
+      if (id !== 'mcp-auth-drop') expect(remedy('shop')).toContain('/shop');
     }
   });
 
@@ -77,12 +85,61 @@ describe('WORKER_UNSUPPORTED', () => {
     expect(feature('api-scopes').remedy('shop')).toMatch(/which restarts the app/);
   });
 
-  it('offers deleting the app before stopping DROP for mcp, and says what each costs', () => {
-    const remedy = feature('mcp-auth-drop').remedy('shop');
-    expect(remedy).toMatch(/^Either delete the app \(DELETE \/api\/v1\/apps\/shop: its secrets and data are lost\)/);
-    expect(remedy).not.toMatch(/keepData/);
-    expect(remedy.indexOf('delete the app')).toBeLessThan(remedy.indexOf('stop DROP'));
-    expect(remedy).toMatch(/stop DROP \(this takes every app offline\)/);
+  it('clears mcp with a redeploy, and says what that leaves open', () => {
+    expect(feature('mcp-auth-drop').remedy('shop')).toBe(
+      'Set mcp.auth: none in drop.yaml and redeploy. With auth: none the endpoint is open unless the app ' +
+        'checks callers.'
+    );
+  });
+});
+
+describe('widening', () => {
+  const rule = (allow: string[], guests?: string[]) => ({ mode: 'drop-users', allow, ...(guests ? { guests } : {}) });
+  const NONE_MCP = { ...DROP_MCP, auth: 'none' };
+
+  it.each<[WorkerUnsupportedFeature['id'], string, unknown, unknown, boolean]>([
+    ['access', 'setting a rule', undefined, rule([]), true],
+    ['access', 'one more account', rule(['a']), rule(['a', 'b']), true],
+    ['access', 'one more guest', rule(['a']), rule(['a'], ['guest:1']), true],
+    ['access', 'a swap', rule(['a']), rule(['b']), true],
+    ['access', 'the same rule', rule(['a'], ['guest:1']), rule(['a'], ['guest:1']), false],
+    ['access', 'one fewer', rule(['a', 'b'], ['guest:1']), rule(['a']), false],
+    ['access', 'clearing', rule(['a']), undefined, false],
+    ['access', 'admitting over a value that is not a rule', true, rule(['a']), true],
+    ['api-scopes', 'a first scope', undefined, ['users:create'], true],
+    ['api-scopes', 'a swap', ['x'], ['y'], true],
+    ['api-scopes', 'the same', ['x'], ['x'], false],
+    ['api-scopes', 'one fewer', ['x', 'y'], ['x'], false],
+    ['api-scopes', 'none', ['x'], [], false],
+    ['api-scopes', 'clearing', ['x'], undefined, false],
+    ['api-scopes', 'over a value that is not a list', 'x', ['x'], true],
+    ['api-scopes', 'writing a value that is not a list', [], 'x', true],
+    ['mcp-auth-drop', 'turning auth on', NONE_MCP, DROP_MCP, true],
+    ['mcp-auth-drop', 'a new guarded block', undefined, DROP_MCP, true],
+    ['mcp-auth-drop', 'moving a guarded path', DROP_MCP, { ...DROP_MCP, path: '/x' }, false],
+    ['mcp-auth-drop', 'turning auth off', DROP_MCP, NONE_MCP, false],
+    ['mcp-auth-drop', 'clearing', DROP_MCP, undefined, false],
+  ])('%s: %s', (id, _label, before, after, expected) => {
+    expect(feature(id).widens(before, after)).toBe(expected);
+  });
+
+  it('refuses a write by the feature it widens, and looks at no field the write carries over', () => {
+    const before = appConfig('shop', { grantedApiScopes: 'users:create' as never, access: ACCESS as never });
+
+    expect(workerWriteRefusal(before, { ...before, port: 3000 })).toBeUndefined();
+    expect(workerWriteRefusal(before, { ...before, mcp: DROP_MCP as never })).toMatchObject({
+      code: 'NOT_SUPPORTED_ON_WORKER',
+      feature: 'mcp-auth-drop',
+      message: feature('mcp-auth-drop').what,
+    });
+    expect(workerWriteRefusal(undefined, appConfig('new'))).toBeUndefined();
+    expect(workerWriteRefusal(undefined, before)).toBeInstanceOf(NotSupportedOnWorkerError);
+  });
+
+  it('refuses a deploy for a guarded mcp, whatever is stored', () => {
+    expect(workerDeployRefusal(DROP_MCP as never)).toMatchObject({ feature: 'mcp-auth-drop' });
+    expect(workerDeployRefusal(NONE_MCP as never)).toBeUndefined();
+    expect(workerDeployRefusal(undefined)).toBeUndefined();
   });
 });
 
@@ -102,7 +159,7 @@ describe('workerStateViolations', () => {
     );
     expect(lines[0]).toMatch(/DELETE \/api\/v1\/apps\/shop\/access/);
     expect(lines[1]).toMatch(/PUT \/api\/v1\/apps\/shop\/capabilities and \{"scopes":\[\]\}/);
-    expect(lines[2]).toMatch(/data\/appconf\/webapps\/shop\.yaml/);
+    expect(lines[2]).toMatch(/Set mcp\.auth: none in drop\.yaml and redeploy\./);
   });
 
   it('gives one line per app and feature, by app and then by feature, whatever order it is given them in', () => {

@@ -4,13 +4,14 @@
  * Hono-based REST API server for DROP platform.
  */
 
-import { Hono } from 'hono';
+import { Hono, type MiddlewareHandler } from 'hono';
 import { cors } from 'hono/cors';
 import { logger } from 'hono/logger';
 import { serve } from '@hono/node-server';
 import * as path from 'path';
 import type { AddressInfo, Socket } from 'net';
 import { DEFAULT_API_HOSTS } from '../core/startup-constraints';
+import { NotSupportedOnWorkerError } from '../core/worker-state';
 import { isLoopbackHost } from '../utils/ip-address';
 import { PrivateListener, type PrivateListenerOptions, type PrivateListenerStatus } from './private-listener';
 import { createPrivateFetch, RefusalLog, type ListenerLog } from './private-surface';
@@ -683,6 +684,18 @@ export class ApiServer {
       v1.use('/admin/*', authMiddleware('admin'));
     }
 
+    // A worker takes no new share or guest invite (#448): refused before a quota
+    // is charged, a guest created or a mail sent. Revoking and disabling stay open.
+    if (this.listenConfig.role === 'worker') {
+      const noSharing: MiddlewareHandler = async (c, next) => {
+        if (c.req.method === 'POST') throw new NotSupportedOnWorkerError('access');
+        await next();
+      };
+      v1.use('/apps/:name/share', noSharing);
+      v1.use('/apps/:name/share/:userId', noSharing);
+      v1.use('/apps/:name/share/guests/:guestId', noSharing);
+    }
+
     // Mount all routes (auth middleware applied above when enabled)
     v1.route('/apps', appsRoutes);
     v1.route('/usage', usageRoutes);
@@ -905,6 +918,11 @@ export class ApiServer {
           error(err.code, err.message),
           err.statusCode as 400 | 401 | 403 | 404 | 409 | 500
         );
+      }
+
+      // Thrown by the config store and the platform, so not an HttpError.
+      if (err instanceof NotSupportedOnWorkerError) {
+        return c.json(error(err.code, err.message, { feature: err.feature }), 409);
       }
 
       // Unexpected error: the real message/stack is logged above. Return a
