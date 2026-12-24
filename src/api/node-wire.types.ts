@@ -12,8 +12,12 @@
  */
 export type NodePrivateListenerState = 'n/a' | 'closed' | 'binding' | 'partial' | 'open';
 
-/** The restricted doors whose refusals are counted. */
-export type NodeDoor = 'private';
+/**
+ * The restricted doors whose refusals are counted. `private`: the private
+ * listener. `loopback`: a worker's loopback listeners, for the requests a proxy
+ * (Caddy) forwarded to them.
+ */
+export type NodeDoor = 'private' | 'loopback';
 
 /** What one door has turned away since boot. */
 export interface NodeDoorRefusals {

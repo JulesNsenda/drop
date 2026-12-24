@@ -496,7 +496,7 @@ describe('ApiServer private listener', () => {
 
       expect(await reachable(privateHost, port)).toBe(false);
       expect(await reachable(privateHost, port)).toBe(false);
-      expect(server!.getRefusalCounts()).toEqual({ private: { requests: 0, connections: 2 } });
+      expect(server!.getRefusalCounts()).toEqual({ private: { requests: 0, connections: 2 }, loopback: { requests: 0, connections: 0 } });
       // Logged once, not once per connection.
       expect(logs.filter(([, m]) => /dropped a connection/.test(m))).toHaveLength(1);
 
@@ -504,7 +504,7 @@ describe('ApiServer private listener', () => {
       await server!.reevaluate();
       const response = await fetch(urlOf(privateHost, port, '/api/v1/apps'));
       expect(response.status).toBe(404);
-      expect(server!.getRefusalCounts()).toEqual({ private: { requests: 1, connections: 2 } });
+      expect(server!.getRefusalCounts()).toEqual({ private: { requests: 1, connections: 2 }, loopback: { requests: 0, connections: 0 } });
       expect(logs.filter(([level, m]) => level === 'warn' && /refused GET "\/api\/v1\/apps"/.test(m))).toHaveLength(1);
     });
 
