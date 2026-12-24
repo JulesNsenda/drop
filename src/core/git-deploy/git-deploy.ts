@@ -31,7 +31,7 @@ import { writeJsonAtomic } from '../../utils/atomic-write';
 import { logActivityFor } from '../../managers/activity';
 import { getDeployTracker } from '../../managers/deploy-tracker';
 import { getPlatformOps, AppInProgressError, AppSuspendedError } from '../../api/platform-ops';
-import { refusalForApp, preSwapEpisodeCode } from '../suspension-policy';
+import { refusalForApp, preSwapEpisodeCode, holdsApp, hasUnreadableConfig } from '../suspension-policy';
 import { getStateManager } from '../../managers/app/state-manager';
 import type { AppState } from '../../managers/app/state-manager';
 import { isAdminPrincipalId, getUserById } from '../../api/middleware/auth';
@@ -382,11 +382,12 @@ export class GitDeployService {
       await this.persistPending();
       // Queued before the suspension: dropped, before any pull. Not a failed
       // deploy (no episode, no breaker): the refusal is the administrator's.
-      // Only a real record drops it; a store that cannot answer keeps it queued,
-      // because the push was never refused by anyone.
+      // Only one about the app drops it (a record, or a config that could not be
+      // loaded); a store that cannot answer keeps it queued, because the push
+      // was never refused by anyone.
       const refusal = refusalForApp(appName);
-      if (refusal?.reason === 'record') {
-        logger.info(`Dropped the queued redeploy of ${appName}: app is suspended`, 'GIT-DEPLOY');
+      if (holdsApp(refusal?.reason)) {
+        logger.info(`Dropped the queued redeploy of ${appName}: app is held (${refusal?.reason})`, 'GIT-DEPLOY');
         continue;
       }
       try {
@@ -396,7 +397,7 @@ export class GitDeployService {
         await this.redeploy(appName, actor, null);
         logger.info(`Ran the queued redeploy of ${appName}`, 'GIT-DEPLOY');
       } catch (err) {
-        if (err instanceof AppInProgressError || (err instanceof AppSuspendedError && err.reason !== 'record')) {
+        if (err instanceof AppInProgressError || (err instanceof AppSuspendedError && !holdsApp(err.reason))) {
           // Still busy, or the suspension store cannot answer yet: keep it, unless a newer request arrived meanwhile.
           this.pending.set(appName, { ...actor, ...this.pending.get(appName) });
         } else {
@@ -541,6 +542,13 @@ export class GitDeployService {
       })
     ) {
       throw new Error(`Application '${appName}' already exists`);
+    }
+
+    // A new name too: a config that could not be loaded stands for whoever had it.
+    // Not the whole verdict: the CLI's own process loads no suspension store, which
+    // would refuse it every name.
+    if (hasUnreadableConfig(appName)) {
+      throw new AppSuspendedError(appName, 'config-unreadable');
     }
 
     // Re-checked and claimed back to back, with NO await between them: nothing

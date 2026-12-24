@@ -10,8 +10,9 @@
  * test pins that, and pins who may import the store at all.
  *
  * Rules, in order (the first that applies answers):
- *  1. the app's OWN record, or the store's own state (`store-unreadable` and
- *     `not-loaded` refuse every app);
+ *  1. the app's OWN record; then `config-unreadable`, when a config file that
+ *     could not be loaded names it (the name compared ignoring case); then the
+ *     store's own state (`store-unreadable` and `not-loaded` refuse every app);
  *  2. its CONTAINER's record: the container is the app named by the config
  *     `groupContainer` stamp, or any state app marked `isGroupContainer` whose
  *     group equals the app's group. A stamp counts while its container is
@@ -32,7 +33,12 @@
  * a child that matches a trusted container exactly belongs to it alone.
  *
  * `via` names the other app whose record is the cause. Only a `record` reason
- * ever has one.
+ * ever has one (an expansion also names the app behind a `config-unreadable`).
+ *
+ * A `config-unreadable` app is held like a recorded one (`holdsApp`): its
+ * instances are taken down, its route withheld, its host kept from others. It
+ * holds that app only, not its group or a container's children: their own
+ * configs, and so their own rules, are sound.
  *
  * The state and config services default to the platform singletons (a missing
  * one answers from the app's own record alone) and are overridden only in tests.
@@ -40,6 +46,7 @@
 
 import { getSuspensionStore } from '../managers/suspension';
 import type { SuspensionStore, SuspensionRefusal } from '../managers/suspension';
+import type { AppSuspendedReason } from '../api/platform-ops';
 import { getStateManager } from '../managers/app/state-manager';
 import type { AppStateManager } from '../managers/app/state-manager';
 import { getAppConfigServiceOrNull } from '../managers/app/app-config';
@@ -49,8 +56,17 @@ import { isPlatformServiceName } from '../managers/runtime/platform-containers';
 
 /** Why an app is refused: the reason, and the OTHER app whose record it is, if any. */
 export interface SuspensionVerdict {
-  reason: SuspensionRefusal;
+  reason: AppSuspendedReason;
   via?: string;
+}
+
+/**
+ * Whether the refusal is about THIS app, which is then taken down and not served,
+ * rather than about the suspension store being unable to answer (which only
+ * refuses starts).
+ */
+export function holdsApp(reason: AppSuspendedReason | undefined): boolean {
+  return reason === 'record' || reason === 'config-unreadable';
 }
 
 /**
@@ -59,7 +75,7 @@ export interface SuspensionVerdict {
  * `stopped` is the user-stop cause the closer is shaped for.
  */
 export type StartRefusalCause =
-  | { kind: 'suspended'; reason: SuspensionRefusal; via?: string }
+  | { kind: 'suspended'; reason: AppSuspendedReason; via?: string }
   | { kind: 'stopped'; error?: string };
 
 /**
@@ -117,14 +133,14 @@ export function refusalEpisodeCode(
 }
 
 /** The code for a refusal that came BEFORE the old version was touched, with nobody having looked at the runtime. */
-export function preSwapEpisodeCode(reason: SuspensionRefusal): 'DEPLOY_STOPPED' | 'DEPLOY_REFUSED' {
+export function preSwapEpisodeCode(reason: AppSuspendedReason): 'DEPLOY_STOPPED' | 'DEPLOY_REFUSED' {
   return refusalEpisodeCode({ kind: 'suspended', reason }, { replaced: false, live: null });
 }
 
 export interface SuspensionPolicyDeps {
   store: Pick<SuspensionStore, 'refusalFor' | 'list' | 'availability'>;
   state: Pick<AppStateManager, 'getApp' | 'getAllApps'> | null;
-  configs: Pick<AppConfigService, 'getConfig' | 'getAllConfigs' | 'getDomainOwners'> | null;
+  configs: Pick<AppConfigService, 'getConfig' | 'getAllConfigs' | 'getDomainOwners' | 'getUnreadableApps'> | null;
 }
 
 function defaultDeps(): SuspensionPolicyDeps {
@@ -279,6 +295,20 @@ function membersOf(container: string, use: Use, deps: SuspensionPolicyDeps): str
   return allNames(deps).filter((name) => name !== container && containersOf(name, use, deps).includes(container));
 }
 
+/** The apps whose config could not be loaded, spelled as their files spell them. */
+function unreadableApps(deps: SuspensionPolicyDeps): string[] {
+  return deps.configs?.getUnreadableApps() ?? [];
+}
+
+/**
+ * Whether a config file that could not be loaded names this app. `refusalForApp`
+ * answers `config-unreadable` from it, but a suspension record answers first
+ * there, and onboarding must not write a config for such an app either way.
+ */
+export function hasUnreadableConfig(name: string, deps: SuspensionPolicyDeps = defaultDeps()): boolean {
+  return unreadableApps(deps).some((app) => sameNameIgnoringCase(app, name));
+}
+
 /**
  * Why a start or build of the app must be refused, or null. Synchronous (the
  * store, state and config services all answer from memory), so it can sit
@@ -286,6 +316,9 @@ function membersOf(container: string, use: Use, deps: SuspensionPolicyDeps): str
  */
 export function refusalForApp(name: string, deps: SuspensionPolicyDeps = defaultDeps()): SuspensionVerdict | null {
   const own = deps.store.refusalFor(name);
+  if (own === 'record') return { reason: own };
+  // Ahead of the store's own state: that only refuses starts, this also keeps the app unserved.
+  if (hasUnreadableConfig(name, deps)) return { reason: 'config-unreadable' };
   if (own) return { reason: own };
   // A loaded, readable store with no records refuses nothing: skip the group scans.
   if (deps.store.list().length === 0) return null;
@@ -317,13 +350,16 @@ function knowsApp(name: string, deps: SuspensionPolicyDeps): boolean {
  * Every (name, record) pair a suspension makes true: each record's own name, and
  * each of its `childrenOf` (the exact attribution), under the record that holds
  * it. DROP's own service name is filtered here, once. A legacy record's key is
- * its exact name. Empty while the store is unreadable (its list is).
+ * its exact name. An app whose config could not be loaded is held the same way,
+ * under its own name alone. While the store is unreadable (its list is empty)
+ * only those are left.
  */
 function* recordedPairs(deps: SuspensionPolicyDeps): Generator<[name: string, record: string]> {
   for (const { name: record } of deps.store.list()) {
     if (!isPlatformServiceName(record)) yield [record, record];
     for (const child of childrenOf(record, deps)) if (!isPlatformServiceName(child)) yield [child, record];
   }
+  for (const name of unreadableApps(deps)) if (!isPlatformServiceName(name)) yield [name, name];
 }
 
 /** Whether the store can answer for ANY app. While it cannot, `list()` is empty: nothing is enforced for serving. */
@@ -384,11 +420,13 @@ export function suspendedOrphans(runtimeNames: Iterable<string>, deps: Suspensio
 
 /**
  * Whether `name` is STILL such an orphan (the orphan step asks on the line before
- * it deletes): its own record exists and nothing of the platform knows it. An
- * orphan has no state or config, so it can only be held by its own record.
+ * it deletes): its own record exists (or its config could not be loaded) and
+ * nothing of the platform knows it. An orphan has no state or config, so it can
+ * only be held by its own name.
  */
 export function isSuspendedOrphan(name: string, deps: SuspensionPolicyDeps = defaultDeps()): boolean {
-  return !isPlatformServiceName(name) && !knowsApp(name, deps) && deps.store.list().some((r) => r.name === name);
+  if (isPlatformServiceName(name) || knowsApp(name, deps)) return false;
+  return deps.store.list().some((r) => r.name === name) || unreadableApps(deps).includes(name);
 }
 
 /**
@@ -407,8 +445,8 @@ export function settleSetFor(name: string, deps: SuspensionPolicyDeps = defaultD
  * made. Asked by GROUP because a folder-dropped container is not in state, so
  * the container-keyed rules cannot see it.
  *  - `verdict`: a record held by a member of the group (a renamed service must
- *    not escape it), or a record that IS the group's name (the children would
- *    be served on that app's host);
+ *    not escape it), or a record, or an app whose config could not be loaded,
+ *    that IS the group's name (the children would be served on that app's host);
  *  - `hasMembers`: whether the group exists. With none, a verdict or a
  *    `hostOwner` is a naming conflict for a group that does not exist, not a
  *    suspension of the owner's own group;
@@ -431,8 +469,14 @@ export function refusalForExpansion(
       return { verdict: { reason: 'record', via: member }, hasMembers };
     }
   }
-  const named = deps.store.list().find((r) => sameNameIgnoringCase(r.name, group) && !sameNameIgnoringCase(r.name, repoName));
-  const verdict: SuspensionVerdict | null = named ? { reason: 'record', via: named.name } : null;
+  const isTheGroups = (n: string): boolean => sameNameIgnoringCase(n, group) && !sameNameIgnoringCase(n, repoName);
+  const recorded = deps.store.list().find((r) => isTheGroups(r.name))?.name;
+  const unloaded = unreadableApps(deps).find(isTheGroups);
+  const verdict: SuspensionVerdict | null = recorded
+    ? { reason: 'record', via: recorded }
+    : unloaded
+      ? { reason: 'config-unreadable', via: unloaded }
+      : null;
   let hostOwner: string | undefined;
   if (host && !hasMembers) {
     // The OWNER map only, not the group claims: a case-variant of an existing group
@@ -463,7 +507,9 @@ export class HostClaims extends Map<string, Set<string>> {
  *    tenant's `domains:` could otherwise take it). Each config's group counts,
  *    so it stays claimed after the members' state entries are gone;
  *  - `<recordName>.<suffix>` belongs to the record: it outlives the app, and a
- *    deleted app's name reads as free.
+ *    deleted app's name reads as free. An app whose config could not be loaded
+ *    keeps `<name>.<suffix>` the same way (no config lists it any more), unless
+ *    that is a group's host, which stays the group's;
  * Record claims come from `store.list()`, which is empty while the store is
  * unreadable: a corrupt store claims nothing and so withdraws no route.
  */
@@ -493,6 +539,10 @@ export function hostClaims(
     }
   }
   for (const record of deps.store.list()) put(recordHolders, record.name, record.name);
+  for (const name of unreadableApps(deps)) {
+    // Never over a group's host: a damaged container's services are other apps.
+    if (!groupHolders.has(`${name}.${domainSuffix}`.toLowerCase())) put(recordHolders, name, name);
+  }
 
   // The per-app owner map (persisted hostnames, `domains:`, verified custom domains,
   // default hostnames) folded in, so there is ONE map. FIRST HOLDER WINS for a

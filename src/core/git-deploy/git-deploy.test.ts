@@ -27,6 +27,7 @@ import { getSuspensionStore, resetSuspensionStore } from '../../managers/suspens
 import type { PlatformOps } from '../../api/platform-ops';
 import { makePlatformOpsStub } from '../../api/__testutils__/platform-ops';
 import * as activity from '../../managers/activity';
+import * as appConfigModule from '../../managers/app/app-config';
 import { getDeployTracker, resetDeployTracker } from '../../managers/deploy-tracker';
 // AppUpdatePayload isn't re-exported by ../event-bus (index.ts) - see the same
 // note in managers/deploy-tracker/deploy-tracker.ts.
@@ -2077,6 +2078,64 @@ describe('GitDeployService', () => {
       service.queueRedeploy(appName, { automation: 'webhook' });
 
       expect((service as unknown as { pending: Map<string, unknown> }).pending.size).toBe(0);
+    });
+
+    it.each([['found at the replay'], ['found by the redeploy itself']])(
+      'a queued push for an app whose config could not be loaded is dropped, not retried (%s)',
+      async (found) => {
+        const appName = 'unloaded-replay';
+        await service.deploy({ repoUrl: `https://github.com/user/${appName}`, branch: 'main' });
+        service.queueRedeploy(appName, { automation: 'webhook' });
+        if (found === 'found at the replay') {
+          jest.spyOn(appConfigModule, 'getAppConfigServiceOrNull').mockReturnValue({
+            getUnreadableApps: () => [appName],
+            getConfig: () => undefined,
+            getAllConfigs: () => [],
+          } as never);
+        } else {
+          jest.spyOn(service, 'redeploy').mockRejectedValue(new AppSuspendedError(appName, 'config-unreadable'));
+        }
+        (execFile as unknown as jest.Mock).mockClear();
+        const recorded = jest.spyOn(activity, 'logActivityFor').mockResolvedValue();
+
+        await (service as unknown as { flushPending(): Promise<void> }).flushPending();
+
+        expect(gitCalls('clone')).toHaveLength(0);
+        expect((service as unknown as { pending: Map<string, unknown> }).pending.size).toBe(0);
+        // Dropped before the redeploy was tried: nothing is recorded as a failed deploy.
+        if (found === 'found at the replay') expect(recorded).not.toHaveBeenCalled();
+      }
+    );
+
+    const unloadable = (appName: string): void => {
+      jest.spyOn(appConfigModule, 'getAppConfigServiceOrNull').mockReturnValue({
+        getUnreadableApps: () => [appName],
+        getConfig: () => undefined,
+        getAllConfigs: () => [],
+      } as never);
+    };
+
+    it('a first deploy onto a name whose config could not be loaded is refused before any clone', async () => {
+      unloadable('unloaded-new');
+      (execFile as unknown as jest.Mock).mockClear();
+
+      await expect(
+        service.deploy({ repoUrl: 'https://github.com/user/unloaded-new', branch: 'main' })
+      ).rejects.toMatchObject({ code: 'APP_SUSPENDED', reason: 'config-unreadable' });
+
+      expect(gitCalls('clone')).toHaveLength(0);
+      await expect(fs.access(appDir('unloaded-new'))).rejects.toThrow();
+      expect(reservedNow.size).toBe(0);
+    });
+
+    it('a push does not match an app whose config could not be loaded', async () => {
+      const appName = 'unloaded-hook';
+      await service.deploy({ repoUrl: `https://github.com/user/${appName}`, branch: 'main', autoRedeploy: true });
+      expect(service.findAppsForWebhook(`https://github.com/user/${appName}`, 'main')).toEqual([appName]);
+
+      unloadable(appName);
+
+      expect(service.findAppsForWebhook(`https://github.com/user/${appName}`, 'main')).toEqual([]);
     });
 
     it('the replay drops a push queued BEFORE the suspension: no pull, and not recorded as a failed deploy', async () => {

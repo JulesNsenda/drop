@@ -71,11 +71,13 @@ export interface App {
 
 /**
  * Why an app cannot be started. `record` is a suspension (`at` for everyone,
- * `by` and `reason` for admins only); the other two kinds, shown to admins only,
- * mean the platform's suspension store cannot answer and every app is refused.
+ * `by` and `reason` for admins only); `config-unreadable` means the app's saved
+ * settings could not be loaded; the last two, shown to admins only, mean the
+ * platform's suspension store cannot answer and every app is refused.
  */
 export type AppSuspensionDto =
   | { kind: 'record'; at?: string; by?: string; reason?: string }
+  | { kind: 'config-unreadable' }
   | { kind: 'store-unreadable' }
   | { kind: 'not-loaded' };
 

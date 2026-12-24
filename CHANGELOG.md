@@ -27,6 +27,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **An app whose config file cannot be loaded is no longer served without its rules** (#448).
+  A damaged `data/appconf/webapps/<app>.yaml` was set aside at start and the app was then
+  onboarded again with a fresh config, so an access rule it had was gone. Such an app is now
+  not deployed, started or routed until an operator, with DROP stopped, repairs the file and
+  gives it back its name `<app>.yaml`, or removes it (the app then starts with a fresh
+  config). Whatever was still running of it is stopped. It reads as `errored`, and deploying,
+  starting or restarting it is refused, saying its saved settings could not be loaded
+  (`APP_SUSPENDED` in the API); `drop deploy --git` still clones into a free folder, which
+  the platform then does not deploy.
+  Unsuspending does not lift this, and deleting the app removes the set-aside file. Other
+  apps are not affected, including the rest of its monorepo group. A file already set aside
+  and left beside a newer `<app>.yaml` holds the app too: check it and remove it.
+
 ## [1.8.4] - 2026-12-18
 
 ### Fixed
