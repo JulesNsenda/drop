@@ -459,7 +459,7 @@ describe('ApiServer private listener', () => {
         });
 
         expect(await raw(port, 'GET /api/v1/admin/node#x HTTP/1.1')).toEqual(plain);
-        expect(server!.getRefusalCounts()).toEqual({ private: { requests: 0, connections: 0 } });
+        expect(server!.getRefusalCounts()).toEqual({ private: { requests: 0, connections: 0 }, loopback: { requests: 0, connections: 0 } });
       });
 
       itNet('a plain /api/v1/health still answers 200 on a raw socket', async () => {

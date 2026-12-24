@@ -90,8 +90,16 @@ The apps on it:
 | DROP API scopes (an app that calls DROP's own API) | `PUT /api/v1/apps/<app>/capabilities` with `{"scopes":[]}`. This restarts the app. |
 | `mcp.auth: drop` in `drop.yaml` | Follow the remedy in the violation text. With `auth: none` the endpoint is open unless the app checks its callers. |
 
-An app that already uses one of these keeps running. It only keeps the
-private listener closed until you remove the feature.
+An app that already uses one of these keeps running, and it keeps the private
+listener closed until you remove the feature. Visitors are affected too:
+
+- An app with an access rule or a share answers every visitor with a 404. The
+  sign-in for such an app goes through the public API, which a worker does not
+  offer. The app is closed, not open to everyone.
+- With `mcp.auth: drop`, the app's MCP endpoint answers 404. The rest of the app
+  is served as before.
+
+So find these apps before you turn the role on (step 5 has the command).
 
 A worker also refuses to *add* one of these features:
 
@@ -108,7 +116,12 @@ do not work on a worker either:
 
 - the dashboard and the API through a public host name;
 - anything else that reaches DROP's API through Caddy, such as an inbound git
-  webhook.
+  webhook or an outside check of `/api/v1/health/live` (use `/api/v1/health`).
+
+This relies on the headers Caddy adds to every request it forwards. Never remove
+`X-Forwarded-For` or `X-Forwarded-Host` in a Caddy host file that points at the
+API, and do not relay another port to it: DROP would take such a request for a
+local one.
 
 A deploy job that calls the worker's API through a public host name stops
 working. It must call `http://127.0.0.1:3000` on the worker itself, for
@@ -519,6 +532,9 @@ DROP_ROLE=worker
 - Keep `127.0.0.1` in the list. A worker listens on it even when you leave it
   out, because the CLI and Caddy call the API there.
 - Add `DROP_NODE_INTERFACE=<name>` only if your tunnel is not called `wg0`.
+- Check the spelling of `worker`. With a value DROP does not know, it runs as a
+  worker with the private listener closed. The dashboard and the API are then not
+  reachable through a public host name, and the log says so.
 
 Restart:
 
@@ -604,7 +620,7 @@ The answer uses the API's usual envelope. The fields below are inside `data`.
 | `privateListener.violations` | Why the listener may not open, checked at the moment you ask. Empty when it may. Each entry says how to fix it. |
 | `privateListener.lastCheck` | What the listener last acted on: `{ "violations": [...] }`. `null` on a standalone server and before the first check. |
 | `privateListener.bindErrors` | The addresses that could not be opened, each with the error. |
-| `privateListener.refused` | What each restricted listener has turned away since DROP started: `requests` (answered with a 404) and `connections` (dropped). |
+| `privateListener.refused` | What each restricted listener has turned away since DROP started: `requests` (answered with a 404) and `connections` (dropped). `private` is the private listener. `loopback` counts requests Caddy forwarded. |
 
 `privateListener.state` is one of:
 
