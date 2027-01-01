@@ -37,6 +37,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   signup off, a tunnel address with its mesh prefix, and no app using a feature a worker
   does not support. A failed check never stops DROP or an app: the listener stays closed,
   the log says why, and DROP keeps trying. Unset, nothing changes.
+- **Worker servers can be registered and watched from the dashboard** (#449). The new
+  admin page **Nodes** (`/api/v1/admin/nodes`) lists each worker with its health, DROP
+  version and app domain, and says what to fix when one cannot be used. The worker's admin
+  API key is stored encrypted, is never returned by any route, and is sent only to an
+  address on a tunnel of this server; moving a node to another address needs the key again.
+  A node is tied to the installation that first answered, so another server at its address
+  is reported as the wrong one. Adding, changing and removing a node needs a signed-in
+  admin, not an API key. The keys are not part of a backup: enter them again after a
+  restore. Apps on a worker are not listed or managed from here yet.
 - On a node started with `DROP_ROLE=worker`, setting or widening an access rule,
   sharing an app, inviting a guest and granting API scopes are refused with 409
   `NOT_SUPPORTED_ON_WORKER`, and a deploy whose `drop.yaml` asks for
@@ -83,8 +92,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   administrator through running a DROP as a worker (`DROP_ROLE=worker`) step by step: the
   WireGuard tunnel, the systemd ordering, the apex host file, `DROP_API_HOST`, the two
   firewall rules, and how to read `GET /api/v1/admin/node`. Each step says how to check it
-  and how to undo it. This release only makes a server run as a worker: managing a worker
-  from another DROP is not there yet.
+  and how to undo it. It also covers registering
+  the worker on the main server.
 
 ### Changed
 

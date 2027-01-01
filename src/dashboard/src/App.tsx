@@ -15,6 +15,7 @@ import DeployPage from './pages/DeployPage';
 import LoginPage from './pages/LoginPage';
 import SignupPage from './pages/SignupPage';
 import UsersPage from './pages/UsersPage';
+import NodesPage from './pages/NodesPage';
 import NotFoundPage from './pages/NotFoundPage';
 import ChangePasswordPage from './pages/ChangePasswordPage';
 import OAuthConsent from './pages/OAuthConsent';
@@ -127,6 +128,7 @@ function App() {
               <Route path="deploy" element={<DeployPage />} />
               <Route path="settings" element={<SettingsPage />} />
               <Route path="users" element={<UsersPage />} />
+              <Route path="nodes" element={<NodesPage />} />
             </Route>
 
             {/* 404 (PRD-025) */}

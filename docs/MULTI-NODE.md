@@ -4,9 +4,9 @@ A worker is a second DROP server that runs apps of its own, next to your main
 server. This page turns an installed DROP into a worker. Each step says what
 the command does, how to check it and how to undo it.
 
-- **This release only makes a server run as a worker.** The main server does
-  not know the worker exists. You cannot list, deploy or restart a worker's
-  apps from the main dashboard yet. That comes in later milestones.
+- **The main server can register a worker and watch its health.** You cannot
+  list, deploy or restart a worker's apps from the main dashboard yet. That
+  comes in later milestones.
 - Until then you manage a worker on the worker itself: with the `drop` CLI,
   with the API on `127.0.0.1`, or with its dashboard through an SSH tunnel.
 - Every step is done by hand. The installer has no worker mode yet.
@@ -534,7 +534,36 @@ The first two answer. The last two print `404`. Do not run these on the worker
 itself: with rule 1 in place, a call from the worker to its own
 `10.99.0.2:3000` gets no answer, because it does not arrive on `wg0`.
 
-That is all this release does. The main server cannot manage the worker yet.
+## Step 9: register the worker on the main server
+
+On the **main server's** dashboard, signed in as an admin, open **Nodes** and
+choose **Add node**. Give it a name, the worker's WireGuard address
+(`10.99.0.2`), its API port and the worker's admin API key. The node should
+show **Healthy** with its DROP version.
+
+- The key is stored encrypted and cannot be read back. It is sent only to an
+  address in the network of a tunnel on the main server, never over another
+  interface. The tunnel address there needs the mesh prefix too (`/24`, not
+  `/32`).
+- Changing a node's address or port needs the key again.
+- The first healthy answer ties the node to that installation (`instanceId`).
+  If you rebuild the worker, remove the node and add it again.
+- Removing a node changes nothing on the worker. Revoke its API key there.
+- A backup of the main server holds the list of nodes but not their keys.
+  After a `drop restore` each node shows **Needs a key**: edit it and enter one.
+
+| Status | What to do |
+|---|---|
+| No tunnel | Bring the tunnel up on the main server, or correct the address. Nothing was sent. |
+| Needs a key | Edit the node and enter an admin API key of the worker. |
+| Unreachable | Check that DROP runs on the worker, that its private listener is open (step 8), and the firewall rules (step 3). |
+| Key refused | The key was revoked, is not an admin key, or its owner must change their password on the worker. |
+| Not a worker | Set `DROP_ROLE=worker` there (step 7). |
+| Wrong server | Another installation answers at that address, or one that is registered already. |
+| Version mismatch | Upgrade the server the message names. |
+| Bad response | Something else answers at that address, a DROP from before the worker role, or a worker without an instance id. |
+
+To undo it, remove the node.
 
 ---
 
@@ -546,7 +575,7 @@ The answer uses the API's usual envelope. These fields are inside `data`:
 |---|---|
 | `role`, `roleKnown` | `standalone` or `worker`. `roleKnown` is `false` when `DROP_ROLE` has a value DROP does not know. |
 | `version`, `isolation`, `domainSuffix`, `time` | What this DROP runs, and its clock. |
-| `apiCompat`, `surfaceVersion` | For the main server, later. Nothing to do with them now. |
+| `apiCompat`, `surfaceVersion` | What the main server checks before it works with this one. Nothing to do with them by hand. |
 | `instanceId` | A random id for this installation, kept in `/var/drop/data/drop-svc/node.json` and not part of a backup. `null` means the file cannot be used; the log has a warning. It is a label, not a password. |
 | `privateListener.state` | `n/a`: a standalone server. `closed`: not listening, see `violations`. `binding`: the checks pass but no address is open yet. `partial`: some addresses are open. `open`: all of them are. |
 | `privateListener.configured`, `.addresses` | The private addresses in `DROP_API_HOST`, and those listening now. |

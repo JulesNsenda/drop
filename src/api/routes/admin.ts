@@ -28,6 +28,7 @@ import { normalizePublicUrl } from '../../utils/url-validator';
 import { getPublicUrl, setPublicUrl, isAccessGateEnabled, getIsolationMode } from '../runtime-config';
 import { getMailCredentialStore, clearMailCredential } from '../../managers/mailer/mail-credential';
 import { sendMeteredMail } from './mail-quota';
+import nodesRoutes from './admin.nodes';
 import { getPlatformOps, AppSuspendedError } from '../platform-ops';
 import { appSuspendedResponse } from './suspension-response';
 import { refusalForApp, childrenOf } from '../../core/suspension-policy';
@@ -42,6 +43,8 @@ import {
 import type { ObjectStorageSettings } from '../../managers/settings/settings-manager';
 
 const admin = new Hono();
+
+admin.route('/nodes', nodesRoutes);
 
 type SettingsSource = 'stored' | 'env' | 'unset';
 

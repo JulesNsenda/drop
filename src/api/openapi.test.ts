@@ -162,6 +162,11 @@ describe('GET /api/v1/openapi.json (#297)', () => {
       ['DELETE', '/api/v1/admin/object-storage/retired/{id}', 'admin'],
       // Multi-node M1: the one admin route a worker's private door admits.
       ['GET', '/api/v1/admin/node', 'admin'],
+      // Multi-node M2: each write decides where a worker's admin key is sent.
+      ['GET', '/api/v1/admin/nodes', 'admin'],
+      ['POST', '/api/v1/admin/nodes', 'admin'],
+      ['PUT', '/api/v1/admin/nodes/{id}', 'admin'],
+      ['DELETE', '/api/v1/admin/nodes/{id}', 'admin'],
     ])('%s %s has floor %s', (method, p, role) => {
       const operation = op(method, p);
       expect(operation['x-drop-min-role']).toBe(role);

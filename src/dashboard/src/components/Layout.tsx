@@ -5,6 +5,7 @@ import {
   Settings,
   Upload,
   Users,
+  Server,
   Sun,
   Moon,
   Monitor,
@@ -91,6 +92,14 @@ function Layout() {
               </NavLink>
             </li>
           )}
+          {role === 'admin' && (
+            <li>
+              <NavLink to="/nodes" className={navLinkClass}>
+                <Server className="h-5 w-5" />
+                Nodes
+              </NavLink>
+            </li>
+          )}
         </ul>
       </nav>
 
@@ -138,6 +147,8 @@ function Layout() {
     breadcrumb = <span className="text-fg">Settings</span>;
   } else if (location.pathname.startsWith('/users')) {
     breadcrumb = <span className="text-fg">Users</span>;
+  } else if (location.pathname.startsWith('/nodes')) {
+    breadcrumb = <span className="text-fg">Nodes</span>;
   }
 
   const themeToggle = (

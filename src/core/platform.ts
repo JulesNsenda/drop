@@ -222,6 +222,7 @@ import {
 import { WorkerNode } from './worker-node';
 import { describeNode } from './node-description';
 import { loadNodeInstanceId } from './node-instance';
+import { configureNodeRegistry, resetNodeRegistry } from '../managers/node';
 import {
   createContainerExecCommand,
   hasBuildContainer,
@@ -1496,6 +1497,7 @@ export class DropPlatform {
       // the environment itself: object storage holds the operator's AWS admin
       // key, so it is available only under container isolation and with API
       // auth on (read live, so a config reload cannot leave it stale).
+      configureNodeRegistry(this.config.dropRoot, { ownInstanceId: () => this.nodeInstanceId });
       this.objectStorage = configureObjectStorage(this.config.dropRoot, () => ({
         isolation: this.config.isolation === 'docker' ? 'docker' : 'none',
         authEnabled: this.config.enableApiAuth,
@@ -1753,6 +1755,7 @@ export class DropPlatform {
     }
     resetObjectStorageProvisioner();
     resetStorageCredentialStore();
+    resetNodeRegistry();
     this.objectStorage = null;
 
     // Stop Caddy server

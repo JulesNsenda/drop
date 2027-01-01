@@ -43,6 +43,8 @@ const DELIBERATELY_NOT_BACKED_UP = [
   // The AWS admin key. Encrypted under encryption.key, which a backup contains:
   // together they would hand an archive-holder the operator's AWS account.
   'object-storage-credential.json',
+  // Each worker's admin API key, for the same reason.
+  'node-credentials.json',
   // This installation's instance id (multi-node M1). A box restored from another
   // node's backup must keep its own id, or two nodes would report the same one.
   'node.json',

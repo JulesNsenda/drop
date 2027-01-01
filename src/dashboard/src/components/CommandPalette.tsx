@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { LayoutDashboard, Upload, Package, Users, Settings, Box, Search } from 'lucide-react';
+import { LayoutDashboard, Upload, Package, Users, Server, Settings, Box, Search } from 'lucide-react';
 import { Dialog, DialogContent, DialogTitle } from './ui/Dialog';
 import { apiJson } from '../api/client';
 import { useAuth } from '../hooks/useAuth';
@@ -84,6 +84,7 @@ export function CommandPalette() {
       { id: 'nav-deploy', label: 'Deploy', hint: 'New deployment', icon: Upload, run: () => go('/deploy') },
       { id: 'nav-catalog', label: 'Catalog', icon: Package, run: () => go('/catalog') },
       ...(isAdmin ? [{ id: 'nav-users', label: 'Users', icon: Users, run: () => go('/users') } as Command] : []),
+      ...(isAdmin ? [{ id: 'nav-nodes', label: 'Nodes', icon: Server, run: () => go('/nodes') } as Command] : []),
       { id: 'nav-settings', label: 'Settings', icon: Settings, run: () => go('/settings') },
     ];
     const appCmds: Command[] = apps.map((a) => ({
