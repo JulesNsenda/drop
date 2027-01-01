@@ -83,8 +83,8 @@ const MCP_MAX_BODY_BYTES = 2 * 1024 * 1024;
 
 /**
  * What a listener serves, fixed when it binds: the whole app; on a worker's
- * loopback, the whole app to local callers and the private surface to what a
- * proxy forwarded; or only the private surface, behind its connection guard.
+ * loopback, the whole app to local callers and the forwarded surface to the
+ * rest; or only the private surface, behind its connection guard.
  */
 type ListenOptions =
   | { kind: 'full' }
@@ -99,10 +99,11 @@ export type ApiPrivateListenerConfig = Omit<PrivateListenerOptions, 'bind' | 'on
  *
  * - `standalone`: one listener per address (`PlatformConfig.apiHosts`, from
  *   `DROP_API_HOST`), all fatal: a failure rejects `start()`.
- * - `worker`: only the loopback addresses are fatal, and they give a request a
- *   proxy forwarded (Caddy) no more than the private surface. The private
- *   (WireGuard) addresses belong to a `PrivateListener`: gated, answering a
- *   tiny surface, retried when they cannot bind, and never able to fail `start()`.
+ * - `worker`: only the loopback addresses are fatal, and they give a request
+ *   that is not plainly local (one Caddy forwarded) the node's health alone.
+ *   The private (WireGuard) addresses belong to a `PrivateListener`: gated,
+ *   answering a tiny surface, retried when they cannot bind, and never able to
+ *   fail `start()`.
  */
 export type ApiListenConfig =
   | { role: 'standalone'; hosts: string[] }
@@ -999,7 +1000,7 @@ export class ApiServer {
 
   /**
    * Open one listener. A `full` one serves the whole app. A `worker-loopback`
-   * one does too, except to a request a proxy forwarded. A `private` one answers
+   * one does too, but only to a local caller. A `private` one answers
    * only `PRIVATE_SURFACE_PATHS` (the rest never reaches the app), whatever else
    * is configured; `onConnection` sees each accepted socket before a byte is read
    * from it.

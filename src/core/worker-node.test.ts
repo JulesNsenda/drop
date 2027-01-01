@@ -381,8 +381,8 @@ describe('status', () => {
         violations: [],
         lastCheck: { violations: [] },
         bindErrors: [{ address: '10.99.0.3', error: 'listen EADDRNOTAVAIL' }],
-        refused: { private: { requests: 3, connections: 1 } },
       },
+      refused: { private: { requests: 3, connections: 1 } },
     });
   });
 
@@ -406,23 +406,24 @@ describe('status', () => {
   });
 
   it('is closed, not n/a, for a worker whose API server has not started', () => {
-    expect(node().status().privateListener).toMatchObject({
-      state: 'closed',
-      configured: ['10.99.0.2'],
-      addresses: [],
-      bindErrors: [],
+    expect(node().status()).toMatchObject({
+      privateListener: { state: 'closed', configured: ['10.99.0.2'], addresses: [], bindErrors: [] },
       refused: {},
     });
   });
 
   it('is n/a for a standalone node', () => {
-    expect(node({}).status(null, {}).privateListener).toEqual({
-      state: 'n/a',
-      configured: [],
-      addresses: [],
-      violations: [],
-      lastCheck: null,
-      bindErrors: [],
+    expect(node({}).status(null, {})).toEqual({
+      role: 'standalone',
+      roleKnown: true,
+      privateListener: {
+        state: 'n/a',
+        configured: [],
+        addresses: [],
+        violations: [],
+        lastCheck: null,
+        bindErrors: [],
+      },
       refused: {},
     });
   });

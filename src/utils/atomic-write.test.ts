@@ -3,6 +3,9 @@ import * as path from 'path';
 import * as fs from 'fs/promises';
 import { writeFileAtomic, writeJsonAtomic } from './atomic-write';
 
+// The module atomic-write calls through, not an ES namespace copy of it, so `open` can be stood in for.
+const fsModule: typeof import('fs/promises') = require('fs/promises');
+
 describe('atomic-write', () => {
   let dir: string;
 
@@ -38,6 +41,47 @@ describe('atomic-write', () => {
     await writeJsonAtomic(target, { ok: true });
     const entries = await fs.readdir(dir);
     expect(entries).toEqual(['data.json']);
+  });
+
+  describe('a write that fails before the rename', () => {
+    const diskFull = Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' });
+
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
+    /** The temp file is really created, then this step on it fails as on a full disk. */
+    function failAt(step: 'writeFile' | 'sync'): void {
+      const open = fsModule.open;
+      jest.spyOn(fsModule, 'open').mockImplementation(async (...args: Parameters<typeof open>) => {
+        const handle = await open(...args);
+        return Object.assign(handle, { [step]: () => Promise.reject(diskFull) });
+      });
+    }
+
+    it.each(['writeFile', 'sync'] as const)('removes its temp file when %s fails, and throws that error', async step => {
+      failAt(step);
+
+      await expect(writeJsonAtomic(path.join(dir, 'data.json'), { ok: true })).rejects.toBe(diskFull);
+      expect(await fs.readdir(dir)).toEqual([]);
+    });
+
+    it('leaves an existing target as it was', async () => {
+      const target = path.join(dir, 'out.txt');
+      await writeFileAtomic(target, 'kept');
+      failAt('writeFile');
+
+      await expect(writeFileAtomic(target, 'lost')).rejects.toBe(diskFull);
+      expect(await fs.readdir(dir)).toEqual(['out.txt']);
+      expect(await fs.readFile(target, 'utf-8')).toBe('kept');
+    });
+
+    it('throws the error of a temp file that cannot be created, with nothing to remove', async () => {
+      const target = path.join(dir, 'no-such-dir', 'out.txt');
+
+      await expect(writeFileAtomic(target, 'x')).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(await fs.readdir(dir)).toEqual([]);
+    });
   });
 
   it('applies the requested mode on POSIX', async () => {

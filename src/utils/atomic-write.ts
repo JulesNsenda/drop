@@ -6,7 +6,8 @@
  * (api-credentials.json, secrets.json, apps.json, ...). This writes to a
  * sibling temp file, fsyncs it, then renames over the target (atomic on POSIX;
  * MoveFileEx replace on Windows). The temp file is created with the final mode
- * so 0600 stores stay 0600 after the rename.
+ * so 0600 stores stay 0600 after the rename. A write that fails at any step
+ * removes its temp file.
  */
 
 import * as crypto from 'crypto';
@@ -54,21 +55,25 @@ export async function writeFileAtomic(
   const uniqueSuffix = `${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
   const tmpPath = path.join(dir, `.${path.basename(filePath)}.${uniqueSuffix}.tmp`);
 
-  const handle = await fs.open(tmpPath, 'w', options.mode ?? 0o644);
+  try {
+    await writeAndSync(tmpPath, data, options.mode ?? 0o644);
+    // On Windows an antivirus/indexer can briefly hold the target open; retry.
+    await withRetry(() => fs.rename(tmpPath, filePath));
+  } catch (error) {
+    // Whichever step failed (a full disk fails the write, not the rename), no
+    // temp file is left: a store written at every boot would add one each time.
+    await fs.rm(tmpPath, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
+async function writeAndSync(tmpPath: string, data: string | Buffer, mode: number): Promise<void> {
+  const handle = await fs.open(tmpPath, 'w', mode);
   try {
     await handle.writeFile(data);
     await handle.sync();
   } finally {
     await handle.close();
-  }
-
-  // On Windows an antivirus/indexer can briefly hold the target open; retry.
-  try {
-    await withRetry(() => fs.rename(tmpPath, filePath));
-  } catch (error) {
-    // Give up — clean up the temp file and surface the error.
-    await fs.rm(tmpPath, { force: true }).catch(() => undefined);
-    throw error;
   }
 }
 

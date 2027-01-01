@@ -144,8 +144,8 @@ describe('GET /admin/node', () => {
           violations: [],
           lastCheck: null,
           bindErrors: [],
-          refused: {},
         },
+        refused: {},
       });
       expect(node.version).toMatch(/^\d+\.\d+\.\d+/);
       expect(node.time).toBe(new Date(node.time).toISOString());
@@ -166,8 +166,8 @@ describe('GET /admin/node', () => {
           violations: [],
           lastCheck: { violations: [] },
           bindErrors: [],
-          refused: { private: { requests: 0, connections: 0 }, loopback: { requests: 0, connections: 0 } },
         },
+        refused: { private: { requests: 0, connections: 0 }, loopback: { requests: 0, connections: 0 } },
       });
     });
 
@@ -186,8 +186,8 @@ describe('GET /admin/node', () => {
           violations: [expect.stringMatching(/isolation: docker/)],
           lastCheck: { violations: [expect.stringMatching(/isolation: docker/)] },
           bindErrors: [],
-          refused: { private: { requests: 0, connections: 0 }, loopback: { requests: 0, connections: 0 } },
         },
+        refused: { private: { requests: 0, connections: 0 }, loopback: { requests: 0, connections: 0 } },
       });
       expect(node.privateListener.lastCheck!.violations).toEqual(node.privateListener.violations);
     });
@@ -214,6 +214,7 @@ describe('GET /admin/node', () => {
         'instanceId',
         'isolation',
         'privateListener',
+        'refused',
         'role',
         'roleKnown',
         'surfaceVersion',
@@ -225,7 +226,6 @@ describe('GET /admin/node', () => {
         'bindErrors',
         'configured',
         'lastCheck',
-        'refused',
         'state',
         'violations',
       ]);
@@ -344,7 +344,7 @@ describe('GET /admin/node', () => {
       expect((await viaTunnel('/api/v1/admin/settings', { 'X-API-Key': adminApiKey })).status).toBe(404);
       await viaTunnel(NODE_URL, { 'X-API-Key': adminApiKey });
 
-      expect((await read()).privateListener.refused).toEqual({ private: { requests: 1, connections: 0 }, loopback: { requests: 0, connections: 0 } });
+      expect((await read()).refused).toEqual({ private: { requests: 1, connections: 0 }, loopback: { requests: 0, connections: 0 } });
     });
   });
 });

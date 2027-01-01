@@ -4,17 +4,16 @@
  * cannot be reached through that door however the app's own routing or
  * middleware are arranged.
  *
- * M1 offers the node's health and its self-description, both read-only. The set
- * widens in M3, together with the control-plane proxy that needs it.
- *
  * This file owns what the network may reach (`requestAllowed`) and how a
  * refusal is counted and logged (`RefusalLog`, one per door). There are two
- * doors, and they share both:
- * - the private (WireGuard) listeners: every request is network
- *   (`createPrivateFetch`);
- * - a worker's loopback listeners: a request is network when a proxy forwarded
- *   it (`createWorkerLoopbackFetch`), so what Caddy relays from the internet
- *   gets no more than the private door gives.
+ * doors, each with its own list of paths:
+ * - the private (WireGuard) listeners: every request is from a mesh peer and
+ *   gets `PRIVATE_SURFACE_PATHS` (`createPrivateFetch`). M1 offers the node's
+ *   health and its self-description, both read-only. The list widens in M3,
+ *   together with the control-plane proxy that needs it;
+ * - a worker's loopback listeners: a request that is not plainly local, such as
+ *   one Caddy relays from the internet, gets `FORWARDED_SURFACE_PATHS`
+ *   (`createWorkerLoopbackFetch`). That list does not follow the private one.
  */
 
 import { getPath } from 'hono/utils/url';
@@ -23,34 +22,53 @@ import type { LogLevel } from '../utils/logger';
 import type { NodeDoorRefusals } from './node-wire.types';
 import { ErrorCodes, error } from './types';
 
-/** Exact paths (no prefix, no trailing slash, no encoded variants) reachable by GET and HEAD. */
+/**
+ * What a mesh peer may read through the private door: exact paths (no prefix,
+ * no trailing slash, no encoded variants), by GET and HEAD.
+ */
 export const PRIVATE_SURFACE_PATHS: readonly string[] = ['/api/v1/health', '/api/v1/admin/node'];
 
 /**
- * Bump with every change to what the door admits (the paths above or the
- * methods below). `/admin/node` reports it, so a control plane can tell a
- * worker that does not offer a route yet from a route that answers 404.
+ * What a request forwarded to a worker's loopback listener may read, on the
+ * same terms. Its own list, and shorter: `/admin/node` has no caller on the
+ * internet, and a route added above for the control plane must not be published
+ * through Caddy by being added there.
+ */
+export const FORWARDED_SURFACE_PATHS: readonly string[] = ['/api/v1/health'];
+
+/**
+ * The version of what a mesh peer may call. Bump it whenever that changes: a
+ * path added to or removed from `PRIVATE_SURFACE_PATHS`, or a method admitted
+ * or dropped in `surfaceAllows`. `/admin/node` reports it, so a control plane
+ * can tell a worker that does not offer a route yet from a route that answers
+ * 404. `FORWARDED_SURFACE_PATHS` is not part of it: no control plane calls
+ * through Caddy.
  */
 export const PRIVATE_SURFACE_VERSION = 1;
 
-/** Whether a request may pass the private door. Compares the raw path, so any other spelling is refused. */
+/** Whether a door with these paths admits the request. Compares the raw path, so any other spelling is refused. */
+function surfaceAllows(paths: readonly string[], method: string, pathname: string): boolean {
+  return (method === 'GET' || method === 'HEAD') && paths.includes(pathname);
+}
+
+/** Whether a request may pass the private door. */
 export function privateSurfaceAllows(method: string, pathname: string): boolean {
-  return (method === 'GET' || method === 'HEAD') && PRIVATE_SURFACE_PATHS.includes(pathname);
+  return surfaceAllows(PRIVATE_SURFACE_PATHS, method, pathname);
 }
 
 /**
- * Whether a request may pass, judged by BOTH path parsers the request meets:
- * the WHATWG `URL` the node server builds `request.url` with, and Hono's own
- * `getPath`, which is what its router matches on. A request is admitted only
- * when each yields an allowed path, so a spelling the two read differently
- * (`#`, dot segments, encoded separators) can never reach a route the door did
- * not mean to expose. Never throws.
+ * Whether a request may pass a door with these paths, judged by BOTH path
+ * parsers the request meets: the WHATWG `URL` the node server builds
+ * `request.url` with, and Hono's own `getPath`, which is what its router
+ * matches on. A request is admitted only when each yields an allowed path, so a
+ * spelling the two read differently (`#`, dot segments, encoded separators) can
+ * never reach a route the door did not mean to expose. Never throws.
  */
-export function requestAllowed(request: Request): boolean {
+export function requestAllowed(request: Request, paths: readonly string[]): boolean {
   try {
     return (
-      privateSurfaceAllows(request.method, new URL(request.url).pathname) &&
-      privateSurfaceAllows(request.method, getPath(request))
+      surfaceAllows(paths, request.method, new URL(request.url).pathname) &&
+      surfaceAllows(paths, request.method, getPath(request))
     );
   } catch {
     return false;
@@ -79,8 +97,10 @@ const MAX_LOGGED_REMOTE = 64;
  * door has its own instance, so one cannot spend another's log budget. A caller
  * that cannot be trusted can send an endless stream of distinct paths, so the
  * log is rate-limited per (kind, method, path) or (remote), the number of keys
- * is capped, and what is logged is length-capped and quoted. The counters are
- * never limited.
+ * is capped, and what is logged is length-capped and quoted. The address a
+ * request was forwarded for is shown but is not part of the key: the caller
+ * picks it, and a new one per request would otherwise log every request. The
+ * counters are never limited.
  */
 export class RefusalLog {
   private requests = 0;
@@ -102,14 +122,15 @@ export class RefusalLog {
     this.now = options?.now ?? (() => performance.now());
   }
 
-  /** A request the door answered with a 404 instead of passing it on. */
-  request(method: string, path: string, remote: string | undefined): void {
+  /** A request the door answered with a 404 instead of passing it on. `forwardedFor` is who a proxy says it relayed it for. */
+  request(method: string, path: string, remote: string | undefined, forwardedFor?: string): void {
     this.requests++;
     const shown = JSON.stringify(path.slice(0, MAX_LOGGED_PATH));
     const verb = method.slice(0, MAX_LOGGED_METHOD);
+    const relayed = forwardedFor === undefined ? '' : ` (forwarded for ${remoteOf(forwardedFor)})`;
     this.logOnce(
       `request|${verb}|${shown}`,
-      `${this.door} door refused ${verb} ${shown} from ${remoteOf(remote)}`
+      `${this.door} door refused ${verb} ${shown} from ${remoteOf(remote)}${relayed}`
     );
   }
 
@@ -154,14 +175,19 @@ function peerOf(env: unknown): string | undefined {
 }
 
 /** Count a refusal against its door and answer the 404. */
-function refuse(request: Request, remote: string | undefined, refusals: RefusalLog | undefined): Response {
+function refuse(
+  request: Request,
+  remote: string | undefined,
+  refusals: RefusalLog | undefined,
+  forwardedFor?: string
+): Response {
   let path = '(unparseable)';
   try {
     path = new URL(request.url).pathname;
   } catch {
     // logged as unparseable
   }
-  refusals?.request(request.method, path, remote);
+  refusals?.request(request.method, path, remote, forwardedFor);
   return notFoundResponse();
 }
 
@@ -174,45 +200,77 @@ type AppFetch<Env> = (request: Request, env: Env) => Response | Promise<Response
  */
 export function createPrivateFetch<Env>(fetch: AppFetch<Env>, refusals?: RefusalLog): AppFetch<Env> {
   return (request, env) => {
-    if (requestAllowed(request)) return fetch(request, env);
+    if (requestAllowed(request, PRIVATE_SURFACE_PATHS)) return fetch(request, env);
     return refuse(request, peerOf(env), refusals);
   };
 }
 
 /**
  * The headers that show a proxy forwarded the request. Caddy sets
- * `X-Forwarded-For` and `X-Forwarded-Host` itself on every `reverse_proxy` and
+ * `X-Forwarded-For` and `X-Forwarded-Host` itself on a `reverse_proxy` or
  * `forward_auth` hop, after it has dropped whatever the client sent or named in
  * `Connection`, so a client cannot have them removed (measured on Caddy
- * 2.11.4). `Forwarded` is the standard spelling other proxies use.
+ * 2.11.4). It does so only when it can parse its client's address: a site on
+ * `bind unix/...` sends none of them, and a host file can strip them, which is
+ * why they are not the only evidence (see `hasLoopbackHost`). `Forwarded` is
+ * the standard spelling other proxies use.
  */
 export const FORWARDING_HEADERS: readonly string[] = ['x-forwarded-for', 'forwarded', 'x-forwarded-host'];
 
+/** A `Host` that names this machine itself: `localhost`, `127.0.0.1` or `[::1]`, any port, any case. */
+const LOOPBACK_HOST_HEADER = /^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/i;
+
 /**
- * Whether a request on a worker's loopback listener came from the network: a
- * proxy forwarded it, or its peer is not this host. The header's presence is
- * the evidence, never its value: Caddy sends an empty `X-Forwarded-Host` for a
- * request that had no `Host`. A request that cannot be read counts as network.
+ * Whether the request was addressed to this machine by a loopback name. Caddy
+ * passes the public host name on, so this still tells a forwarded request from
+ * a local one when no forwarding header arrives: a site bound to a unix socket,
+ * or a host file that strips them. A missing `Host`, or one sent twice, is not
+ * a loopback name.
+ */
+function hasLoopbackHost(request: Request): boolean {
+  const host = request.headers.get('host');
+  return host !== null && LOOPBACK_HOST_HEADER.test(host);
+}
+
+/**
+ * Whether a request on a worker's loopback listener came from the network.
+ * It is local only when all three hold: its peer is this host, no proxy
+ * forwarded it, and it was addressed to a loopback name. For a forwarding
+ * header, presence is the evidence, never the value: Caddy sends an empty
+ * `X-Forwarded-Host` for a request that had no `Host`. A request that cannot
+ * be read counts as network.
  */
 export function isNetworkRequest(request: Request, remote: string | undefined): boolean {
   try {
     if (remote === undefined || !isLoopbackHost(stripV4Mapped(remote))) return true;
-    return FORWARDING_HEADERS.some(name => request.headers.has(name));
+    if (FORWARDING_HEADERS.some(name => request.headers.has(name))) return true;
+    return !hasLoopbackHost(request);
   } catch {
     return true;
   }
 }
 
+/** The last `X-Forwarded-For` entry: the peer the nearest proxy saw. Shown in the log, never trusted. */
+function forwardedForOf(request: Request): string | undefined {
+  try {
+    return request.headers.get('x-forwarded-for')?.split(',').pop()?.trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Wrap the app's fetch for a worker's loopback listener. A local caller (the
- * CLI, a health probe, an `ssh -L` tunnel) reaches the whole app. A network
- * request gets the private door's surface, so a Caddy host file that proxies to
- * the API exposes nothing more than the private door does.
+ * CLI, a health probe on `localhost`, an `ssh -L` tunnel) reaches the whole
+ * app. A network request gets `FORWARDED_SURFACE_PATHS`, so a Caddy host file
+ * that proxies to the API publishes the node's health and nothing else.
  */
 export function createWorkerLoopbackFetch<Env>(fetch: AppFetch<Env>, refusals?: RefusalLog): AppFetch<Env> {
   return (request, env) => {
     const remote = peerOf(env);
-    if (!isNetworkRequest(request, remote) || requestAllowed(request)) return fetch(request, env);
-    return refuse(request, remote, refusals);
+    if (!isNetworkRequest(request, remote) || requestAllowed(request, FORWARDED_SURFACE_PATHS)) {
+      return fetch(request, env);
+    }
+    return refuse(request, remote, refusals, forwardedForOf(request));
   };
 }
