@@ -16,6 +16,7 @@
 import { AppProcessInfo } from '../managers/runtime';
 import type { RollbackSnapshotMeta } from '../managers/rollback';
 import type { SuspensionRefusal } from '../managers/suspension/suspension-store';
+import { unreadableRemedy } from '../managers/app/app-config';
 // Only the three the PlatformOps interface below actually references —
 // DetachServiceOutcome/DetachServiceRestartOutcome are re-exported (below)
 // but not used in this file's own signatures.
@@ -65,13 +66,21 @@ export class AppInProgressError extends Error {
  */
 export type AppSuspendedReason = SuspensionRefusal | 'config-unreadable';
 
+/** Whose settings: the app's own, or those of the other app a group is held for. */
+function unloadedSettings(appName: string, via: string | undefined): string {
+  return via === undefined || via === appName ? 'its saved settings' : `the saved settings of '${via}'`;
+}
+
 export class AppSuspendedError extends Error {
   readonly code = 'APP_SUSPENDED';
 
   constructor(
     readonly appName: string,
     readonly reason: AppSuspendedReason = 'record',
-    /** The OTHER app whose record is the cause (its container, or a member of its group). Only for a `record`. */
+    /**
+     * The OTHER app that is the cause: whose record (the app's container, or a member of
+     * its group), or whose unloadable config a group's name is held by.
+     */
     readonly via?: string
   ) {
     super(
@@ -80,9 +89,9 @@ export class AppSuspendedError extends Error {
           ? `Application '${appName}' is suspended because '${via}' is suspended by an administrator`
           : `Application '${appName}' is suspended by an administrator`
         : reason === 'config-unreadable'
-          ? `Application '${appName}' is refused: its saved settings could not be loaded. An operator must ` +
-            `repair or remove its file in data/appconf/webapps ('${appName}.yaml' or ` +
-            `'${appName}.yaml.unreadable-*') with DROP stopped`
+          ? `Application '${appName}' is refused: ${unloadedSettings(appName, via)} could not be loaded. ` +
+            `An operator must ${unreadableRemedy(via ?? appName)}. The file is in data/appconf/webapps, ` +
+            `as '${via ?? appName}.yaml.unreadable-*' if DROP set it aside`
           : reason === 'not-loaded'
           ? `Starting '${appName}' is refused: suspension store not loaded yet`
           : `The suspension store is unreadable, so starting '${appName}' is refused until it is repaired`
@@ -101,8 +110,9 @@ export class AppSuspendedError extends Error {
     if (this.reason === 'record') return this.message;
     if (this.reason === 'config-unreadable') {
       return (
-        `Application '${this.appName}' is refused: its saved settings could not be loaded. ` +
-        'An operator must repair or remove the settings file with DROP stopped'
+        `Application '${this.appName}' is refused: ${unloadedSettings(this.appName, this.via)} could not be ` +
+        'loaded. An operator must repair the settings file and restore its name, or remove it (which ' +
+        "discards the app's access rule, API scopes and domains), with DROP stopped"
       );
     }
     return `Starting '${this.appName}' is refused right now; contact your administrator`;

@@ -19,6 +19,7 @@ import { getStateManager } from '../../managers/app/state-manager';
 import { getSuspensionStore, resetSuspensionStore } from '../../managers/suspension';
 import { AppSuspendedError, resetPlatformOps, setPlatformOps, type PlatformOps } from '../platform-ops';
 import * as activity from '../../managers/activity';
+import * as settingsModule from '../../managers/settings/settings-manager';
 
 describe('app suspension routes', () => {
   let t: TestApiServer;
@@ -323,6 +324,22 @@ describe('app suspension routes', () => {
     });
   });
 
+  it('says in the details which other app a redeploy is held for', async () => {
+    ops({
+      redeployApp: jest.fn().mockResolvedValue({
+        refused: { code: 'APP_SUSPENDED', message: 'held', suspension: 'config-unreadable', via: 'mono' },
+      }),
+    });
+
+    const res = await post('/api/v1/apps/shop/redeploy', ownerToken);
+
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { error: { details?: unknown } }).error.details).toEqual({
+      reason: 'config-unreadable',
+      via: 'mono',
+    });
+  });
+
   describe('an app whose config could not be loaded', () => {
     beforeEach(() => {
       jest.spyOn(appConfigModule, 'getAppConfigServiceOrNull').mockReturnValue({
@@ -350,6 +367,52 @@ describe('app suspension routes', () => {
       expect(message).not.toContain('yaml');
     });
 
+    it.each<[string, string, string, unknown]>([
+      ['reading the access rule', 'GET', 'access', undefined],
+      ['setting it', 'PUT', 'access', { mode: 'drop-users', allow: ['user-1'] }],
+      ['clearing it', 'DELETE', 'access', undefined],
+      ['reading the shares', 'GET', 'share', undefined],
+      ['sharing', 'POST', 'share', { username: 'someone' }],
+      ['revoking a user', 'DELETE', 'share/user-1', undefined],
+      ['revoking a guest', 'DELETE', 'share/guests/guest-1', undefined],
+      ['clearing the shares', 'DELETE', 'share', undefined],
+    ])('answers %s as held, not as an app with no rule, suspended or not', async (_label, method, path, body) => {
+      ops();
+      jest.spyOn(settingsModule, 'getSettingsManager').mockReturnValue({ getAppSharingEnabled: () => true } as never);
+      const send = () =>
+        t.hono.request(`/api/v1/apps/shop/${path}`, {
+          method,
+          headers: { ...bearer(adminToken), 'Content-Type': 'application/json' },
+          ...(body ? { body: JSON.stringify(body) } : {}),
+        });
+
+      for (const suspendToo of [false, true]) {
+        if (suspendToo) await getSuspensionStore().suspend('shop', 'admin-1');
+        const res = await send();
+        expect(res.status).toBe(409);
+        expect(((await res.json()) as Failed).error.message).toContain('saved settings could not be loaded');
+      }
+    });
+
+    it('answers clearing the capabilities of one that is suspended too with the hold, not "not found"', async () => {
+      ops();
+      jest.spyOn(appConfigModule, 'getAppConfigService').mockReturnValue({
+        updateSystemConfig: jest.fn().mockResolvedValue(null),
+        getConfig: jest.fn().mockReturnValue(undefined),
+        assertWritable: jest.fn(),
+      } as never);
+      await getSuspensionStore().suspend('shop', 'admin-1');
+
+      const res = await t.hono.request('/api/v1/apps/shop/capabilities', {
+        method: 'PUT',
+        headers: { ...bearer(adminToken), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scopes: [] }),
+      });
+
+      expect(res.status).toBe(409);
+      expect(((await res.json()) as Failed).error.message).toContain('saved settings could not be loaded');
+    });
+
     it('is not lifted by an unsuspend, with or without a suspension to lift', async () => {
       ops({ unsuspendApp: jest.fn().mockResolvedValueOnce({ unsuspended: false }).mockResolvedValue({ unsuspended: true }) });
 
@@ -369,6 +432,7 @@ describe('app suspension routes', () => {
       jest.spyOn(appConfigModule, 'getAppConfigService').mockReturnValue({
         updateSystemConfig: jest.fn().mockResolvedValue(null),
         getConfig: jest.fn().mockReturnValue(undefined),
+        assertWritable: jest.fn(),
       } as never);
       await createApiKey(appProvisionKeyName('shop'), 'none', undefined, ['users:create']);
 

@@ -175,6 +175,22 @@ describe('custom domains (#302)', () => {
   });
 
   describe('POST /apps/:name/domain/verify', () => {
+    it('verifies no new domain while any app config could not be loaded', async () => {
+      await put({ domain: 'app.example.com' });
+      dns = { resolves: true, pointsHere: true };
+      const unreadable = jest.spyOn(getAppConfigService(), 'getUnreadableFiles').mockReturnValue(['board.yaml.unreadable-1']);
+
+      const held = await data(await verify());
+
+      expect(held).toMatchObject({ state: 'pending', routed: false });
+      expect(held.message).toContain('saved settings cannot be loaded');
+      expect(verified()).toBeUndefined();
+      expect(reconfigureRoute).not.toHaveBeenCalled();
+
+      unreadable.mockRestore();
+      expect(await data(await verify())).toMatchObject({ state: 'verified' });
+    });
+
     beforeEach(async () => {
       await put({ domain: 'app.example.com' });
       reconfigureRoute.mockClear();

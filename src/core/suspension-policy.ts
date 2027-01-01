@@ -359,7 +359,13 @@ function* recordedPairs(deps: SuspensionPolicyDeps): Generator<[name: string, re
     if (!isPlatformServiceName(record)) yield [record, record];
     for (const child of childrenOf(record, deps)) if (!isPlatformServiceName(child)) yield [child, record];
   }
-  for (const name of unreadableApps(deps)) if (!isPlatformServiceName(name)) yield [name, name];
+  // As state or config spells the name (the take-down looks it up by that), matched
+  // ignoring case as the refusal is; as the file spells it when nothing else does.
+  const known = allNames(deps);
+  for (const name of unreadableApps(deps)) {
+    const spelled = known.filter((app) => sameNameIgnoringCase(app, name));
+    for (const app of spelled.length > 0 ? spelled : [name]) if (!isPlatformServiceName(app)) yield [app, app];
+  }
 }
 
 /** Whether the store can answer for ANY app. While it cannot, `list()` is empty: nothing is enforced for serving. */
@@ -558,6 +564,11 @@ export function hostClaims(
     if (record) claims.set(host, record);
     else if (group) claims.set(host, owner !== undefined && !group.has(owner) ? new Set([owner]) : group);
     else if (owner !== undefined) claims.set(host, new Set([owner]));
+  }
+  // A held app's own dashboard domain, when nobody else holds it: never taken from anyone.
+  for (const name of unreadableApps(deps)) {
+    const custom = deps.state?.getApp(name)?.customDomain?.trim().toLowerCase();
+    if (custom && !claims.has(custom)) claims.set(custom, new Set([name]));
   }
   return claims;
 }

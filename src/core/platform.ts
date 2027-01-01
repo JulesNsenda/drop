@@ -54,7 +54,13 @@ import {
   resetStateManager,
 } from '../managers/app/state-manager';
 import { SettingsManager, getSettingsManager, resetSettingsManager } from '../managers/settings/settings-manager';
-import { AppConfig, AppConfigService, getAppConfigService, resetAppConfigService } from '../managers/app/app-config';
+import {
+  AppConfig,
+  AppConfigService,
+  getAppConfigService,
+  resetAppConfigService,
+  unreadableRemedy,
+} from '../managers/app/app-config';
 import type {
   AppRelease,
   RestrictedConfigField,
@@ -2639,6 +2645,7 @@ backup:
     // a suspended app goes BEFORE Caddy starts (it serves the on-disk Caddyfile from
     // its first moment). Needs the runtime, the reconciled state and the router; the
     // Caddyfile itself is not touched (see enforceSuspensionsAtBoot).
+    await this.clearLiftedConfigHolds();
     await this.enforceSuspensionsAtBoot();
 
     // Initialize Caddy server (for hostname-based routing)
@@ -4993,9 +5000,14 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
         (heldGroup ? refusalForExpansion(repoName, heldGroup.group, heldGroup.trusted).verdict : null);
       return verdict ? { suspended: verdict.reason, ...(verdict.via !== undefined ? { via: verdict.via } : {}) } : null;
     };
+    // Why, for the log: a hold for a config that could not be loaded is not a suspension.
+    const why = (stopped: { suspended: AppSuspendedReason; via?: string }, suspension: string): string =>
+      stopped.suspended === 'config-unreadable'
+        ? `the config of '${stopped.via ?? repoName}' could not be loaded`
+        : suspension;
     const stoppedAtEntry = containerStopped();
     if (stoppedAtEntry) {
-      this.logger.info(`Not expanding '${repoName}': app is suspended`, 'MONOREPO');
+      this.logger.info(`Not expanding '${repoName}': ${why(stoppedAtEntry, 'app is suspended')}`, 'MONOREPO');
       return stoppedAtEntry;
     }
     const group = (config.group || config.name || repoName).trim();
@@ -5169,13 +5181,28 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
       // would break every folder-dropped group.
       return a.userId !== undefined;
     });
-    if (groupClaimant && groupClaimant.userId !== containerOwner) {
+    // For an untrusted container a member that is not its owner's, and whose config (which
+    // would say who made it) could not be loaded, is a rival too. Asked apart: the find
+    // above stops at the first claimant.
+    const unloadedRival = containerTrusted
+      ? undefined
+      : this.stateManager
+          ?.getAllApps()
+          .find(
+            (a) =>
+              a.name !== repoName &&
+              sameName(a.group, group) &&
+              a.userId !== containerOwner &&
+              hasUnreadableConfig(a.name)
+          );
+    const rivalClaim = groupClaimant && groupClaimant.userId !== containerOwner ? groupClaimant : unloadedRival;
+    if (rivalClaim) {
       this.logger.error(
         `Refusing monorepo group '${group}' for '${repoName}': the name is already held by ` +
-          `'${groupClaimant.name}', which belongs to a different owner.`,
+          `'${rivalClaim.name}', which belongs to a different owner.`,
         'MONOREPO'
       );
-      this.warnIfOperatorRefused(repoName, group, groupClaimant.name);
+      this.warnIfOperatorRefused(repoName, group, rivalClaim.name);
       throw new Error(
         `Monorepo group '${group}' is already in use by another account. ` +
           'Choose a different `group:` in drop.yaml.'
@@ -5218,10 +5245,8 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     heldGroup = { group, trusted: containerTrusted };
     const stoppedByGroup = containerStopped();
     if (stoppedByGroup) {
-      this.logger.info(
-        `Not expanding '${repoName}': group '${group}' is held by the suspension of '${stoppedByGroup.via ?? repoName}'`,
-        'MONOREPO'
-      );
+      const held = why(stoppedByGroup, `the suspension of '${stoppedByGroup.via ?? repoName}'`);
+      this.logger.info(`Not expanding '${repoName}': group '${group}' is held: ${held}`, 'MONOREPO');
       return stoppedByGroup;
     }
 
@@ -5241,7 +5266,8 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     }
     const stoppedBeforeTag = containerStopped();
     if (stoppedBeforeTag) {
-      this.logger.info(`Not expanding '${repoName}': app was suspended during the expansion`, 'MONOREPO');
+      const reason = why(stoppedBeforeTag, 'app was suspended during the expansion');
+      this.logger.info(`Not expanding '${repoName}': ${reason}`, 'MONOREPO');
       return stoppedBeforeTag;
     }
     if (this.stateManager?.hasApp(repoName)) {
@@ -5321,7 +5347,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
           this.logger.warn(
             refusalForApp(childName)?.reason === 'config-unreadable'
               ? `Skipping service '${svcName}': the config of '${childName}' could not be loaded ` +
-                  '(data/appconf/webapps); repair or remove that file with DROP stopped. Keep the folder.'
+                  `(data/appconf/webapps); ${unreadableRemedy(childName)}. Keep the folder.`
               : `Skipping service '${svcName}': '${childPath}' already exists on disk with no app ` +
                   `config to vouch for it; refusing to delete it. Remove it manually if it is stale.`,
             'MONOREPO'
@@ -5432,7 +5458,8 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
         // suspension does not leave new, unbuilt source behind.
         const stoppedBeforeCopy = containerStopped();
         if (stoppedBeforeCopy) {
-          this.logger.info(`Not expanding '${repoName}': app was suspended during the expansion`, 'MONOREPO');
+          const reason = why(stoppedBeforeCopy, 'app was suspended during the expansion');
+          this.logger.info(`Not expanding '${repoName}': ${reason}`, 'MONOREPO');
           return stoppedBeforeCopy;
         }
         const childRefused = suspendedUpdateRefusal(childName);
@@ -5836,7 +5863,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
       this.watcher?.markAppKnown(payload.name);
       this.logger.warn(
         `Not deploying '${payload.name}': its config could not be loaded (data/appconf/webapps). ` +
-          'Repair or remove that file with DROP stopped.',
+          `To fix it, ${unreadableRemedy(payload.name)}.`,
         'CONFIG'
       );
       if (this.stateManager && !this.stateManager.getApp(payload.name)) {
@@ -7038,6 +7065,15 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
       let acceptedCustomDomains: string[] = [];
       const refusedHostnames: string[] = [];
       if (hasCustomDomains && this.appConfigService) {
+        // While ANY app config is unreadable a domain may be that app's, and its file can
+        // no longer say so: an app gets only the ones its own config already holds.
+        const frozen = this.appConfigService.getUnreadableFiles().length > 0;
+        const held = new Set(
+          [defaultHostname, ...(appConfig?.domains ?? []), appConfig?.customDomainVerified?.domain ?? ''].map((d) =>
+            d.toLowerCase()
+          )
+        );
+        const withheld: string[] = [];
         acceptedCustomDomains = domains.filter((d) => {
           // The platform's OWN host is not in `owners` — it is not an app — so
           // it read as unclaimed, and unclaimed means available. A tenant
@@ -7066,8 +7102,19 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
             refusedHostnames.push(d);
             return false;
           }
+          if (frozen && !held.has(d.toLowerCase())) {
+            withheld.push(d);
+            return false;
+          }
           return true;
         });
+        if (withheld.length > 0) {
+          this.logger.warn(
+            `Not giving ${appName} the new domain(s) ${withheld.join(', ')}: an app config could not be loaded ` +
+              "(data/appconf/webapps), so they may be another app's. Repair or remove that file, then redeploy.",
+            'ROUTER'
+          );
+        }
         domains = acceptedCustomDomains.length > 0 ? acceptedCustomDomains : [defaultHostname];
         // A refused name that was routed before this rule must stop being served.
         for (const hostname of refusedHostnames) await this.pruneRoute(appName, hostname);
@@ -8855,6 +8902,15 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     }
 
     const isContainer = (await this.groupClassOf(appState, appPath)) === 'container';
+    // A hold on the container's GROUP stops its expansion, which would accept the
+    // redeploy and then drop it.
+    if (isContainer) {
+      const held = refusalForExpansion(appName, appState.group ?? appName, appState.groupTrusted === true);
+      if (held.verdict && held.hasMembers) {
+        const { reason, via } = held.verdict;
+        return redeployRefusalOf(appName, { refused: 'suspended', suspension: reason, via });
+      }
+    }
     const kind = appState.gitSource ? 'git' : isContainer ? 'container' : 'files';
     if (kind === 'git') {
       if (!this.gitDeployService?.isAvailable()) {
@@ -13052,6 +13108,22 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
           'SUSPEND'
         );
       }
+    }
+  }
+
+  /**
+   * At boot: an app no longer held for its config drops the text that said it was, and
+   * the 'errored' that only that put there, so it is deployed again. For one still held
+   * the enforcement pass, next, leaves both.
+   */
+  private async clearLiftedConfigHolds(): Promise<void> {
+    const state = this.stateManager;
+    if (!state) return;
+    for (const app of state.getAllApps()) {
+      if (app.error !== new AppSuspendedError(app.name, 'config-unreadable').tenantMessage) continue;
+      if (hasUnreadableConfig(app.name)) continue;
+      if (app.status === 'errored') await state.setAppStatus(app.name, 'pending', { error: undefined });
+      else await state.updateApp(app.name, { error: undefined });
     }
   }
 

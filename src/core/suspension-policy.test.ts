@@ -120,6 +120,25 @@ describe('suspension policy: refusalForApp', () => {
       expect([...enforcementTargets(depsOf(apps, ['mono'])).keys()]).toEqual(['mono']);
     });
 
+    it('is enforced under the name state or config spells, when its file spells it otherwise', () => {
+      const deps = depsOf([{ name: 'board' }], ['Board']);
+
+      expect([...enforcementTargets(deps).keys()]).toEqual(['board']);
+      expect(isStillEnforced('board', deps)).toBe(true);
+    });
+
+    it('keeps its dashboard domain from others, and takes it from nobody', () => {
+      const getDomainOwners = () => new Map([['taken.example.com', 'blog']]);
+      const claimsFor = (customDomain: string) => {
+        const deps = depsOf([{ name: 'blog' }], ['site']);
+        const state = { ...deps.state!, getApp: () => ({ customDomain }) as never };
+        return hostClaims('localhost', { ...deps, state, configs: { ...deps.configs!, getDomainOwners } });
+      };
+
+      expect(claimedAgainst(claimsFor('Shop.Example.com'), 'shop.example.com', 'blog')).toBe(true);
+      expect(claimedAgainst(claimsFor('taken.example.com'), 'taken.example.com', 'blog')).toBe(false);
+    });
+
     it('is enforced under its own name, and as an orphan when nothing of ours knows it', () => {
       const deps = depsOf([{ name: 'site' }], ['site', 'ghost']);
 

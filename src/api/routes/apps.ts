@@ -28,7 +28,7 @@ import {
   type AttachableServiceId,
 } from '../platform-ops';
 import { getSuspensionStore } from '../../managers/suspension';
-import { refusalForApp } from '../../core/suspension-policy';
+import { refusalForApp, hasUnreadableConfig } from '../../core/suspension-policy';
 import { NotSupportedOnWorkerError } from '../../core/worker-state';
 import { getSecretManager } from '../../managers/secret';
 import { getDeployTracker } from '../../managers/deploy-tracker';
@@ -204,6 +204,16 @@ function suspendedDto(appName: string, isAdmin: boolean): AppDto['suspended'] {
 function suspensionRefusal(appName: string): AppSuspendedError | null {
   const verdict = refusalForApp(appName);
   return verdict ? new AppSuspendedError(appName, verdict.reason, verdict.via) : null;
+}
+
+/**
+ * The 409 of an app whose config could not be loaded, or null. For the routes that
+ * would otherwise answer as if it had no rule.
+ */
+function unloadedConfigResponse(c: Context, appName: string) {
+  return hasUnreadableConfig(appName)
+    ? appSuspendedResponse(c, new AppSuspendedError(appName, 'config-unreadable'))
+    : null;
 }
 
 // Helper to convert AppState to AppDto (role-aware)
@@ -1738,6 +1748,8 @@ apps.get('/:name/access', async c => {
   if (!app) {
     throw new NotFoundError(`Application '${name}' not found`);
   }
+  const unloaded = unloadedConfigResponse(c, name);
+  if (unloaded) return unloaded;
 
   const ops = getPlatformOps();
   if (!ops) {
@@ -1791,6 +1803,8 @@ apps.put('/:name/access', async c => {
   if (!app) {
     throw new NotFoundError(`Application '${name}' not found`);
   }
+  const unloaded = unloadedConfigResponse(c, name);
+  if (unloaded) return unloaded;
 
   const ops = getPlatformOps();
   if (!ops) {
@@ -1957,6 +1971,8 @@ apps.delete('/:name/access', async c => {
   if (!app) {
     throw new NotFoundError(`Application '${name}' not found`);
   }
+  const unloaded = unloadedConfigResponse(c, name);
+  if (unloaded) return unloaded;
 
   const ops = getPlatformOps();
   if (!ops) {
@@ -2101,7 +2117,8 @@ apps.put('/:name/capabilities', async c => {
   });
   if (!updatedConfig) {
     // A config that could not be loaded is not "not found": say what it is. The key is revoked by now.
-    if (suspended?.reason === 'config-unreadable') return appSuspendedResponse(c, suspended);
+    const unloaded = unloadedConfigResponse(c, name);
+    if (unloaded) return unloaded;
     // App exists in state but has no persisted config yet — nothing to grant against.
     throw new NotFoundError(`Application '${name}' not found`);
   }

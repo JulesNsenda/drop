@@ -2930,6 +2930,7 @@ describe('expandMonorepo (M2: monorepo -> per-service app expansion)', () => {
       (platform as any).router = { addRoute };
       (platform as any).appConfigService = {
         getDomainOwners: jest.fn().mockReturnValue(new Map()),
+        getUnreadableFiles: jest.fn().mockReturnValue([]),
         getConfig: jest.fn().mockReturnValue({ group: 'ezsign' }),
         updateConfig: jest.fn(),
       };
@@ -2960,6 +2961,7 @@ describe('expandMonorepo (M2: monorepo -> per-service app expansion)', () => {
       (platform as any).router = { addRoute };
       (platform as any).appConfigService = {
         getDomainOwners: jest.fn().mockReturnValue(new Map()),
+        getUnreadableFiles: jest.fn().mockReturnValue([]),
         getConfig: jest.fn().mockReturnValue({ group: 'ezsign' }),
         updateConfig: jest.fn(),
       };
@@ -2990,6 +2992,7 @@ describe('expandMonorepo (M2: monorepo -> per-service app expansion)', () => {
       (platform as any).router = { addRoute: jest.fn().mockResolvedValue(undefined) };
       (platform as any).appConfigService = {
         getDomainOwners: jest.fn().mockReturnValue(new Map()),
+        getUnreadableFiles: jest.fn().mockReturnValue([]),
         getConfig: jest.fn().mockReturnValue({ group: 'ezsign' }),
         updateConfig,
       };
@@ -3015,6 +3018,7 @@ describe('expandMonorepo (M2: monorepo -> per-service app expansion)', () => {
       (platform as any).router = { addRoute: jest.fn().mockResolvedValue(undefined) };
       (platform as any).appConfigService = {
         getDomainOwners: jest.fn().mockReturnValue(new Map()),
+        getUnreadableFiles: jest.fn().mockReturnValue([]),
         getConfig: jest.fn().mockReturnValue({ group: 'ezsign' }),
         updateConfig,
       };
@@ -3032,6 +3036,7 @@ describe('expandMonorepo (M2: monorepo -> per-service app expansion)', () => {
       (platform as any).router = { addRoute: jest.fn().mockResolvedValue(undefined) };
       (platform as any).appConfigService = {
         getDomainOwners: jest.fn().mockReturnValue(new Map()),
+        getUnreadableFiles: jest.fn().mockReturnValue([]),
         getConfig: jest.fn().mockReturnValue(undefined),
         updateConfig,
       };
@@ -3054,6 +3059,7 @@ describe('expandMonorepo (M2: monorepo -> per-service app expansion)', () => {
       (platform as any).router = { addRoute: jest.fn().mockResolvedValue(undefined) };
       (platform as any).appConfigService = {
         getDomainOwners: jest.fn().mockReturnValue(new Map()),
+        getUnreadableFiles: jest.fn().mockReturnValue([]),
         // No `route` on disk (no drop.yaml) → not same-origin this run, but a
         // stale publicUrl from a previous same-origin run is present.
         getConfig: jest.fn().mockReturnValue({ group: 'ezsign', publicUrl: 'https://ezsign.dropkit.sh' }),
@@ -3081,6 +3087,7 @@ describe('expandMonorepo (M2: monorepo -> per-service app expansion)', () => {
       (platform as any).router = { addRoute: jest.fn().mockResolvedValue(undefined) };
       (platform as any).appConfigService = {
         getDomainOwners: jest.fn().mockReturnValue(new Map()),
+        getUnreadableFiles: jest.fn().mockReturnValue([]),
         getConfig: jest.fn().mockReturnValue({ group: 'ezsign' }),
         updateConfig,
       };
@@ -3101,6 +3108,7 @@ describe('expandMonorepo (M2: monorepo -> per-service app expansion)', () => {
       (platform as any).router = { addRoute };
       (platform as any).appConfigService = {
         getDomainOwners: jest.fn().mockReturnValue(new Map()),
+        getUnreadableFiles: jest.fn().mockReturnValue([]),
         getConfig: jest.fn().mockReturnValue(undefined),
         updateConfig: jest.fn(),
       };
@@ -3135,6 +3143,7 @@ describe('expandMonorepo (M2: monorepo -> per-service app expansion)', () => {
         (platform as any).router = { addRoute };
         (platform as any).appConfigService = {
           getDomainOwners: jest.fn().mockReturnValue(new Map()),
+          getUnreadableFiles: jest.fn().mockReturnValue([]),
           getConfig: jest.fn().mockReturnValue(undefined),
           updateConfig: jest.fn(),
         };
@@ -3167,6 +3176,7 @@ describe('expandMonorepo (M2: monorepo -> per-service app expansion)', () => {
             updateConfig: jest.fn(),
             updateSystemConfig: jest.fn().mockResolvedValue(undefined),
             getDomainOwners: jest.fn().mockReturnValue(new Map()),
+            getUnreadableFiles: jest.fn().mockReturnValue([]),
           };
           (platform as any).stateManager = {
             getApp: jest.fn().mockReturnValue({ customDomain: 'x.dashboard.dropkit.sh' }),

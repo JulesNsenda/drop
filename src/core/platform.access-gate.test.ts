@@ -64,6 +64,7 @@ describe('platform access-gate refusals (DROP-152)', () => {
       // Reached by the custom-domain ownership guard; an empty map means
       // "unclaimed", which is what the cases here want.
       getDomainOwners: jest.fn().mockReturnValue(new Map<string, string>()),
+      getUnreadableFiles: jest.fn().mockReturnValue([]),
     };
     (platform as unknown as Record<string, unknown>).stateManager = {
       updateApp,

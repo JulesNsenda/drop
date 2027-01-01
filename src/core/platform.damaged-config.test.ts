@@ -247,7 +247,7 @@ interface Running {
   handleConfigureRoute: (name: string, port: number) => Promise<void>;
   enforceSuspensions: (opts: { quiet: boolean }) => Promise<void>;
   redeployApp: (name: string, actor: object) => Promise<unknown>;
-  logger: { warn: (message: string, context?: string) => void };
+  logger: Record<'info' | 'warn' | 'error', (message: string, context?: string) => void>;
 }
 
 async function waitFor(predicate: () => boolean, timeoutMs = 8000): Promise<void> {
@@ -425,6 +425,11 @@ describe('an app with a damaged config across restarts (booted platform)', () =>
     expect(refusal.messageFor(true)).toContain("'board.yaml.unreadable-*'");
     expect(refusal.messageFor(false)).toContain('saved settings could not be loaded');
     expect(refusal.messageFor(false)).not.toContain('yaml');
+    expect(refusal.messageFor(true)).toContain("rename it back to 'board.yaml', or remove it");
+    expect(refusal.messageFor(false)).toContain('repair the settings file and restore its name, or remove it');
+    for (const text of [refusal.messageFor(true), refusal.messageFor(false)]) {
+      expect(text).toContain("discards the app's access rule, API scopes and domains");
+    }
     // The other app restarts as before.
     await expect(platform!.restartApp('other')).resolves.toMatchObject({ status: 'running' });
   }, 60000);
@@ -507,6 +512,7 @@ describe('an app with a damaged config across restarts (booted platform)', () =>
     await damage('board');
     await boot();
     await writeApp('other', { 'drop.yaml': 'domains:\n  - board.localhost\n  - mine.example.com\n' });
+    const warn = jest.spyOn(running().logger, 'warn');
 
     await running().router.removeRoutesForApp('other');
     await route('other');
@@ -515,8 +521,11 @@ describe('an app with a damaged config across restarts (booted platform)', () =>
       .router.getRoutes()
       .filter((r) => r.owner === 'other')
       .map((r) => (r as { hostname?: string }).hostname);
-    expect(hosts).toContain('mine.example.com');
-    expect(hosts).not.toContain('board.localhost');
+    // The other one is withheld too, as any new domain is while a config is unreadable.
+    expect(hosts).toEqual(['other.localhost']);
+    expect(warn.mock.calls.map(([message]) => message)).toContainEqual(
+      expect.stringContaining("Refusing domain 'board.localhost' for other: already claimed")
+    );
   }, 60000);
 
   it('is held while the suspension store cannot be read', async () => {
@@ -595,6 +604,129 @@ describe('an app with a damaged config across restarts (booted platform)', () =>
     expect(fakeRuntime.runningNames().sort()).toEqual(['board', 'other']);
   }, 60000);
 
+  const setDropYaml = (name: string, domains: string[]): Promise<void> =>
+    fs.writeFile(path.join(webappsDir, name, 'drop.yaml'), `domains: [${domains.join(', ')}]\n`);
+  const domainsOf = (name: string): string[] | undefined => running().appConfigService.getConfig(name)?.domains;
+  const hostsOf = (name: string): Array<string | undefined> =>
+    running()
+      .router.getRoutes()
+      .filter((r) => r.owner === name)
+      .map((r) => (r as { hostname?: string }).hostname)
+      .sort();
+
+  it('gives no app a domain it does not hold yet while any config is unreadable', async () => {
+    await boot();
+    await deploy('board');
+    await deploy('other');
+    await setDropYaml('board', ['shop.example.com']);
+    await setDropYaml('other', ['own.example.com']);
+    await route('board');
+    await route('other');
+    await shutDown();
+    await damage('board');
+    const listed = ['own.example.com', 'other.localhost', 'seen.example.com'];
+    await setDropYaml('other', [...listed, 'shop.example.com', 'new.example.com']);
+    await boot();
+    await getStateManager().updateApp('other', { customDomain: 'seen.example.com' });
+    await running().appConfigService.updateSystemConfig('other', {
+      customDomainVerified: { domain: 'seen.example.com', verifiedAt: 'x' },
+    });
+    const warn = jest.spyOn(running().logger, 'warn');
+
+    expect(await route('other')).toBe(true);
+
+    expect(hostsOf('other')).toEqual([...listed].sort());
+    expect(domainsOf('other')).toEqual(listed);
+    const withheld = warn.mock.calls.filter(([message]) => message.includes('new domain(s)'));
+    expect(withheld).toHaveLength(1);
+    expect(withheld[0][0]).toContain('new domain(s) shop.example.com, new.example.com:');
+    expect(withheld[0][0]).toContain('config could not be loaded');
+
+    await shutDown();
+    await repair('board');
+    await boot();
+    await route('other');
+
+    // The free one is picked up; the repaired app's stays its own.
+    expect(domainsOf('other')).toEqual([...listed, 'new.example.com']);
+    expect(domainsOf('board')).toEqual(['shop.example.com']);
+  }, 90000);
+
+  const HELD_TEXT = 'saved settings could not be loaded';
+
+  it('drops the text and is deployed again once nothing holds it, a stopped app staying stopped', async () => {
+    await boot();
+    await deploy('board');
+    await deploy('other');
+    await deploy('third');
+    await fakeRuntime.delete('third');
+    await getStateManager().setAppStatus('third', 'stopped', { error: 'boom' });
+    await shutDown();
+    await damage('board');
+    await damage('other');
+    await boot();
+    await getStateManager().setAppStatus('other', 'stopped');
+    expect(appOf('other').error).toContain(HELD_TEXT);
+    await shutDown();
+    // Still held: the text of a stopped app stays.
+    await boot();
+    expect(appOf('other').error).toContain(HELD_TEXT);
+    await shutDown();
+    await repair('board');
+    await repair('other');
+    // Seen right after boot: the store cannot answer, so nothing else rewrites the status.
+    await fs.writeFile(path.join(tempDir, 'data', 'drop-svc', 'suspensions.json'), '{not json');
+
+    await boot();
+
+    expect(appOf('board').error ?? '').not.toContain(HELD_TEXT);
+    expect(appOf('board').status).not.toBe('errored');
+    expect(appOf('other').status).toBe('stopped');
+    expect(appOf('other').error).toBeUndefined();
+    expect(appOf('third').error).toBe('boom');
+  }, 90000);
+
+  it('is stopped and marked when the set-aside file spells its name in another case', async () => {
+    await deployTwoAndStop();
+    await fs.writeFile(path.join(configDir, 'Board.yaml.unreadable-1'), DAMAGE);
+
+    await boot();
+
+    expect(fakeRuntime.runningNames()).toEqual(['other']);
+    expect(appOf('board').status).toBe('errored');
+    expect(appOf('board').error).toContain(HELD_TEXT);
+  }, 60000);
+
+  it('reads errored as soon as a never-seen app is detected', async () => {
+    await fs.mkdir(configDir, { recursive: true });
+    await fs.writeFile(path.join(configDir, 'fresh.yaml.unreadable-1'), DAMAGE);
+    await writeApp('fresh');
+    await boot();
+    const warn = jest.spyOn(running().logger, 'warn');
+
+    detect('fresh');
+    await settle();
+
+    expect(warn.mock.calls.map(([message]) => message)).toContainEqual(
+      expect.stringContaining("rename it back to 'fresh.yaml', or remove it")
+    );
+    expect(appOf('fresh')).toMatchObject({ status: 'errored' });
+    expect(appOf('fresh').error).toContain(HELD_TEXT);
+    expect(await listConfigs()).toEqual(['fresh.yaml.unreadable-1']);
+  }, 60000);
+
+  it('writes no state on a second enforcement pass', async () => {
+    await deployTwoAndStop();
+    await damage('board');
+    await boot();
+    await running().enforceSuspensions({ quiet: true });
+    const writes = [jest.spyOn(getStateManager(), 'setAppStatus'), jest.spyOn(getStateManager(), 'updateApp')];
+
+    await running().enforceSuspensions({ quiet: true });
+
+    for (const write of writes) expect(write.mock.calls.filter(([name]) => name === 'board')).toEqual([]);
+  }, 60000);
+
   describe('a monorepo group', () => {
     const ROOT = 'services:\n  api:\n    path: api\n    type: static\n  web:\n    path: web\n    type: static\n';
     const sources = { 'drop.yaml': ROOT, 'api/index.html': 'api v1', 'web/index.html': 'web v1' };
@@ -628,8 +760,15 @@ describe('an app with a damaged config across restarts (booted platform)', () =>
 
       await boot();
       if (gone) await getStateManager().removeApp('shop-api');
+      const warn = jest.spyOn(running().logger, 'warn');
       detect('shop');
       await settle();
+
+      if (!gone) {
+        expect(warn.mock.calls.map(([message]) => message)).toContainEqual(
+          expect.stringContaining("rename it back to 'shop-api.yaml', or remove it")
+        );
+      }
 
       if (gone) await expect(childPage('shop-api')).rejects.toThrow();
       else expect(await childPage('shop-api')).toBe('api v1');
@@ -637,6 +776,63 @@ describe('an app with a damaged config across restarts (booted platform)', () =>
       expect(await listConfigs()).not.toContain('shop-api.yaml');
       expect(fakeRuntime.runningNames()).toEqual(['shop-web']);
       expect(refusalForApp('shop')).toBeNull();
+    }, 90000);
+
+    it('is refused to an untrusted container while a member it cannot vouch for is damaged', async () => {
+      await boot();
+      await deploy('zed');
+      const state = getStateManager();
+      await state.updateApp('zed', { group: 'shop' });
+      await writeApp('shop', sources);
+      await state.registerApp('shop', path.join(webappsDir, 'shop'), 'static');
+      await state.updateApp('shop', { userId: 'tenant-1' });
+      // The owner's own member first, so the first claimant found is not the damaged one.
+      await state.registerApp('aaa', path.join(webappsDir, 'aaa'), 'static');
+      await state.updateApp('aaa', { userId: 'tenant-1', group: 'shop' });
+      await shutDown();
+      await damage('zed');
+      await boot();
+      const error = jest.spyOn(running().logger, 'error');
+
+      detect('shop');
+      await settle();
+
+      expect(error.mock.calls.map(([message]) => message)).toContainEqual(
+        expect.stringContaining("already held by 'zed'")
+      );
+      expect(await listConfigs()).not.toContain('shop-api.yaml');
+    }, 90000);
+
+    it('refuses the redeploy of a container whose group name is held, naming the app and its file', async () => {
+      await boot();
+      await writeApp('repo', { ...sources, 'drop.yaml': `name: shop\n${ROOT}` });
+      await getStateManager().registerApp('repo', path.join(webappsDir, 'repo'), 'static');
+      detect('repo');
+      await waitFor(
+        () => getStateManager().getApp('shop-api')?.status === 'running' && running().appsInProgress.size === 0
+      );
+      await shutDown();
+      await fs.writeFile(path.join(configDir, 'shop.yaml.unreadable-1'), DAMAGE);
+      await boot();
+      const info = jest.spyOn(running().logger, 'info');
+
+      const redeploy = await running().redeployApp('repo', {});
+
+      expect(redeploy).toEqual({
+        refused: expect.objectContaining({ code: 'APP_SUSPENDED', suspension: reason, via: 'shop' }),
+      });
+      const refusal = new AppSuspendedError('repo', reason, 'shop');
+      expect(refusal.messageFor(true)).toContain("the saved settings of 'shop' could not be loaded");
+      expect(refusal.messageFor(true)).toContain("'shop.yaml.unreadable-*'");
+      expect(refusal.messageFor(false)).toContain("the saved settings of 'shop' could not be loaded");
+      expect(refusal.messageFor(false)).not.toContain('yaml');
+
+      detect('repo');
+      await settle();
+
+      const logged = info.mock.calls.map(([message]) => message).filter((m) => m.startsWith("Not expanding 'repo'"));
+      expect(logged).toContainEqual(expect.stringContaining("the config of 'shop' could not be loaded"));
+      expect(logged.join()).not.toContain('suspen');
     }, 90000);
 
     it('does not expand a damaged container, and leaves its running services up', async () => {

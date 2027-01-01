@@ -39,6 +39,8 @@ import { getDaemonStatus } from './serve';
 import * as pm2Client from '../../managers/process/pm2-client';
 import { DROP_SVC_FILES } from './backup';
 import { superuserPasswordPath } from '../../managers/database/superuser-auth';
+import { appNameOfListedFile, isSetAsideFile, unreadableRemedy } from '../../managers/app/app-config';
+import { printableName } from '../../utils/printable-name';
 
 const isWindows = process.platform === 'win32';
 const DEFAULT_DROP_ROOT = isWindows ? 'C:\\drop' : '/var/drop';
@@ -494,6 +496,16 @@ export function createRestoreCommand(): Command {
               }
             }
           }
+        }
+
+        // A set-aside file left in the destination still holds its app at the next start.
+        const appconfDest = path.join(dropRoot, 'data', 'appconf', 'webapps');
+        for (const file of (await fs.readdir(appconfDest).catch(() => [] as string[])).filter(isSetAsideFile)) {
+          const app = printableName(appNameOfListedFile(file) ?? '');
+          output.warn(
+            `data/appconf/webapps/${printableName(file)} is still set aside: app '${app}' is held, not started ` +
+              `or routed, even if '${app}.yaml' was restored beside it. To lift that, ${unreadableRemedy(app)}.`
+          );
         }
 
         // 7. Summary.

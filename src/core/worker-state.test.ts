@@ -217,11 +217,13 @@ describe('workerStateViolations', () => {
     expect(lines[0]).toMatch(/^App 'shop'/);
     expect(lines[1]).toMatch(/data\/appconf\/webapps\/api\.yml\.unreadable-100 could not be loaded/);
     expect(lines[2]).toMatch(/data\/appconf\/webapps\/web\.yaml\.unreadable-200 could not be loaded/);
-    expect(lines[1]).toMatch(/may be running without its access rule/);
+    expect(lines[1]).toMatch(/that app is held: not started, not routed/);
     expect(lines[1]).toMatch(/Stop DROP \(this takes every app offline\), then repair the file/);
     expect(lines[1]).toMatch(/newer file of that name may exist by then/);
     expect(lines[1]).toMatch(/do not overwrite it, then delete the set-aside file\)/);
-    expect(lines[1]).toMatch(/remove it if the app has been deleted since\. Then restart DROP\.$/);
+    expect(lines[1]).toMatch(
+      /remove it if the app has been deleted since \(removing it discards the app's access rule, API scopes and domains\)\. Then restart DROP\.$/
+    );
   });
 
   it('shows an unusual file name safely, and not as a path', () => {

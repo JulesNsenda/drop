@@ -37,10 +37,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   config). Whatever was still running of it is stopped. It reads as `errored`, and deploying,
   starting or restarting it is refused, saying its saved settings could not be loaded
   (`APP_SUSPENDED` in the API); `drop deploy --git` still clones into a free folder, which
-  the platform then does not deploy.
+  the platform then does not deploy. Removing the file discards the app's access rule, API
+  scopes and domains. Access and sharing requests for the app are refused the same way, and
+  `drop restore` names any set-aside file it leaves behind.
   Unsuspending does not lift this, and deleting the app removes the set-aside file. Other
-  apps are not affected, including the rest of its monorepo group. A file already set aside
-  and left beside a newer `<app>.yaml` holds the app too: check it and remove it.
+  apps keep running, including the rest of its monorepo group, but **while any app's config
+  cannot be loaded no app gets a new custom domain**: not from `drop.yaml` `domains`, and
+  none is newly verified. Each keeps the domains it already has, and a redeploy after the
+  repair picks a new one up. A monorepo owned by a non-admin is also not expanded while a
+  held app of another owner is in its group. A file already set aside and left beside a
+  newer `<app>.yaml` holds the app too: check it and remove it.
 
 ### Added
 
