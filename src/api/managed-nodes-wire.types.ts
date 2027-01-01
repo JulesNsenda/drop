@@ -36,6 +36,8 @@ export interface ManagedNodeStatus {
   version?: string;
   isolation?: string;
   domainSuffix?: string;
+  /** Its public IP addresses. Empty when it has none on itself; absent from a version that does not say. */
+  publicAddresses?: string[];
   /** Which reads the worker offers a main server (`PRIVATE_SURFACE_VERSION` there). */
   surfaceVersion?: number;
 }
@@ -64,6 +66,8 @@ export interface NodeApp {
   framework?: string;
   /** Always http(s). */
   url?: string;
+  /** Set on the worker, and served once verified there. */
+  customDomain?: string;
   createdAt?: string;
   updatedAt?: string;
   lastDeployedAt?: string;

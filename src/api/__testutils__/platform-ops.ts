@@ -44,6 +44,7 @@ export function makePlatformOpsStub(overrides?: Partial<PlatformOps>): PlatformO
       version: '0.0.0-test',
       isolation: 'none',
       domainSuffix: 'localhost',
+      publicAddresses: [],
       apiCompat: { min: 1, max: 1 },
       surfaceVersion: 1,
       instanceId: null,

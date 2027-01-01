@@ -74,6 +74,8 @@ export interface NodeStatus extends NodeRoleStatus {
   version: string;
   isolation: 'none' | 'docker';
   domainSuffix: string;
+  /** Where DNS records for its apps should point: `DROP_PUBLIC_IPS`, else its interfaces. Empty behind NAT. */
+  publicAddresses: string[];
   apiCompat: NodeApiCompat;
   /** Which set of routes the private door offers; it changes whenever that set does. */
   surfaceVersion: number;

@@ -10,8 +10,9 @@
 import * as crypto from 'crypto';
 import * as os from 'os';
 import type { IncomingMessage } from 'http';
+import { isIP } from 'net';
 import type { ManagedNode, ManagedNodeState, ManagedNodeStatus, NodeAppsList } from '../../api/managed-nodes-wire.types';
-import { APP_READS_SURFACE_VERSION, APP_WRITES_SURFACE_VERSION } from '../../api/private-surface';
+import { APP_DOMAINS_SURFACE_VERSION, APP_READS_SURFACE_VERSION, APP_WRITES_SURFACE_VERSION } from '../../api/private-surface';
 import { NODE_API_COMPAT } from '../../core/node-description';
 import type { InterfaceMap } from '../../core/node-interface';
 import { canonicalHost, isLinkLocalAddress, isLoopbackHost, isV4MappedV6, isWildcardHost } from '../../utils/ip-address';
@@ -74,6 +75,8 @@ export interface NodeWrite {
   method: 'POST' | 'PUT' | 'DELETE';
   path: string;
   body?: AskOptions['body'];
+  /** The first surface version that offers this route, when it is not that of the writes. */
+  since?: number;
 }
 
 export interface NodeInput {
@@ -276,8 +279,8 @@ export class NodeRegistry {
    * own reason when it says no. When no answer comes back after the request was
    * sent, nobody here can know whether it took effect, and the message says so.
    */
-  async write(id: string, { method, path, body }: NodeWrite): Promise<unknown> {
-    const { record, apiKey } = await this.reachable(id, APP_WRITES_SURFACE_VERSION);
+  async write(id: string, { method, path, body, since = APP_WRITES_SURFACE_VERSION }: NodeWrite): Promise<unknown> {
+    const { record, apiKey } = await this.reachable(id, since);
     try {
       const answer = await this.ask(record.address, record.port, apiKey, {
         method,
@@ -349,10 +352,11 @@ export class NodeRegistry {
 
   /**
    * `GET` a path of the worker's private surface and return the envelope's
-   * `data`. `path` is built by the caller from validated parts.
+   * `data`. `path` is built by the caller from validated parts; `since` is the
+   * first surface version that offers it.
    */
-  async read(id: string, path: string): Promise<unknown> {
-    const { record, apiKey } = await this.reachable(id, APP_READS_SURFACE_VERSION);
+  async read(id: string, path: string, since = APP_READS_SURFACE_VERSION): Promise<unknown> {
+    const { record, apiKey } = await this.reachable(id, since);
     const answer = await this.ask(record.address, record.port, apiKey, {
       path,
       timeoutMs: READ_TIMEOUT_MS,
@@ -385,7 +389,12 @@ export class NodeRegistry {
       throw new NodeUnavailableError(status.state, status.message ?? `${name} cannot be used right now.`);
     }
     if ((status.surfaceVersion ?? 0) < surfaceVersion) {
-      const what = surfaceVersion === APP_READS_SURFACE_VERSION ? 'show its apps here' : 'be changed from here';
+      const what =
+        surfaceVersion >= APP_DOMAINS_SURFACE_VERSION
+          ? 'have custom domains managed from here'
+          : surfaceVersion === APP_READS_SURFACE_VERSION
+            ? 'show its apps here'
+            : 'be changed from here';
       throw new NodeUnavailableError('incompatible', `DROP on ${name} is too old to ${what}. Upgrade it.`);
     }
     // The tunnel may have gone down since that check.
@@ -536,6 +545,9 @@ export class NodeRegistry {
       version: textOf(data.version),
       isolation: textOf(data.isolation),
       domainSuffix: textOf(data.domainSuffix),
+      publicAddresses: Array.isArray(data.publicAddresses)
+        ? data.publicAddresses.filter((a): a is string => typeof a === 'string' && isIP(a) !== 0).slice(0, 8)
+        : undefined,
       surfaceVersion: typeof data.surfaceVersion === 'number' ? data.surfaceVersion : undefined,
     };
     const answered = (state: ManagedNodeState, message?: string): ManagedNodeStatus => ({

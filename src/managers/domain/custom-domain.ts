@@ -23,6 +23,7 @@
 
 import { Resolver } from 'dns/promises';
 import * as dns from 'dns/promises';
+import { ownPublicAddresses } from '../../utils/public-addresses';
 import { isReservedHost, platformHostProblem } from '../../utils/reserved-hosts';
 
 /** Same format rule both existing writers applied. */
@@ -98,26 +99,34 @@ export function dnsInstructions(
  * This platform's public addresses: `DROP_PUBLIC_IPS` (comma-separated) when
  * set — the answer for a box behind NAT, whose own hostname may resolve to an
  * address DNS records should not use — otherwise whatever the platform's own
- * public host resolves to. Empty when neither is known.
+ * public host resolves to, otherwise the public addresses on its interfaces (a
+ * worker has no public host). Empty when none is known.
  */
 export async function platformAddresses(
   publicUrl: string | undefined,
-  lookup: (host: string) => Promise<string[]> = defaultLookup
+  lookup: (host: string) => Promise<string[]> = defaultLookup,
+  own: () => string[] = ownPublicAddresses
 ): Promise<string[]> {
-  const configured = (process.env.DROP_PUBLIC_IPS ?? '')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  if (configured.length > 0) return unique(configured);
-  if (!publicUrl) return [];
-  let host: string;
+  const configured = configuredAddresses();
+  if (configured.length > 0) return configured;
+  let host = '';
   try {
-    host = new URL(publicUrl).hostname;
+    host = new URL(publicUrl ?? '').hostname;
   } catch {
-    return [];
+    // none set, or not a URL
   }
-  if (!host || host === 'localhost') return [];
-  return unique(await lookup(host).catch(() => []));
+  const resolved = host && host !== 'localhost' ? unique(await lookup(host).catch(() => [])) : [];
+  return resolved.length > 0 ? resolved : unique(own());
+}
+
+/** What this server can say of its public addresses without asking DNS: `DROP_PUBLIC_IPS`, else its interfaces. */
+export function knownPublicAddresses(): string[] {
+  const configured = configuredAddresses();
+  return configured.length > 0 ? configured : ownPublicAddresses();
+}
+
+function configuredAddresses(): string[] {
+  return unique((process.env.DROP_PUBLIC_IPS ?? '').split(',').map((s) => s.trim()).filter(Boolean));
 }
 
 /** What DNS says about `domain`, reduced to what a caller may be told. */
