@@ -27,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.10.0] - 2027-01-01
+
 ### Added
 
 - **Custom domains of a worker's apps are managed from the main dashboard** (#452). The
@@ -36,7 +38,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   version for it. See [Domains and certificates of a worker](docs/MULTI-NODE.md).
 - **The Nodes page shows each worker's public IP address**, the one its DNS records should
   point at. `GET /api/v1/admin/node` reports it as `publicAddresses`.
-
 - **One command makes an installed DROP a worker** (#453): `install.sh
   --worker=<tunnel address>` on the worker and `install.sh --main-node` on the main server.
   It checks everything first, and puts the old settings back if DROP does not start as a

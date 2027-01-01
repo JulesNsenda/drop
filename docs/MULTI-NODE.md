@@ -206,8 +206,8 @@ cuts the tunnel for a moment. Undo: put the old file back and restart again.
 ## The short way
 
 `install.sh` does steps 3 to 7 in one command. Do steps 1 and 2 first: DROP
-1.9.0 or later, and a working tunnel. Use the `install.sh` of a release that
-has these options (the one after 1.9.0). Download it; do not run the copy in
+1.9.0 or later, and a working tunnel. Use the `install.sh` of release 1.10.0 or
+later. Download it; do not run the copy in
 `/opt/drop` as root, because the `drop` user can change that one.
 
 ```bash
