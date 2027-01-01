@@ -3,6 +3,7 @@
  * worker binds its listeners with.
  */
 import {
+  FORWARDED_SURFACE_PATHS,
   FORWARDING_HEADERS,
   PRIVATE_SURFACE_PATHS,
   RefusalLog,
@@ -16,6 +17,11 @@ import {
 describe('private surface', () => {
   it('is exactly health and the node description', () => {
     expect([...PRIVATE_SURFACE_PATHS].sort()).toEqual(['/api/v1/admin/node', '/api/v1/health']);
+  });
+
+  it('the forwarded surface is health alone, and never holds a path a mesh peer may not read', () => {
+    expect([...FORWARDED_SURFACE_PATHS]).toEqual(['/api/v1/health']);
+    expect(FORWARDED_SURFACE_PATHS.filter(path => !PRIVATE_SURFACE_PATHS.includes(path))).toEqual([]);
   });
 
   it.each(['GET', 'HEAD'])('allows %s on each allowed path', method => {
@@ -45,13 +51,23 @@ describe('private surface', () => {
 });
 
 describe('requestAllowed (both path parsers must agree)', () => {
+  const privateAllowed = (request: Request): boolean => requestAllowed(request, PRIVATE_SURFACE_PATHS);
+
+  it('judges by the list it is given', () => {
+    const node = new Request('http://x/api/v1/admin/node');
+    expect(requestAllowed(node, PRIVATE_SURFACE_PATHS)).toBe(true);
+    expect(requestAllowed(node, FORWARDED_SURFACE_PATHS)).toBe(false);
+    expect(requestAllowed(new Request('http://x/api/v1/health'), FORWARDED_SURFACE_PATHS)).toBe(true);
+    expect(requestAllowed(new Request('http://x/api/v1/health'), [])).toBe(false);
+  });
+
   it.each(['/api/v1/health', '/api/v1/health?verbose=1', '/api/v1/admin/node'])('admits GET %s', path => {
-    expect(requestAllowed(new Request(`http://x${path}`))).toBe(true);
+    expect(privateAllowed(new Request(`http://x${path}`))).toBe(true);
   });
 
   it('admits HEAD but not POST', () => {
-    expect(requestAllowed(new Request('http://x/api/v1/health', { method: 'HEAD' }))).toBe(true);
-    expect(requestAllowed(new Request('http://x/api/v1/health', { method: 'POST' }))).toBe(false);
+    expect(privateAllowed(new Request('http://x/api/v1/health', { method: 'HEAD' }))).toBe(true);
+    expect(privateAllowed(new Request('http://x/api/v1/health', { method: 'POST' }))).toBe(false);
   });
 
   it.each([
@@ -61,7 +77,7 @@ describe('requestAllowed (both path parsers must agree)', () => {
     ['a double slash', '//api/v1/health'],
     ['a path parameter', '/api/v1/health;a'],
   ])('refuses %s', (_label, path) => {
-    expect(requestAllowed(new Request(`http://x${path}`))).toBe(false);
+    expect(privateAllowed(new Request(`http://x${path}`))).toBe(false);
   });
 
   it.each(['http://x/a/../api/v1/health', 'http://x/api/v1/%2e%2e/v1/health', 'http://x/api/v1/admin/x/%2E%2E/node'])(
@@ -70,13 +86,13 @@ describe('requestAllowed (both path parsers must agree)', () => {
       // The node server's request.url is already normalised, but a url that was
       // not would split the parsers: URL collapses the dot segments (encoded
       // too) into an allowed path, while Hono's getPath keeps them.
-      expect(requestAllowed({ url, method: 'GET' } as unknown as Request)).toBe(false);
+      expect(privateAllowed({ url, method: 'GET' } as unknown as Request)).toBe(false);
     }
   );
 
   it('refuses a request whose url cannot be parsed, without throwing', () => {
-    expect(requestAllowed({ url: 'not a url', method: 'GET' } as unknown as Request)).toBe(false);
-    expect(requestAllowed({} as unknown as Request)).toBe(false);
+    expect(privateAllowed({ url: 'not a url', method: 'GET' } as unknown as Request)).toBe(false);
+    expect(privateAllowed({} as unknown as Request)).toBe(false);
   });
 });
 
@@ -244,31 +260,117 @@ describe('createPrivateFetch', () => {
 
 describe('isNetworkRequest (what a worker loopback listener takes for the network)', () => {
   const LOCAL = '127.0.0.1';
-  const withHeaders = (headers: Record<string, string> | [string, string][]): Request => new Request('http://x/api/v1/apps', { headers });
+  const LOCAL_HOST = { host: 'localhost:3000' };
+  type HeaderList = Record<string, string> | [string, string][];
+  const withHeaders = (headers: HeaderList): Request => new Request('http://x/api/v1/apps', { headers });
+  /** A request addressed to this machine, as a local caller sends it, plus these headers. */
+  const localWith = (headers: Record<string, string>): Request => withHeaders({ ...LOCAL_HOST, ...headers });
 
   it('names the three headers a proxy adds', () => {
     expect([...FORWARDING_HEADERS].sort()).toEqual(['forwarded', 'x-forwarded-for', 'x-forwarded-host']);
   });
 
-  it.each(['127.0.0.1', '::1', '::ffff:127.0.0.1'])('a request from %s with no forwarding header is local', remote => {
-    expect(isNetworkRequest(withHeaders({ authorization: 'Bearer x', 'x-real-ip': '1.2.3.4' }), remote)).toBe(false);
+  it.each(['127.0.0.1', '::1', '::ffff:127.0.0.1'])(
+    'a request from %s to a loopback name, with no forwarding header, is local',
+    remote => {
+      expect(isNetworkRequest(localWith({ authorization: 'Bearer x', 'x-real-ip': '1.2.3.4' }), remote)).toBe(false);
+    }
+  );
+
+  describe('the Host it was addressed to', () => {
+    it.each([
+      'localhost',
+      'localhost:3000',
+      'LOCALHOST:3000',
+      'LocalHost',
+      '127.0.0.1',
+      '127.0.0.1:3000',
+      '127.0.0.1:65535',
+      '[::1]',
+      '[::1]:3000',
+      ' localhost:8080 ',
+    ])('%j is a loopback name: local', host => {
+      expect(isNetworkRequest(withHeaders({ host }), LOCAL)).toBe(false);
+    });
+
+    it.each([
+      'worker.example.com',
+      'worker.example.com:443',
+      'localhost.example.com',
+      'evil-localhost',
+      'localhost.',
+      'localhost:',
+      'localhost:abc',
+      'localhost:3000:3000',
+      'localhost:3000/x',
+      'localhost@evil.example',
+      'evil.example#localhost',
+      'localhost, evil.example',
+      '127.0.0.2',
+      '127.0.0.1.example.com',
+      '0.0.0.0',
+      '10.99.0.2:3000',
+      '::1',
+      '[::1',
+      '[::ffff:127.0.0.1]',
+      '[0:0:0:0:0:0:0:1]',
+      'drop-host:3000',
+      '',
+    ])('%j is not: network', host => {
+      expect(isNetworkRequest(withHeaders({ host }), LOCAL)).toBe(true);
+    });
+
+    it('a request with no Host is network', () => {
+      expect(isNetworkRequest(withHeaders({}), LOCAL)).toBe(true);
+    });
+
+    it('a Host sent twice is network, though each value is a loopback name', () => {
+      expect(
+        isNetworkRequest(
+          withHeaders([
+            ['host', 'localhost'],
+            ['host', 'localhost'],
+          ]),
+          LOCAL
+        )
+      ).toBe(true);
+    });
+
+    // A Caddy site on `bind unix/...` cannot parse its client's address and adds no forwarding header.
+    it.each([
+      ['the public Host Caddy passes on', { host: 'worker.example.com' }],
+      ['no Host', {}],
+    ])('a request relayed through a unix socket is network: loopback peer, no forwarding header, %s', (_label, headers) => {
+      const relayed = withHeaders(headers as Record<string, string>);
+      expect(FORWARDING_HEADERS.some(name => relayed.headers.has(name))).toBe(false);
+      for (const peer of ['127.0.0.1', '::1']) expect(isNetworkRequest(relayed, peer)).toBe(true);
+    });
+
+    it('a loopback Host does not make a forwarded request local', () => {
+      expect(isNetworkRequest(localWith({ 'x-forwarded-for': '203.0.113.7' }), LOCAL)).toBe(true);
+    });
+
+    it('a loopback Host does not make a request from another host local', () => {
+      expect(isNetworkRequest(localWith({}), '10.99.0.9')).toBe(true);
+    });
   });
 
   it.each(FORWARDING_HEADERS)('%s alone makes it network', name => {
-    expect(isNetworkRequest(withHeaders({ [name]: '203.0.113.7' }), LOCAL)).toBe(true);
+    expect(isNetworkRequest(localWith({ [name]: '203.0.113.7' }), LOCAL)).toBe(true);
   });
 
   it.each(FORWARDING_HEADERS)('an empty %s still counts: presence is the evidence', name => {
-    expect(isNetworkRequest(withHeaders({ [name]: '' }), LOCAL)).toBe(true);
-    expect(isNetworkRequest(withHeaders({ [name]: ' \t ' }), LOCAL)).toBe(true);
+    expect(isNetworkRequest(localWith({ [name]: '' }), LOCAL)).toBe(true);
+    expect(isNetworkRequest(localWith({ [name]: ' \t ' }), LOCAL)).toBe(true);
   });
 
   it('reads the names in any casing, and sent more than once', () => {
-    expect(isNetworkRequest(withHeaders([['x-FORWARDED-for', '1.1.1.1']]), LOCAL)).toBe(true);
-    expect(isNetworkRequest(withHeaders([['FORWARDED', 'for=1.1.1.1']]), LOCAL)).toBe(true);
+    expect(isNetworkRequest(withHeaders([['Host', 'localhost'], ['x-FORWARDED-for', '1.1.1.1']]), LOCAL)).toBe(true);
+    expect(isNetworkRequest(withHeaders([['Host', 'localhost'], ['FORWARDED', 'for=1.1.1.1']]), LOCAL)).toBe(true);
     expect(
       isNetworkRequest(
         withHeaders([
+          ['Host', 'localhost'],
           ['X-Forwarded-Host', 'a'],
           ['x-forwarded-host', ''],
         ]),
@@ -279,18 +381,18 @@ describe('isNetworkRequest (what a worker loopback listener takes for the networ
 
   it('a Connection header naming them does not hide them', () => {
     const headers = { 'x-forwarded-for': '1.1.1.1', connection: 'X-Forwarded-For, close' };
-    expect(isNetworkRequest(withHeaders(headers), LOCAL)).toBe(true);
+    expect(isNetworkRequest(localWith(headers), LOCAL)).toBe(true);
   });
 
   it.each(['10.99.0.9', '172.18.0.3', '127.0.0.2', '::ffff:10.99.0.9', 'fe80::1', '', 'localhost'])(
     'a peer that is not this host (%j) is network, whatever it sends',
     remote => {
-      expect(isNetworkRequest(withHeaders({}), remote)).toBe(true);
+      expect(isNetworkRequest(localWith({}), remote)).toBe(true);
     }
   );
 
   it('an unknown peer is network', () => {
-    expect(isNetworkRequest(withHeaders({}), undefined)).toBe(true);
+    expect(isNetworkRequest(localWith({}), undefined)).toBe(true);
   });
 
   it('a request whose headers cannot be read is network, without throwing', () => {
@@ -302,12 +404,23 @@ describe('isNetworkRequest (what a worker loopback listener takes for the networ
     expect(isNetworkRequest(unreadable, LOCAL)).toBe(true);
     expect(isNetworkRequest({} as unknown as Request, LOCAL)).toBe(true);
   });
+
+  it('a request whose Host alone cannot be read is network', () => {
+    const headers = {
+      has: () => false,
+      get: () => {
+        throw new Error('bad host');
+      },
+    };
+    expect(isNetworkRequest({ headers } as unknown as Request, LOCAL)).toBe(true);
+  });
 });
 
 describe('createWorkerLoopbackFetch', () => {
   const inner = jest.fn((_request: Request, _env: unknown) => new Response('inner', { status: 200 }));
   const local = { incoming: { socket: { remoteAddress: '127.0.0.1' } } };
-  const forwarded = { 'x-forwarded-for': '203.0.113.7' };
+  const LOCAL_HOST = { host: 'localhost:3000' };
+  const forwarded = { host: 'worker.example.com', 'x-forwarded-for': '203.0.113.7' };
   let lines: string[];
   let refusals: RefusalLog;
   let wrapped: ReturnType<typeof createWorkerLoopbackFetch<unknown>>;
@@ -324,9 +437,10 @@ describe('createWorkerLoopbackFetch', () => {
     ['POST', '/api/v1/auth/login'],
     ['DELETE', '/api/v1/apps/x'],
     ['GET', '/dashboard'],
+    ['GET', '/api/v1/admin/node'],
     ['GET', '/api/v1/%68ealth'],
   ])('passes a local %s %s through with its env untouched', async (method, path) => {
-    const response = await wrapped(new Request(`http://x${path}`, { method }), local);
+    const response = await wrapped(new Request(`http://x${path}`, { method, headers: LOCAL_HOST }), local);
     expect(response.status).toBe(200);
     expect(inner.mock.calls[0][1]).toBe(local);
     expect(refusals.counts().requests).toBe(0);
@@ -335,11 +449,13 @@ describe('createWorkerLoopbackFetch', () => {
   it.each([
     ['GET', '/api/v1/apps'],
     ['POST', '/api/v1/auth/login'],
-    ['POST', '/api/v1/webhooks/github'],
+    ['POST', '/api/v1/git/webhook'],
     ['GET', '/api/v1/mcp-gateway/verify?app=x'],
     ['GET', '/api/v1/app-access/x/verify'],
     ['GET', '/dashboard'],
     ['GET', '/'],
+    ['GET', '/api/v1/admin/node'],
+    ['HEAD', '/api/v1/admin/node'],
     ['POST', '/api/v1/health'],
     ['GET', '/api/v1/health/live'],
     ['GET', '/api/v1/%68ealth'],
@@ -351,27 +467,50 @@ describe('createWorkerLoopbackFetch', () => {
     expect(refusals.counts()).toEqual({ requests: 1, connections: 0 });
   });
 
-  it('gives a forwarded request exactly what the private door gives', async () => {
-    for (const path of PRIVATE_SURFACE_PATHS) {
+  it('gives a forwarded request the forwarded surface, by GET and HEAD', async () => {
+    for (const path of FORWARDED_SURFACE_PATHS) {
       for (const method of ['GET', 'HEAD']) {
         const response = await wrapped(new Request(`http://x${path}`, { method, headers: forwarded }), local);
         expect(response.status).toBe(200);
       }
     }
-    expect(inner).toHaveBeenCalledTimes(PRIVATE_SURFACE_PATHS.length * 2);
+    expect(inner).toHaveBeenCalledTimes(FORWARDED_SURFACE_PATHS.length * 2);
     expect(refusals.counts().requests).toBe(0);
   });
 
+  it('gives a mesh-only path to a mesh peer, and not to a forwarded request', async () => {
+    const meshOnly = PRIVATE_SURFACE_PATHS.filter(path => !FORWARDED_SURFACE_PATHS.includes(path));
+    expect(meshOnly).toEqual(['/api/v1/admin/node']);
+    const privateDoor = createPrivateFetch(inner);
+    for (const path of meshOnly) {
+      expect((await privateDoor(new Request(`http://x${path}`), {})).status).toBe(200);
+      expect((await wrapped(new Request(`http://x${path}`, { headers: forwarded }), local)).status).toBe(404);
+    }
+  });
+
+  it('refuses a request that has only had its forwarding headers stripped: the Host is still the public name', async () => {
+    const stripped = new Request('http://x/api/v1/apps', { headers: { host: 'worker.example.com' } });
+    expect((await wrapped(stripped, local)).status).toBe(404);
+    expect(inner).not.toHaveBeenCalled();
+    expect(lines).toEqual(['Worker loopback door refused GET "/api/v1/apps" from "127.0.0.1"']);
+  });
+
+  it('treats a request with no Host as network', async () => {
+    expect((await wrapped(new Request('http://x/api/v1/apps'), local)).status).toBe(404);
+    expect((await wrapped(new Request('http://x/api/v1/health'), local)).status).toBe(200);
+  });
+
   it('treats a request with no peer address as network', async () => {
-    const response = await wrapped(new Request('http://x/api/v1/apps'), {});
+    const response = await wrapped(new Request('http://x/api/v1/apps', { headers: LOCAL_HOST }), {});
     expect(response.status).toBe(404);
     expect(inner).not.toHaveBeenCalled();
   });
 
   it('treats a request from another host as network, though it carries no forwarding header', async () => {
     const env = { incoming: { socket: { remoteAddress: '10.99.0.9' } } };
-    expect((await wrapped(new Request('http://x/api/v1/apps'), env)).status).toBe(404);
-    expect((await wrapped(new Request('http://x/api/v1/health'), env)).status).toBe(200);
+    expect((await wrapped(new Request('http://x/api/v1/apps', { headers: LOCAL_HOST }), env)).status).toBe(404);
+    expect((await wrapped(new Request('http://x/api/v1/admin/node', { headers: LOCAL_HOST }), env)).status).toBe(404);
+    expect((await wrapped(new Request('http://x/api/v1/health', { headers: LOCAL_HOST }), env)).status).toBe(200);
   });
 
   it('refuses a forwarded request whose url cannot be parsed instead of throwing', async () => {
@@ -380,7 +519,7 @@ describe('createWorkerLoopbackFetch', () => {
     expect(inner).not.toHaveBeenCalled();
   });
 
-  it('counts and logs under its own door, naming the peer', async () => {
+  it('counts and logs under its own door, naming the peer and who it was forwarded for', async () => {
     const privateRefusals = new RefusalLog('Private API', (_level, message) => lines.push(message));
     const privateDoor = createPrivateFetch(inner, privateRefusals);
 
@@ -391,8 +530,53 @@ describe('createWorkerLoopbackFetch', () => {
     expect(refusals.counts()).toEqual({ requests: 2, connections: 0 });
     expect(privateRefusals.counts()).toEqual({ requests: 1, connections: 0 });
     expect(lines).toEqual([
-      'Worker loopback door refused GET "/api/v1/apps" from "127.0.0.1"',
+      'Worker loopback door refused GET "/api/v1/apps" from "127.0.0.1" (forwarded for "203.0.113.7")',
       'Private API door refused GET "/api/v1/apps" from "10.99.0.9"',
     ]);
+  });
+
+  describe('the forwarded-for address in the log', () => {
+    const refusedWith = async (xff: string, path = '/api/v1/apps'): Promise<void> => {
+      const headers = { host: 'worker.example.com', 'x-forwarded-for': xff };
+      await wrapped(new Request(`http://x${path}`, { headers }), local);
+    };
+
+    it('is the last entry: the peer the nearest proxy saw, not what the client claimed', async () => {
+      await refusedWith('1.2.3.4, 10.0.0.1 ,  198.51.100.9 ');
+      expect(lines).toEqual(['Worker loopback door refused GET "/api/v1/apps" from "127.0.0.1" (forwarded for "198.51.100.9")']);
+    });
+
+    it('is left out when the header is empty', async () => {
+      await refusedWith('');
+      await refusedWith(' , ', '/dashboard');
+      expect(lines).toEqual([
+        'Worker loopback door refused GET "/api/v1/apps" from "127.0.0.1"',
+        'Worker loopback door refused GET "/dashboard" from "127.0.0.1"',
+      ]);
+    });
+
+    it('is quoted and length-capped like the peer', async () => {
+      await refusedWith(`1.1.1.1, x" [ERROR] forged ${'9'.repeat(300)}`);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toMatch(/\(forwarded for "x\\" \[ERROR\] forged 9+"\)$/);
+      expect(lines[0].length).toBeLessThan(200);
+    });
+
+    it('does not buy a caller more log lines: a new address on every request still logs once per path', async () => {
+      for (let i = 0; i < 50; i++) await refusedWith(`203.0.113.${i}`);
+      expect(lines).toEqual(['Worker loopback door refused GET "/api/v1/apps" from "127.0.0.1" (forwarded for "203.0.113.0")']);
+      expect(refusals.counts().requests).toBe(50);
+    });
+
+    it('does not fill the key table either: the cap on distinct keys counts paths, not addresses', async () => {
+      const small = new RefusalLog('Worker loopback', (_level, message) => lines.push(message), { maxKeys: 2 });
+      const door = createWorkerLoopbackFetch(inner, small);
+      for (let i = 0; i < 20; i++) {
+        const headers = { host: 'worker.example.com', 'x-forwarded-for': `203.0.113.${i}` };
+        await door(new Request('http://x/api/v1/apps', { headers }), local);
+      }
+      await door(new Request('http://x/dashboard', { headers: forwarded }), local);
+      expect(lines).toHaveLength(2);
+    });
   });
 });

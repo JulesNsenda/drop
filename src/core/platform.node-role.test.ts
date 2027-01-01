@@ -400,8 +400,8 @@ describe('DropPlatform node role (multi-node M1)', () => {
           violations: [],
           lastCheck: { violations: [] },
           bindErrors: [],
-          refused: { private: { requests: 0, connections: 0 } },
         },
+        refused: { private: { requests: 0, connections: 0 } },
         time: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z$/),
       });
     });
@@ -427,8 +427,8 @@ describe('DropPlatform node role (multi-node M1)', () => {
           violations: [],
           lastCheck: null,
           bindErrors: [],
-          refused: {},
         },
+        refused: {},
         time: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z$/),
       });
     });

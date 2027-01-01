@@ -153,10 +153,7 @@ export class WorkerNode {
   }
 
   /** What this node reports about its role and its door, from the API server's listener status and refusal counts. */
-  status(
-    listener: PrivateListenerStatus | null = null,
-    refused: NodeRoleStatus['privateListener']['refused'] = {}
-  ): NodeRoleStatus {
+  status(listener: PrivateListenerStatus | null = null, refused: NodeRoleStatus['refused'] = {}): NodeRoleStatus {
     const { role, roleKnown } = this.identity;
     // A worker whose API server has not started has a door, and it is shut.
     const state = role === 'worker' ? (listener?.state ?? 'closed') : 'n/a';
@@ -170,8 +167,8 @@ export class WorkerNode {
         violations: this.violations(),
         lastCheck: listener?.lastCheck ?? null,
         bindErrors: listener?.bindErrors ?? [],
-        refused,
       },
+      refused,
     };
   }
 

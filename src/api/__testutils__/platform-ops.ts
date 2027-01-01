@@ -55,8 +55,8 @@ export function makePlatformOpsStub(overrides?: Partial<PlatformOps>): PlatformO
         violations: [],
         lastCheck: null,
         bindErrors: [],
-        refused: {},
       },
+      refused: {},
     } satisfies NodeStatus),
     attachService: jest.fn().mockResolvedValue({
       attached: true,

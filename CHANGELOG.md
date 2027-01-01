@@ -44,17 +44,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **A worker gives a request Caddy forwarded only its private surface** (#448). On a node
-  started with `DROP_ROLE=worker`, a request that reaches the API's loopback listener
-  through a proxy is answered as on the private listener: `GET` and `HEAD` on
-  `/api/v1/health` and `/api/v1/admin/node`, and a 404 for everything else. A request counts
-  as forwarded when it carries `X-Forwarded-For`, `X-Forwarded-Host` or `Forwarded`; Caddy
-  adds the first two to everything it proxies, whatever the client sent. So a Caddy host
-  file that points at the API, the installer's apex route included, no longer publishes a
-  worker's dashboard, login, webhooks, OAuth, MCP or app-access endpoints. Local callers
-  (the `drop` CLI, a health probe on `localhost`, an `ssh -L` tunnel) reach the whole API
-  as before, and a standalone node is unchanged. Refusals are counted, logged at a limited
-  rate, and reported by the node under `privateListener.refused.loopback`.
+- **A worker answers a request Caddy forwarded with its health and nothing else** (#448).
+  On a node started with `DROP_ROLE=worker`, a request that reaches the API's loopback
+  listener and is not plainly local gets `GET` and `HEAD` on `/api/v1/health`, and a 404
+  for everything else. That is less than a server on the private network gets:
+  `/api/v1/admin/node` is not answered through Caddy. A request is local only when all
+  three hold: it comes from the server itself, it carries none of `X-Forwarded-For`,
+  `X-Forwarded-Host` and `Forwarded` (Caddy adds the first two to everything it proxies,
+  whatever the client sent), and its `Host` is `localhost`, `127.0.0.1` or `[::1]`, on any
+  port. So a Caddy host file that points at the API, the installer's apex route included,
+  no longer publishes a worker's dashboard, login, webhooks, OAuth, MCP or app-access
+  endpoints, also when the file strips the forwarding headers: Caddy still passes the
+  public host name on. Local callers (the `drop` CLI, a health probe on `localhost`, an
+  `ssh -L` tunnel opened as `localhost`) reach the whole API as before. A local caller
+  that names the server otherwise, or sends no `Host`, gets the 404 too. A standalone node
+  is unchanged. Refusals are counted and reported by the node as `refused.loopback`, and
+  logged at a limited rate with the address the request was forwarded for.
 - **`GET /api/v1/admin/node`: what this node is (#448).** A read-only, admin-only
   route that reports the node's role (`standalone` or `worker`, and whether
   `DROP_ROLE` was recognised), its DROP version, isolation mode and domain suffix,
@@ -63,9 +68,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   On a worker, `privateListener` says whether the private listener is open, which
   addresses it was given and which are listening, why it may not open right now
   (`violations`, checked for each read: reading it changes nothing), what its last
-  check acted on, which addresses could not be bound, and how many requests and
-  connections it turned away. On a standalone node its state is `n/a`. The body
-  holds no secret. An admin API key can read it, and it is one of the two routes a
+  check acted on, and which addresses could not be bound. On a standalone node its
+  state is `n/a`. `refused` holds how many requests and connections each
+  restricted listener turned away (`private`, `loopback`). The body holds no
+  secret. An admin API key can read it, and it is one of the two routes a
   worker answers on its private address.
 
   The `instanceId` is a UUID minted at the first start and kept in
@@ -80,6 +86,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   firewall rules, and how to read `GET /api/v1/admin/node`. Each step says how to check it
   and how to undo it. This release only makes a server run as a worker: managing a worker
   from another DROP is not there yet.
+
+### Fixed
+
+- **A failed write of a state file no longer leaves its temp file behind** (#448). DROP
+  writes its JSON stores to a hidden temp file beside the target and renames it. The temp
+  file was removed only when the rename failed, so a write that failed earlier, as on a full
+  disk, left a `.<name>.<pid>.<random>.tmp` file each time. It is now removed whichever step
+  fails, and the target is left as it was.
 
 ## [1.8.4] - 2026-12-18
 

@@ -4,6 +4,11 @@
  * part (`NodeRoleStatus`); the platform's `nodeStatus()` composes the rest, not
  * the route. A leaf module with zero imports, like `services-wire.types.ts`, so
  * it does not follow the listener's internals.
+ *
+ * A consumer must tolerate what it does not know: a new member of a string
+ * union here (a state, a role) and a new key in a keyed record (a door under
+ * `refused`). A newer node may send either to an older control plane, and
+ * neither is a reason to bump `apiCompat`.
  */
 
 /**
@@ -14,8 +19,8 @@ export type NodePrivateListenerState = 'n/a' | 'closed' | 'binding' | 'partial' 
 
 /**
  * The restricted doors whose refusals are counted. `private`: the private
- * listener. `loopback`: a worker's loopback listeners, for the requests a proxy
- * (Caddy) forwarded to them.
+ * listener. `loopback`: a worker's loopback listeners, for the requests that
+ * were not plainly local, such as one a proxy (Caddy) forwarded to them.
  */
 export type NodeDoor = 'private' | 'loopback';
 
@@ -58,9 +63,9 @@ export interface NodeRoleStatus {
     lastCheck: { violations: string[] } | null;
     /** Why the addresses that are not open yet could not bind. */
     bindErrors: NodeBindError[];
-    /** Refusals per door; empty on a standalone node. */
-    refused: Partial<Record<NodeDoor, NodeDoorRefusals>>;
   };
+  /** Refusals per door since boot; empty on a standalone node, which restricts none. */
+  refused: Partial<Record<NodeDoor, NodeDoorRefusals>>;
 }
 
 /** Holds no secret and no path, apart from what a violation names to tell the operator what to fix. */
