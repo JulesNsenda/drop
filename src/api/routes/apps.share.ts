@@ -106,7 +106,9 @@ import {
   type SafeUser,
 } from '../middleware/auth';
 import { canAccess, interactiveSessionOnly } from '../access';
-import { getPlatformOps, AppInProgressError, type PlatformOps } from '../platform-ops';
+import { getPlatformOps, AppInProgressError, AppSuspendedError, type PlatformOps } from '../platform-ops';
+import { hasUnreadableConfig } from '../../core/suspension-policy';
+import { appSuspendedResponse } from './suspension-response';
 import { getStateManager, type AppState } from '../../managers/app/state-manager';
 import {
   getAppConfigService,
@@ -417,6 +419,11 @@ async function resolveShareRequest(
   const ops = getPlatformOps();
   if (!ops) {
     return c.json(error(ErrorCodes.SERVICE_UNAVAILABLE, 'Platform operations unavailable'), 503);
+  }
+
+  // An app whose config could not be loaded would read here as having no rule.
+  if (hasUnreadableConfig(name)) {
+    return appSuspendedResponse(c, new AppSuspendedError(name, 'config-unreadable'));
   }
 
   return { requester, name, app, ops };

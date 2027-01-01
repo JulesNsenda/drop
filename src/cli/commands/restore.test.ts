@@ -297,6 +297,21 @@ describe('drop restore', () => {
     expect(consoleText()).toMatch(/AWS admin credential is NOT part of a backup/);
   });
 
+  it('names a set-aside file it leaves in the destination', async () => {
+    await seedBackupFileStores(backupDir);
+    const appconf = path.join(dropRoot, 'data', 'appconf', 'webapps');
+    await fs.mkdir(appconf, { recursive: true });
+    await fs.writeFile(path.join(appconf, 'shop.yaml.unreadable-1'), 'env: [unclosed');
+    await fs.writeFile(path.join(appconf, 'web.yaml'), 'name: web\n');
+
+    await runRestore(dropRoot, backupDir, ['--confirm']);
+
+    const said = JSON.stringify([console.log, console.warn, console.error].map((f) => (f as jest.Mock).mock.calls));
+    expect(said).toContain('shop.yaml.unreadable-1 is still set aside');
+    expect(said).toContain("rename it back to 'shop.yaml'");
+    expect(said).not.toContain('web.yaml is still set aside');
+  });
+
   it('copies backupDir/webapps to data/appconf/webapps recursively', async () => {
     await seedBackupFileStores(backupDir);
     const webappsSrc = path.join(backupDir, 'webapps', 'myapp');

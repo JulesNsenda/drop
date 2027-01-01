@@ -16,6 +16,7 @@
 import { AppProcessInfo } from '../managers/runtime';
 import type { RollbackSnapshotMeta } from '../managers/rollback';
 import type { SuspensionRefusal } from '../managers/suspension/suspension-store';
+import { unreadableRemedy } from '../managers/app/app-config';
 // Only the three the PlatformOps interface below actually references —
 // DetachServiceOutcome/DetachServiceRestartOutcome are re-exported (below)
 // but not used in this file's own signatures.
@@ -56,13 +57,19 @@ export class AppInProgressError extends Error {
  * (a start, restart, deploy step or the health prober) until it is unsuspended.
  * Thrown by the platform's single start choke point, so no start path can skip it.
  *
- * `reason` says WHY: a `record` is an administrator's act; `store-unreadable`
- * means the suspension store cannot be read, so every app is refused until it is
- * repaired; `not-loaded` means it has not been loaded yet (early boot). They must
- * not be conflated, or an operator hunts for an administrator who suspended an
- * app that nobody suspended.
+ * `reason` says WHY: a `record` is an administrator's act; `config-unreadable`
+ * means the app's own config file could not be loaded, so its rules are unknown;
+ * `store-unreadable` means the suspension store cannot be read, so every app is
+ * refused until it is repaired; `not-loaded` means it has not been loaded yet
+ * (early boot). They must not be conflated, or an operator hunts for an
+ * administrator who suspended an app that nobody suspended.
  */
-export type AppSuspendedReason = SuspensionRefusal;
+export type AppSuspendedReason = SuspensionRefusal | 'config-unreadable';
+
+/** Whose settings: the app's own, or those of the other app a group is held for. */
+function unloadedSettings(appName: string, via: string | undefined): string {
+  return via === undefined || via === appName ? 'its saved settings' : `the saved settings of '${via}'`;
+}
 
 export class AppSuspendedError extends Error {
   readonly code = 'APP_SUSPENDED';
@@ -70,7 +77,10 @@ export class AppSuspendedError extends Error {
   constructor(
     readonly appName: string,
     readonly reason: AppSuspendedReason = 'record',
-    /** The OTHER app whose record is the cause (its container, or a member of its group). Only for a `record`. */
+    /**
+     * The OTHER app that is the cause: whose record (the app's container, or a member of
+     * its group), or whose unloadable config a group's name is held by.
+     */
     readonly via?: string
   ) {
     super(
@@ -78,7 +88,11 @@ export class AppSuspendedError extends Error {
         ? via !== undefined && via !== appName
           ? `Application '${appName}' is suspended because '${via}' is suspended by an administrator`
           : `Application '${appName}' is suspended by an administrator`
-        : reason === 'not-loaded'
+        : reason === 'config-unreadable'
+          ? `Application '${appName}' is refused: ${unloadedSettings(appName, via)} could not be loaded. ` +
+            `An operator must ${unreadableRemedy(via ?? appName)}. The file is in data/appconf/webapps, ` +
+            `as '${via ?? appName}.yaml.unreadable-*' if DROP set it aside`
+          : reason === 'not-loaded'
           ? `Starting '${appName}' is refused: suspension store not loaded yet`
           : `The suspension store is unreadable, so starting '${appName}' is refused until it is repaired`
     );
@@ -89,12 +103,19 @@ export class AppSuspendedError extends Error {
    * What a caller who is not an administrator may be told. A `record` is an
    * administrator's act and already shows on the app; the suspension store's own
    * state (unreadable, not loaded) is the platform's, and is for admins and the
-   * server log only.
+   * server log only. `config-unreadable` is about the app, so it is said, without
+   * the file name.
    */
   get tenantMessage(): string {
-    return this.reason === 'record'
-      ? this.message
-      : `Starting '${this.appName}' is refused right now; contact your administrator`;
+    if (this.reason === 'record') return this.message;
+    if (this.reason === 'config-unreadable') {
+      return (
+        `Application '${this.appName}' is refused: ${unloadedSettings(this.appName, this.via)} could not be ` +
+        'loaded. An operator must repair the settings file and restore its name, or remove it (which ' +
+        "discards the app's access rule, API scopes and domains), with DROP stopped"
+      );
+    }
+    return `Starting '${this.appName}' is refused right now; contact your administrator`;
   }
 
   /** The one renderer: the specific text for an administrator, the tenant-safe one for anyone else. */

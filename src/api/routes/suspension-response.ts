@@ -18,10 +18,14 @@ import { NotSupportedOnWorkerError } from '../../core/worker-state';
  * 409 for a start the suspension refused. `APP_SUSPENDED` is its own code so a
  * client can tell it from a busy app: retrying will not help until an admin acts.
  * Only an admin is told the suspension store is the reason (as in `suspendedDto`).
+ * A hold on another app's account says which in `details`; the store's own reasons
+ * never name one.
  */
 export function appSuspendedResponse(c: Context, err: AppSuspendedError) {
   const auth = (c.get as Function)('auth') as AuthContext | undefined;
-  return c.json(error(err.code, err.messageFor(auth?.role === 'admin')), 409);
+  const details =
+    err.via !== undefined && err.via !== err.appName ? { reason: err.reason, via: err.via } : undefined;
+  return c.json(error(err.code, err.messageFor(auth?.role === 'admin'), details), 409);
 }
 
 /**

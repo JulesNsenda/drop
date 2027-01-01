@@ -140,10 +140,10 @@ function unreadableViolation(file: string): string {
   // A changed name must not be shown as a path: it would point at another file.
   const which = shown === file ? `data/appconf/webapps/${file}` : `'${shown}' in data/appconf/webapps`;
   return (
-    `Config file ${which} could not be loaded, so what its app uses cannot be checked, and the app may ` +
-    'be running without its access rule. Stop DROP (this takes every app offline), then repair the file ' +
+    `Config file ${which} could not be loaded, so what its app uses cannot be checked, and that app is ` +
+    'held: not started, not routed. Stop DROP (this takes every app offline), then repair the file ' +
     "under the app's name ending .yaml (a newer file of that name may exist by then: merge into it, do " +
-    'not overwrite it, then delete the set-aside file), or remove it if the app has been deleted since. ' +
-    'Then restart DROP.'
+    'not overwrite it, then delete the set-aside file), or remove it if the app has been deleted since ' +
+    "(removing it discards the app's access rule, API scopes and domains). Then restart DROP."
   );
 }
