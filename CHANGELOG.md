@@ -27,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.0] - 2027-01-01
+
 ### Added
 
 - **A DROP server can run as a worker** (#448). `DROP_ROLE=worker` keeps the whole API on
