@@ -325,15 +325,26 @@ export function createRestoreCommand(): Command {
           dumpFiles = entries.filter(e => e.endsWith('.dump')).sort();
         }
 
+        // The superuser password belongs to the PostgreSQL cluster in data/db,
+        // which a restore does not replace. Putting the backup's copy over the
+        // one of a new server locks DROP out of its own database: it then does
+        // not start at all. The backup's copy is used only when there is none.
+        const passwordFile = path.basename(superuserPasswordPath(dropRoot));
+        const keepPassword = filesToRestore.includes(passwordFile) && (await pathExists(superuserPasswordPath(dropRoot)));
+        const storesToRestore = filesToRestore.filter(f => !keepPassword || f !== passwordFile);
+
         // 4. Plan/confirm gate.
         output.print(`Restore plan for ${backupDir}`);
         output.print(`  DROP root:               ${dropRoot}`);
         output.print(
-          `  File stores to restore:  ${filesToRestore.length ? filesToRestore.join(', ') : '(none found in backup)'}`
+          `  File stores to restore:  ${storesToRestore.length ? storesToRestore.join(', ') : '(none found in backup)'}`
         );
         output.print(
           `  Per-app config:           ${hasWebapps ? 'data/appconf/webapps (recursive copy)' : 'not present in backup'}`
         );
+        if (keepPassword) {
+          output.print(`  Kept as it is here:      ${passwordFile} (this server's own database password)`);
+        }
         if (filesToRestore.includes('object-storage.json')) {
           output.print(
             '  Object storage:          the AWS admin credential is NOT part of a backup — re-enter it afterwards (PUT /api/v1/admin/settings/object-storage/credential, or DROP_S3_ADMIN_* in the service environment).'
@@ -364,7 +375,7 @@ export function createRestoreCommand(): Command {
         // 5. File-store restore.
         const svcDir = path.join(dropRoot, 'data', 'drop-svc');
         await fs.mkdir(svcDir, { recursive: true, mode: 0o700 });
-        for (const file of filesToRestore) {
+        for (const file of storesToRestore) {
           try {
             await copyFileStorePreservingMode(path.join(backupDir, file), path.join(svcDir, file));
             filesRestored++;
@@ -425,7 +436,7 @@ export function createRestoreCommand(): Command {
                 'bin',
                 `pg_ctl${isWindows ? '.exe' : ''}`
               );
-              const pgData = path.join(dropRoot, 'data', 'db');
+              const pgData = path.join(dropRoot, 'data', 'db', 'pgdata');
               output.warn(
                 'PostgreSQL is not reachable at 127.0.0.1:5433 — skipping automatic database restore.'
               );
