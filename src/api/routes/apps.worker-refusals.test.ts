@@ -212,6 +212,32 @@ describe.each([
     await refused(await call('POST', url), 'mcp-auth-drop', /^mcp\.auth: drop is not supported on a worker\.$/);
   });
 
+  it.each([
+    ['attach', 'POST'],
+    ['detach', 'DELETE'],
+  ])('answers an %s the platform refuses with the same error', async (_label, method) => {
+    const refusal = jest.fn().mockRejectedValue(new NotSupportedOnWorkerError('mcp-auth-drop'));
+    setPlatformOps(makePlatformOpsStub({ attachService: refusal, detachService: refusal }));
+
+    await refused(await call(method, '/services/postgres'), 'mcp-auth-drop', /^mcp\.auth: drop is not supported/);
+  });
+
+  it('says that the scopes were changed when only the restart was refused', async () => {
+    await holding({ grantedApiScopes: ['users:create'] });
+    setPlatformOps(
+      makePlatformOpsStub({
+        restartApp: jest.fn().mockRejectedValue(new NotSupportedOnWorkerError('mcp-auth-drop')),
+      })
+    );
+
+    await refused(
+      await call('PUT', '/capabilities', { scopes: [] }),
+      'mcp-auth-drop',
+      /^The scopes of 'shop' were changed, but it was not restarted\. mcp\.auth: drop is not supported/
+    );
+    expect(config_()?.grantedApiScopes).toEqual([]);
+  });
+
   it('still answers any other restart failure as before', async () => {
     setPlatformOps(makePlatformOpsStub({ restartApp: jest.fn().mockRejectedValue(new AppInProgressError('shop')) }));
 

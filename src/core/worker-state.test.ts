@@ -8,7 +8,6 @@ import { ORDINARY_APPS, appConfig } from './__testutils__/app-configs';
 import {
   NotSupportedOnWorkerError,
   WORKER_UNSUPPORTED,
-  workerDeployRefusal,
   workerStateViolations,
   workerWriteRefusal,
   type WorkerUnsupportedFeature,
@@ -134,12 +133,6 @@ describe('widening', () => {
     });
     expect(workerWriteRefusal(undefined, appConfig('new'))).toBeUndefined();
     expect(workerWriteRefusal(undefined, before)).toBeInstanceOf(NotSupportedOnWorkerError);
-  });
-
-  it('refuses a deploy for a guarded mcp, whatever is stored', () => {
-    expect(workerDeployRefusal(DROP_MCP as never)).toMatchObject({ feature: 'mcp-auth-drop' });
-    expect(workerDeployRefusal(NONE_MCP as never)).toBeUndefined();
-    expect(workerDeployRefusal(undefined)).toBeUndefined();
   });
 });
 

@@ -340,16 +340,18 @@ describe('mcp on redeploy (#448)', () => {
       expect(guardOf('site')).toBe('-');
       const seen = watchGuard();
       const switched = jest.spyOn(router(), 'setUpstream');
+      const logged = jest.spyOn((platform as unknown as { logger: { info: (...a: unknown[]) => void } }).logger, 'info');
 
       await redeployAs(appPath, on);
 
       expect(stored()).toEqual(DECLARED);
       expect(guardOf('site')).toBe('/mcp');
       expect(await caddyfile()).toContain('forward_auth');
+      expect(logged).toHaveBeenCalledWith('MCP guard of site: added on /mcp', 'ROUTER');
       const port = getStateManager().getApp('site')!.port!;
       if (_mode === 'replaced in place') {
-        // The routes carry the guard before v2 listens behind them.
-        expect(seen).toEqual(['down v1 -', 'up v2 /mcp']);
+        // The routes carry the guard while v1 still serves, and before v2 listens.
+        expect(seen).toEqual(['down v1 /mcp', 'up v2 /mcp']);
       } else {
         // v2 starts beside v1, unrouted; upstream and guard change in one load.
         expect(seen[0]).toBe('up v2 -');
@@ -387,7 +389,7 @@ describe('mcp on redeploy (#448)', () => {
         expect(seen).toEqual(['down v1 /mcp', 'up v2 -']);
       } else {
         expect(seen[0]).toBe('up v2 /mcp');
-        expect(switched).toHaveBeenCalledWith('site', `localhost:${port}`, { mcpAuth: undefined });
+        expect(switched).toHaveBeenCalledWith('site', `localhost:${port}`, { mcpAuth: null });
         // The removal is stored only once traffic has left the guarded version.
         expect(storedAtSwitch).toEqual(DECLARED);
       }
@@ -443,35 +445,170 @@ describe('mcp on redeploy (#448)', () => {
     });
   }
 
-  it.each([
-    ['gets a new guard', '', 'mcp:\n  auth: drop\n', '/mcp'],
-    ['loses its guard', 'mcp:\n  auth: drop\n', '', '-'],
-  ])('replaced in place, Caddy %s before the new version starts', async (_way, from, to, guard) => {
-    platform = makePlatform();
+  const DROP_BLOCK = 'mcp:\n  auth: drop\n';
+  const started = expect.stringMatching(/^start site:/);
+
+  async function inPlaceApp(mcp = '', overrides?: Partial<PlatformConfig>) {
+    platform = makePlatform(overrides);
     await platform.start();
-    const appPath = await deployV1('site', inPlace(from));
+    const appPath = await deployV1('site', inPlace(mcp));
     log.length = 0;
+    return { appPath, port: getStateManager().getApp('site')!.port! };
+  }
+
+  /** v1 still serves, unguarded as before, and nothing was taken down or stored. */
+  async function untouched(port: number): Promise<void> {
+    expect(log.filter(line => !line.startsWith('caddy'))).toEqual([]);
+    expect((await get(port)).body).toBe('v1');
+    expect(stored()).toBeUndefined();
+    expect(guardOf('site')).toBe('-');
+    expect(getStateManager().getApp('site')?.status).toBe('running');
+  }
+
+  it('gets a new guard into Caddy while the old version still serves', async () => {
+    const { appPath } = await inPlaceApp();
     watchLoads('ok');
 
-    await redeployAs(appPath, inPlace(to));
+    await redeployAs(appPath, inPlace(DROP_BLOCK));
 
-    // v1 is gone, then Caddy loads, then v2 starts.
-    expect(log[0]).toBe('delete site');
-    expect(log.slice(-2)).toEqual([`caddy ${guard}`, expect.stringMatching(/^start site:/)]);
+    expect(log[0]).toBe('caddy /mcp');
+    expect(log[1]).toBe('delete site');
+    expect(log[log.length - 1]).toEqual(started);
   }, 30000);
 
-  it('does not start a version whose guard Caddy rejects', async () => {
-    platform = makePlatform();
-    await platform.start();
-    const appPath = await deployV1('site', inPlace());
-    log.length = 0;
+  it('takes a guard off only once the old version is gone', async () => {
+    const { appPath } = await inPlaceApp(DROP_BLOCK);
+    watchLoads('ok');
+
+    await redeployAs(appPath, inPlace());
+
+    expect(log[0]).toBe('delete site');
+    expect(log.slice(-2)).toEqual(['caddy -', started]);
+  }, 30000);
+
+  it('moves a guarded path only once the old version is gone', async () => {
+    const { appPath } = await inPlaceApp(DROP_BLOCK);
+    watchLoads('ok');
+
+    await redeployAs(appPath, inPlace(`${DROP_BLOCK}  path: /api/mcp\n`));
+
+    expect(log[0]).toBe('delete site');
+    expect(log.slice(-2)).toEqual(['caddy /api/mcp', started]);
+  }, 30000);
+
+  it('starts a version that drops the guard even when Caddy rejects that', async () => {
+    const { appPath } = await inPlaceApp(DROP_BLOCK);
     watchLoads('rejected');
 
-    await redeployAs(appPath, inPlace('mcp:\n  auth: drop\n'));
+    await redeployAs(appPath, inPlace());
 
-    expect(log[log.length - 1]).toBe('caddy /mcp');
-    expect(log.filter(line => line.startsWith('start'))).toEqual([]);
-    expect(getStateManager().getApp('site')?.status).toBe('errored');
+    expect(log[log.length - 1]).toEqual(started);
+    expect(stored()).toBeUndefined();
+    expect(getStateManager().getApp('site')?.status).toBe('running');
+  }, 30000);
+
+  it('keeps the old version serving when Caddy rejects an added guard, however often it is retried', async () => {
+    const { appPath, port } = await inPlaceApp();
+    watchLoads('rejected');
+
+    await redeployAs(appPath, inPlace(DROP_BLOCK));
+    await untouched(port);
+    await redeployAs(appPath, inPlace(DROP_BLOCK), 'v3');
+    await untouched(port);
+
+    expect(log).toEqual(['caddy /mcp', 'caddy /mcp']);
+  }, 30000);
+
+  it('does not start a version whose guard cannot be written', async () => {
+    const { appPath, port } = await inPlaceApp();
+    const writer = router() as unknown as { writeCaddyfile: () => Promise<void> };
+    jest.spyOn(writer, 'writeCaddyfile').mockRejectedValueOnce(new Error('disk full'));
+
+    await redeployAs(appPath, inPlace(DROP_BLOCK));
+
+    await untouched(port);
+  }, 30000);
+
+  it.each([
+    ['running', 'refuses the start', 'v1'],
+    ['stopped', 'has nothing to wait for', 'v2'],
+  ])('with Caddy %s and its admin API unavailable, %s', async (status, _what, serving) => {
+    const { appPath } = await inPlaceApp();
+    const caddy = (platform as unknown as {
+      caddyServer: { getStatus: () => string; reload: () => Promise<boolean> };
+    }).caddyServer;
+    const state = jest.spyOn(caddy, 'getStatus').mockReturnValue(status);
+    const reload = jest.spyOn(caddy, 'reload').mockResolvedValue(true);
+    jest.spyOn(router(), 'reloadNow').mockResolvedValue('unavailable');
+
+    await redeployAs(appPath, inPlace(DROP_BLOCK));
+    state.mockRestore();
+    reload.mockRestore();
+
+    expect((await get(getStateManager().getApp('site')!.port!)).body).toBe(serving);
+    expect(stored()).toEqual(serving === 'v2' ? DECLARED : undefined);
+  }, 30000);
+
+  it('guards a former host of the app too', async () => {
+    platform = makePlatform();
+    await platform.start();
+    const appPath = await deployV1('site', inPlace('domains:\n  - old.example.test\n'));
+    const seen = watchGuard();
+
+    await redeployAs(appPath, inPlace(`domains:\n  - new.example.test\n${DROP_BLOCK}`));
+
+    // Only the former host is routed when v2 starts, and it has the guard; the new one follows.
+    expect(seen).toContain('up v2 /mcp');
+    await waitFor(() => guardOf('site') === '/mcp,/mcp');
+  }, 30000);
+
+  it('puts the routes back into Caddy, guarded, before starting an app that has none', async () => {
+    const { appPath } = await inPlaceApp();
+    await (router() as unknown as { removeRoutesForApp(o: string): Promise<void> }).removeRoutesForApp('site');
+    await manifest(appPath, inPlace(DROP_BLOCK));
+    watchLoads('ok');
+
+    await platform!.restartApp('site');
+
+    expect(log[0]).toBe('caddy /mcp');
+    expect(log[log.length - 1]).toEqual(started);
+  }, 30000);
+
+  it.each([
+    ['replaced in place', inPlace],
+    ['cut over', (mcp: string) => `${OPT_IN}${mcp}`],
+  ])('with an unusable API port, keeps the old version serving: %s', async (_mode, yaml) => {
+    platform = makePlatform({ apiPort: Number.NaN });
+    await platform.start();
+    const appPath = await deployV1('site', yaml(''));
+    const port = getStateManager().getApp('site')!.port!;
+
+    await redeployAs(appPath, yaml(DROP_BLOCK));
+
+    expect((await get(port)).body).toBe('v1');
+    expect(stored()).toBeUndefined();
+    expect(getStateManager().getApp('site')?.status).toBe('running');
+  }, 30000);
+
+  it('a cutover puts an unchanged guard on every route it switches', async () => {
+    platform = makePlatform();
+    await platform.start();
+    const appPath = await deployV1('site', GUARDED);
+    for (const route of router().getRoutes()) delete route.mcpAuth;
+
+    await redeployAs(appPath, GUARDED);
+
+    expect(guardOf('site')).toBe('/mcp');
+  }, 30000);
+
+  it('costs an app that never asks for a guard no awaited load', async () => {
+    const { appPath } = await inPlaceApp('mcp:\n  auth: none\n');
+    const reload = jest.spyOn(router(), 'reloadNow');
+
+    await redeployAs(appPath, inPlace());
+    await platform!.restartApp('site');
+
+    expect(reload).not.toHaveBeenCalled();
   }, 30000);
 
   it.each([
@@ -600,6 +737,51 @@ describe('mcp on redeploy (#448)', () => {
         code: 'NOT_SUPPORTED_ON_WORKER',
         feature: 'api-scopes',
       });
+    }, 30000);
+
+    it('redeploys an app that already stores the guard', async () => {
+      await workerPlatform();
+      const appPath = await deployV1('site', inPlace());
+      Object.assign(cfg('site')!, { mcp: DECLARED });
+
+      await redeployAs(appPath, inPlace('mcp:\n  auth: drop\n'));
+
+      expect((await get(getStateManager().getApp('site')!.port!)).body).toBe('v2');
+      expect(guardOf('site')).toBe('/mcp');
+    }, 30000);
+
+    it('refuses an attach and a detach before anything is provisioned, stopped or dropped', async () => {
+      await workerPlatform();
+      const appPath = await deployV1('site', inPlace());
+      await manifest(appPath, inPlace('mcp:\n  auth: drop\n'));
+      const databases = jest.requireMock('../managers/database').getDatabaseProvisioner();
+      databases.provisionAppDatabase.mockClear();
+      databases.backupAndDeleteAppDatabase.mockClear();
+      const intent = jest.spyOn(getAppConfigService(), 'setServiceIntent');
+      log.length = 0;
+
+      for (const call of [
+        () => platform!.attachService('site', 'postgres'),
+        () => platform!.detachService('site', 'postgres'),
+      ]) {
+        await expect(call()).rejects.toMatchObject({ code: 'NOT_SUPPORTED_ON_WORKER' });
+      }
+
+      expect(databases.provisionAppDatabase).not.toHaveBeenCalled();
+      expect(databases.backupAndDeleteAppDatabase).not.toHaveBeenCalled();
+      expect(intent).not.toHaveBeenCalled();
+      expect(log).toEqual([]);
+    }, 30000);
+
+    it('gives the caller a refusal met inside a cutover as itself', async () => {
+      await workerPlatform();
+      const appPath = await deployV1('site', OPT_IN);
+      await redeployAs(appPath, OPT_IN);
+      await manifest(cfg('site')!.previousRelease!.path as string, GUARDED);
+      // As if the tree had changed after the check at the door.
+      jest.spyOn(platform as unknown as { assertMcpStorable: () => Promise<void> }, 'assertMcpStorable').mockResolvedValue();
+
+      await expect(platform!.rollbackApp('site')).rejects.toMatchObject({ code: 'NOT_SUPPORTED_ON_WORKER' });
     }, 30000);
 
     it('refuses a new app before anything is built, with the reason on the deploy', async () => {

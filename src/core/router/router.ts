@@ -281,38 +281,53 @@ export class RouterService {
    * For a traffic cutover (#298): the caller must know the switch has taken
    * effect before it stops the instance traffic used to go to, and a 500 ms
    * debounce that swallows its outcome cannot tell it that. Only the upstream
-   * changes, and the MCP guard when `patch` names it (`mcpAuth: undefined` removes
-   * it), so that both reach Caddy in one load; every other field of each route is
-   * kept as it was.
+   * changes (`undefined`: each route keeps its own), and the MCP guard when
+   * `patch` carries one (`mcpAuth: null` removes it), so that both reach Caddy in
+   * one load; every other field of each route is kept as it was.
    *
    * Resolves `{ routes: 0 }` with outcome `disabled` when the owner has no
-   * routes (nothing to switch). A `rejected` outcome leaves the routes as they
-   * were, so the next reload does not publish the refused change.
+   * routes (nothing to switch). A write or load that throws, a `rejected` load,
+   * and with `mustLoad` an `unavailable` one, leave the routes as they were, so
+   * the next reload does not publish the refused change.
    */
   async setUpstream(
     owner: string,
-    upstream: string,
-    patch?: Pick<RouteConfig, 'mcpAuth'>
+    upstream: string | undefined,
+    patch?: { mcpAuth?: RouteConfig['mcpAuth'] | null },
+    mustLoad = false
   ): Promise<{ routes: number; outcome: CaddyReloadOutcome }> {
     const previous = [...this.routes.entries()].filter(([, route]) => route.owner === owner);
     const count = previous.length;
     if (count === 0) return { routes: 0, outcome: 'disabled' };
+    const mcpAuth = patch?.mcpAuth;
     const switched = previous.map(([key, route]) => {
-      const next = { ...route, ...patch, upstream, updatedAt: new Date() };
+      const next = {
+        ...route,
+        ...(upstream !== undefined ? { upstream } : {}),
+        ...(mcpAuth !== undefined ? { mcpAuth: mcpAuth ?? undefined } : {}),
+        updatedAt: new Date(),
+      };
       this.routes.set(key, next);
       return { key, route, next };
     });
 
-    await this.regenerateConfig();
-    const outcome = await this.reloadNow();
-    if (outcome === 'rejected') {
-      // Only what is still as set here: a route removed or rewritten while Caddy
-      // was answering (a suspension, a delete) stays that way.
+    // Only what is still as set here: a route removed or rewritten while Caddy
+    // was answering (a suspension, a delete) stays that way.
+    const restore = async (): Promise<void> => {
       for (const { key, route, next } of switched) {
         if (this.routes.get(key) === next) this.routes.set(key, route);
       }
+      await this.regenerateConfig().catch(() => undefined);
+    };
+    let outcome: CaddyReloadOutcome;
+    try {
       await this.regenerateConfig();
+      outcome = await this.reloadNow();
+    } catch (error) {
+      await restore();
+      throw error;
     }
+    if (outcome === 'rejected' || (mustLoad && outcome === 'unavailable')) await restore();
     eventBus.publish('route:updated' as never, {
       appName: owner,
       action: 'update',

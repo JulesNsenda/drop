@@ -12,6 +12,7 @@ import * as path from 'path';
 import type { AddressInfo, Socket } from 'net';
 import { DEFAULT_API_HOSTS } from '../core/startup-constraints';
 import { NotSupportedOnWorkerError } from '../core/worker-state';
+import { platformRefusalResponse } from './routes/suspension-response';
 import { isLoopbackHost } from '../utils/ip-address';
 import { PrivateListener, type PrivateListenerOptions, type PrivateListenerStatus } from './private-listener';
 import { createPrivateFetch, RefusalLog, type ListenerLog } from './private-surface';
@@ -921,9 +922,8 @@ export class ApiServer {
       }
 
       // Thrown by the config store and the platform, so not an HttpError.
-      if (err instanceof NotSupportedOnWorkerError) {
-        return c.json(error(err.code, err.message, { feature: err.feature }), 409);
-      }
+      const refused = platformRefusalResponse(c, err);
+      if (refused) return refused;
 
       // Unexpected error: the real message/stack is logged above. Return a
       // generic message so internal details (filesystem paths, DB/driver

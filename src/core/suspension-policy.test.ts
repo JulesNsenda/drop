@@ -945,9 +945,14 @@ describe('suspension policy: pins', () => {
   });
 
   it('traffic is switched in ONE place: router.setUpstream is named only in cutoverTo, straight after its gate', () => {
-    expect(routerWriteSites('setUpstream')).toEqual(['core/platform.ts#cutoverTo']);
+    // The other naming changes a route's MCP guard and leaves its upstream alone.
+    expect(routerWriteSites('setUpstream')).toEqual(['core/platform.ts#cutoverTo', 'core/platform.ts#setRouteGuard']);
     const text = fs.readFileSync(path.join(srcRoot, 'core/platform.ts'), 'latin1');
-    const call = text.indexOf('.setUpstream(');
+    const guardWrite = text.slice(text.indexOf('private async setRouteGuard('), text.indexOf('private logGuardChange('));
+    expect(guardWrite).toMatch(
+      /this\.assertStartable\(appName\);\s+return this\.router\.setUpstream\(appName, undefined, \{ mcpAuth \}, mustLoad\);/
+    );
+    const call = text.indexOf('.setUpstream(', text.indexOf('private async cutoverTo('));
     const gate = text.lastIndexOf('this.gateBeforeSwap(appName, ctx);', call);
     expect(gate).toBeGreaterThan(-1);
     // Between the last gate and the switch: nothing awaited but the switch itself.

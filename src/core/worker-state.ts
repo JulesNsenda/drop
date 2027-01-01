@@ -37,6 +37,7 @@ function adds(before: unknown, after: unknown): boolean {
   return Array.isArray(after) && after.some(item => !held.has(item));
 }
 
+/** Stricter than `asksForDropGuard`: a hand-edited value DROP cannot read counts as guarded. */
 function usesMcpAuth(value: unknown): boolean {
   if (isAbsent(value)) return false;
   if (typeof value !== 'object' || Array.isArray(value)) return true;
@@ -109,10 +110,6 @@ export function workerWriteRefusal(
 }
 
 /** A worker's answer to a deploy whose drop.yaml resolves to this `mcp`, whatever is stored. */
-export function workerDeployRefusal(mcp: AppConfig['mcp']): NotSupportedOnWorkerError | undefined {
-  return usesMcpAuth(mcp) ? new NotSupportedOnWorkerError('mcp-auth-drop') : undefined;
-}
-
 /** Used in place of a remedy that would put an unusable name into a URL or a path. */
 const UNNAMEABLE_REMEDY =
   'Its name cannot be used in a URL or a path as it is: clear this in its file under data/appconf/webapps ' +

@@ -29,7 +29,6 @@ import {
 } from '../platform-ops';
 import { getSuspensionStore } from '../../managers/suspension';
 import { refusalForApp } from '../../core/suspension-policy';
-import { NotSupportedOnWorkerError } from '../../core/worker-state';
 import { getSecretManager } from '../../managers/secret';
 import { getDeployTracker } from '../../managers/deploy-tracker';
 import { migrateAppRuntime } from '../../managers/runtime/runtime-migrator';
@@ -78,7 +77,7 @@ import { QuotaExceededError } from '../../managers/guardrail/principal-quota';
 import { pruneOwnerDumpsToFit, predeleteMaxBytes } from '../../managers/guardrail/detach-limits';
 import { runUploadPreflight } from '../upload-preflight';
 import type { RedeployRefusal, RedeployRefusalCode } from '../platform-ops';
-import { appSuspendedResponse } from './suspension-response';
+import { appSuspendedResponse, platformRefusalResponse } from './suspension-response';
 import type { RuntimeType } from '../../managers/runtime/app-runtime.types';
 import {
   MAX_ACCESS_ALLOW_ENTRIES,
@@ -1165,9 +1164,8 @@ apps.post('/:name/start', async c => {
     });
     return c.json(success({ message: `Application '${name}' started`, status }));
   } catch (err) {
-    if (err instanceof AppSuspendedError) {
-      return appSuspendedResponse(c, err);
-    }
+    const refused = platformRefusalResponse(c, err);
+    if (refused) return refused;
     if (err instanceof AppInProgressError || err instanceof StaleDependenciesError) {
       return c.json(error(ErrorCodes.CONFLICT, err.message), 409);
     }
@@ -1180,7 +1178,6 @@ apps.post('/:name/start', async c => {
         409
       );
     }
-    if (err instanceof NotSupportedOnWorkerError) throw err;
     const message = err instanceof Error ? err.message : 'Failed to start';
     return c.json(error(ErrorCodes.INTERNAL_ERROR, message), 500);
   }
@@ -1270,9 +1267,8 @@ apps.post('/:name/promote', async c => {
     });
     return c.json(success({ app: name, promoted: true }));
   } catch (err) {
-    if (err instanceof AppSuspendedError) {
-      return appSuspendedResponse(c, err);
-    }
+    const refused = platformRefusalResponse(c, err);
+    if (refused) return refused;
     if (err instanceof StaleDependenciesError) {
       return c.json(error(ErrorCodes.CONFLICT, err.message), 409);
     }
@@ -1284,7 +1280,6 @@ apps.post('/:name/promote', async c => {
         409
       );
     }
-    if (err instanceof NotSupportedOnWorkerError) throw err;
     const message = err instanceof Error ? err.message : 'Promote failed';
     if (message.includes('awaiting promotion')) {
       return c.json(error(ErrorCodes.BAD_REQUEST, message), 400);
@@ -1316,9 +1311,8 @@ apps.post('/:name/restart', async c => {
     });
     return c.json(success({ message: `Application '${name}' restarted`, status }));
   } catch (err) {
-    if (err instanceof AppSuspendedError) {
-      return appSuspendedResponse(c, err);
-    }
+    const refused = platformRefusalResponse(c, err);
+    if (refused) return refused;
     if (err instanceof AppInProgressError || err instanceof StaleDependenciesError) {
       return c.json(error(ErrorCodes.CONFLICT, err.message), 409);
     }
@@ -1331,7 +1325,6 @@ apps.post('/:name/restart', async c => {
         409
       );
     }
-    if (err instanceof NotSupportedOnWorkerError) throw err;
     const message = err instanceof Error ? err.message : 'Failed to restart';
     return c.json(error(ErrorCodes.INTERNAL_ERROR, message), 500);
   }
@@ -1489,16 +1482,14 @@ apps.post('/:name/rollback', async c => {
         409
       );
     }
-    if (err instanceof AppSuspendedError) {
-      return appSuspendedResponse(c, err);
-    }
+    const refused = platformRefusalResponse(c, err);
+    if (refused) return refused;
     if (err instanceof AppInProgressError || err instanceof StaleDependenciesError) {
       return c.json(error(ErrorCodes.CONFLICT, err.message), 409);
     }
     if (err instanceof AppNeedsConfigError) {
       return c.json(error(ErrorCodes.CONFLICT, needsConfigDetail(err, name)), 409);
     }
-    if (err instanceof NotSupportedOnWorkerError) throw err;
     const message = err instanceof Error ? err.message : 'Failed to roll back';
     return c.json(error(ErrorCodes.INTERNAL_ERROR, message), 500);
   }
@@ -1567,9 +1558,8 @@ apps.post('/:name/services/:id', async c => {
       success({ message: `${serviceId} attached to '${name}'`, envVarNames: result.envVarNames })
     );
   } catch (err) {
-    if (err instanceof AppSuspendedError) {
-      return appSuspendedResponse(c, err);
-    }
+    const refused = platformRefusalResponse(c, err);
+    if (refused) return refused;
     if (err instanceof AppInProgressError || err instanceof StaleDependenciesError) {
       return c.json(error(ErrorCodes.CONFLICT, err.message), 409);
     }
@@ -1711,6 +1701,8 @@ apps.delete('/:name/services/:id', async c => {
     // strips the full path/reason before returning) — safe to return verbatim.
     return c.json(success(result));
   } catch (err) {
+    const refused = platformRefusalResponse(c, err);
+    if (refused) return refused;
     if (err instanceof AppInProgressError) {
       return c.json(error(ErrorCodes.CONFLICT, err.message), 409);
     }
@@ -2134,9 +2126,8 @@ apps.put('/:name/capabilities', async c => {
     try {
       await ops.restartApp(name);
     } catch (err) {
-      if (err instanceof AppSuspendedError) {
-        return appSuspendedResponse(c, err);
-      }
+      const refused = platformRefusalResponse(c, err, `The scopes of '${name}' were changed, but it was not restarted. `);
+      if (refused) return refused;
       if (err instanceof AppInProgressError || err instanceof StaleDependenciesError) {
         return c.json(error(ErrorCodes.CONFLICT, err.message), 409);
       }
@@ -2149,7 +2140,6 @@ apps.put('/:name/capabilities', async c => {
           409
         );
       }
-      if (err instanceof NotSupportedOnWorkerError) throw err;
       const message = err instanceof Error ? err.message : 'Failed to restart';
       return c.json(error(ErrorCodes.INTERNAL_ERROR, message), 500);
     }

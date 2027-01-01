@@ -166,6 +166,47 @@ describe('RouterService write serialization', () => {
       expect(landed[landed.length - 1]).not.toContain('alpha.example.test');
     });
 
+    it('leaves the routes as they were when the write fails', async () => {
+      const router = makeRouter();
+      await settle(router.addRoute(route('alpha', 4001)));
+      mockFs.writeFile.mockRejectedValueOnce(new Error('disk full'));
+
+      const failed = expect(router.setUpstream('alpha', 'localhost:4101')).rejects.toThrow('disk full');
+      await jest.advanceTimersByTimeAsync(200);
+      await failed;
+
+      expect(router.getRoute('alpha-alpha-example-test')?.upstream).toBe('localhost:4001');
+      expect(landed[landed.length - 1]).toContain('localhost:4001');
+    });
+
+    it.each([
+      [true, 'localhost:4001'],
+      [false, 'localhost:4101'],
+    ])('with mustLoad %s, an unavailable Caddy leaves the upstream at %s', async (mustLoad, upstream) => {
+      const router = makeRouter();
+      await settle(router.addRoute(route('alpha', 4001)));
+      fetchMock.mockRejectedValue(new Error('ECONNREFUSED'));
+
+      await settle(router.setUpstream('alpha', 'localhost:4101', undefined, mustLoad));
+
+      expect(router.getRoute('alpha-alpha-example-test')?.upstream).toBe(upstream);
+    });
+
+    it('sets, leaves and removes a guard without touching the upstream', async () => {
+      const router = makeRouter();
+      await settle(router.addRoute(route('alpha', 4001)));
+      const current = () => router.getRoute('alpha-alpha-example-test')!;
+      const guard = { path: '/mcp', appName: 'alpha', verifyUpstream: '127.0.0.1:3000' };
+
+      await settle(router.setUpstream('alpha', undefined, { mcpAuth: guard }));
+      await settle(router.setUpstream('alpha', undefined, { mcpAuth: undefined }));
+      expect(current()).toMatchObject({ upstream: 'localhost:4001', mcpAuth: guard });
+
+      await settle(router.setUpstream('alpha', undefined, { mcpAuth: null }));
+      expect(current().mcpAuth).toBeUndefined();
+      expect(current().upstream).toBe('localhost:4001');
+    });
+
     it('reports unavailable when Caddy is not running', async () => {
       const router = makeRouter();
       await settle(router.addRoute(route('alpha', 4001)));
