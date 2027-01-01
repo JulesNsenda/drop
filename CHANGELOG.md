@@ -27,6 +27,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Custom domains of a worker's apps are managed from the main dashboard** (#452). The
+  app's page has a **Domains** tab: set a domain, see the DNS record to create, and verify
+  it. The worker checks DNS against its own public address, routes the domain and gets the
+  certificate, so the app keeps serving while the main server is down. A worker needs this
+  version for it. See [Domains and certificates of a worker](docs/MULTI-NODE.md).
+- **The Nodes page shows each worker's public IP address**, the one its DNS records should
+  point at. `GET /api/v1/admin/node` reports it as `publicAddresses`.
+
+### Changed
+
+- A server without `DROP_PUBLIC_IPS` and without a public URL that resolves now verifies
+  custom domains against the public IP addresses on its own interfaces. Before, it could
+  not verify any.
+
 ## [1.9.0] - 2027-01-01
 
 ### Added

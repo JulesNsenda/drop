@@ -221,6 +221,7 @@ import {
 } from './startup-constraints';
 import { WorkerNode } from './worker-node';
 import { describeNode } from './node-description';
+import { knownPublicAddresses } from '../managers/domain/custom-domain';
 import { loadNodeInstanceId } from './node-instance';
 import { configureNodeRegistry, resetNodeRegistry } from '../managers/node';
 import {
@@ -2811,6 +2812,7 @@ backup:
           {
             isolation: this.config.isolation,
             domainSuffix: this.config.domainSuffix || 'localhost',
+            publicAddresses: knownPublicAddresses(),
             instanceId: this.nodeInstanceId,
           }
         ),

@@ -24,6 +24,7 @@ export const NODE_API_COMPAT: Readonly<NodeApiCompat> = { min: 1, max: 1 };
 export interface NodeFacts {
   isolation: NodeStatus['isolation'];
   domainSuffix: string;
+  publicAddresses: string[];
   instanceId: string | null;
 }
 
@@ -34,6 +35,7 @@ export function describeNode(status: NodeRoleStatus, facts: NodeFacts): NodeStat
     version: getPlatformVersion(),
     isolation: facts.isolation,
     domainSuffix: facts.domainSuffix,
+    publicAddresses: facts.publicAddresses,
     apiCompat: { ...NODE_API_COMPAT },
     surfaceVersion: PRIVATE_SURFACE_VERSION,
     instanceId: facts.instanceId,

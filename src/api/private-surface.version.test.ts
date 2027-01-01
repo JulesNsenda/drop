@@ -27,6 +27,22 @@ const V2 = [
   ),
 ];
 
+const V3 = [
+  ...V2,
+  ...reads('/api/v1/apps/:name/rollback', '/api/v1/secrets/:name', '/api/v1/git/tokens'),
+  'POST /api/v1/apps/:name/source',
+  'POST /api/v1/apps/:name/start',
+  'POST /api/v1/apps/:name/stop',
+  'POST /api/v1/apps/:name/restart',
+  'POST /api/v1/apps/:name/redeploy',
+  'POST /api/v1/apps/:name/rollback',
+  'POST /api/v1/apps/:name/promote',
+  'DELETE /api/v1/apps/:name',
+  'POST /api/v1/git/deploy',
+  'PUT /api/v1/secrets/:name',
+  'DELETE /api/v1/secrets/:name/:key',
+];
+
 /**
  * What each version admits. Rows are history: a changed surface gets a new
  * version and a new row, and a row that has shipped is never edited.
@@ -34,20 +50,12 @@ const V2 = [
 const SURFACES: Record<number, string[]> = {
   1: V1,
   2: V2,
-  3: [
-    ...V2,
-    ...reads('/api/v1/apps/:name/rollback', '/api/v1/secrets/:name', '/api/v1/git/tokens'),
-    'POST /api/v1/apps/:name/source',
-    'POST /api/v1/apps/:name/start',
-    'POST /api/v1/apps/:name/stop',
-    'POST /api/v1/apps/:name/restart',
-    'POST /api/v1/apps/:name/redeploy',
-    'POST /api/v1/apps/:name/rollback',
-    'POST /api/v1/apps/:name/promote',
-    'DELETE /api/v1/apps/:name',
-    'POST /api/v1/git/deploy',
-    'PUT /api/v1/secrets/:name',
-    'DELETE /api/v1/secrets/:name/:key',
+  3: V3,
+  4: [
+    ...V3,
+    ...reads('/api/v1/apps/:name/domain'),
+    'PUT /api/v1/apps/:name/domain',
+    'POST /api/v1/apps/:name/domain/verify',
   ],
 };
 

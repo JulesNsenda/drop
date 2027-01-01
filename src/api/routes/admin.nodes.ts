@@ -34,6 +34,8 @@ import type { AuthContext } from '../middleware/auth';
 import { isValidAppName } from '../middleware/validate';
 import { isRouteAppName } from '../../utils/app-name';
 import { error, ErrorCodes, success } from '../types';
+import { APP_DOMAINS_SURFACE_VERSION } from '../private-surface';
+import type { CustomDomainState, CustomDomainStatus } from '../custom-domain';
 
 const nodes = new Hono();
 
@@ -244,6 +246,15 @@ function followOf(data: unknown): { acceptedAt?: string; deployId?: string } {
   };
 }
 
+/** Who asks for a change. */
+function changer(c: Context): AuthContext | undefined {
+  const auth = (c.get as Function)('auth') as AuthContext | undefined;
+  if (auth?.kind === 'agent') {
+    throw new NodeRefusedError(403, ErrorCodes.UNAUTHORIZED, 'Agent credentials cannot change apps on another server.');
+  }
+  return auth;
+}
+
 /** Send one change to the worker, and record who made it. The app is named in the detail only: `appName` is a local app's. */
 async function change(
   c: Context,
@@ -253,10 +264,7 @@ async function change(
   action: ActivityEntry['action'],
   request: NodeWrite
 ): Promise<unknown> {
-  const auth = (c.get as Function)('auth') as AuthContext | undefined;
-  if (auth?.kind === 'agent') {
-    throw new NodeRefusedError(403, ErrorCodes.UNAUTHORIZED, 'Agent credentials cannot change apps on another server.');
-  }
+  const auth = changer(c);
   const node = await registry.nodeName(id);
   const data = await registry.write(id, request);
   await logActivityFor(auth, { action, detail: `${app} on node ${node}` });
@@ -344,6 +352,84 @@ nodes.delete('/:id/secrets/:name/:key', c =>
     if (!/^[A-Z][A-Z0-9_]{0,127}$/.test(key)) throw new NodeRequestError('invalid', 'Invalid variable name');
     await change(c, registry, id, name, 'node-app-env', { method: 'DELETE', path: `/api/v1/secrets/${name}/${key}` });
     return c.json(success({ appName: name, key }));
+  })
+);
+
+// ============ Custom domains of a worker's apps (M5) ============
+
+const DOMAIN_STATES: readonly CustomDomainState[] = ['none', 'pending', 'verified', 'unverifiable', 'blocked'];
+
+/**
+ * What the worker says of a domain, field by field. Its DNS check is against its
+ * own public address, and it gets the certificate: this server takes no part in serving it.
+ */
+function domainStatusOf(raw: unknown, app: string): CustomDomainStatus {
+  const data = (raw ?? {}) as Record<string, unknown>;
+  const state = DOMAIN_STATES.find(s => s === data.state);
+  if (!state) throw unusable();
+  const text = (value: unknown): string => (typeof value === 'string' ? value.slice(0, 1_000) : '');
+  const dns = data.dns as Record<string, unknown> | null | undefined;
+  const certificate = data.certificate as Record<string, unknown> | null | undefined;
+  return {
+    app,
+    domain: text(data.domain) || null,
+    state,
+    routed: data.routed === true,
+    records: (Array.isArray(data.records) ? data.records : []).slice(0, 16).flatMap(record => {
+      const type = (['CNAME', 'A', 'AAAA'] as const).find(t => t === record?.type);
+      return type ? [{ type, name: text(record.name), value: text(record.value), use: text(record.use) }] : [];
+    }),
+    dns: dns ? { resolves: dns.resolves === true, pointsHere: dns.pointsHere === true } : null,
+    certificate: certificate
+      ? { status: text(certificate.status), notAfter: text(certificate.notAfter) || null, issuer: text(certificate.issuer) }
+      : null,
+    message: text(data.message),
+  };
+}
+
+nodes.get('/:id/apps/:name/domain', c =>
+  withApp(c, c.req.param('name'), async (registry, id, name) =>
+    c.json(success(domainStatusOf(await registry.read(id, `/api/v1/apps/${name}/domain`, APP_DOMAINS_SURFACE_VERSION), name)))
+  )
+);
+
+nodes.put('/:id/apps/:name/domain', async c => {
+  const body = (await c.req.json().catch(() => null)) as { domain?: unknown } | null;
+  return withApp(c, c.req.param('name'), async (registry, id, name) => {
+    const domain = body?.domain ?? '';
+    // An unreadable body must not clear the domain.
+    if (typeof body !== 'object' || body === null || Array.isArray(body) || typeof domain !== 'string') {
+      throw new NodeRequestError('invalid', 'domain must be a string. Leave it out to remove the domain.');
+    }
+    const data = await change(c, registry, id, name, 'custom-domain-set', {
+      method: 'PUT',
+      path: `/api/v1/apps/${name}/domain`,
+      body: { type: 'application/json', content: JSON.stringify({ domain }) },
+      since: APP_DOMAINS_SURFACE_VERSION,
+    });
+    return c.json(success({ status: domainStatusOf((data as { status?: unknown } | undefined)?.status, name) }));
+  });
+});
+
+// Recorded only once it is verified: a page may ask again and again until DNS has the record.
+nodes.post('/:id/apps/:name/domain/verify', c =>
+  withApp(c, c.req.param('name'), async (registry, id, name) => {
+    const auth = changer(c);
+    const status = domainStatusOf(
+      await registry.write(id, {
+        method: 'POST',
+        path: `/api/v1/apps/${name}/domain/verify`,
+        since: APP_DOMAINS_SURFACE_VERSION,
+      }),
+      name
+    );
+    if (status.state === 'verified') {
+      await logActivityFor(auth, {
+        action: 'domain-verified',
+        detail: `${status.domain} for ${name} on node ${await registry.nodeName(id)}`,
+      });
+    }
+    return c.json(success(status));
   })
 );
 

@@ -7,13 +7,15 @@ the command does, how to check it and how to undo it.
 - **The main server can register a worker, watch its health and show its
   apps**, with their logs, metrics and deploys. From the main dashboard you can
   also deploy to a worker, start, stop, restart, redeploy, roll back and delete
-  its apps, and set their environment variables.
+  its apps, and set their environment variables and custom domains.
 - The rest is done on the worker itself: an app's database panel and attached
-  services, its custom domain, deleting an app that has a storage bucket, and
+  services, deleting an app that has a storage bucket, and
   storing git tokens. Use the `drop` CLI there, the API on `127.0.0.1`, or its
   dashboard through an SSH tunnel.
-- A worker's apps are reached at the worker's own addresses. The main server does
-  not pass their traffic on yet.
+- **Visitors reach a worker's apps on the worker itself**, never through the main
+  server. The worker has its own domain and gets its own certificates, so its apps
+  keep answering while the main server is down. See
+  [Domains and certificates](#domains-and-certificates-of-a-worker).
 - Every step is done by hand. The installer has no worker mode yet.
 
 ---
@@ -612,10 +614,39 @@ What the private listener takes for this, always with a credential:
 
 | Method | Routes under `/api/v1` |
 |---|---|
-| `GET`, `HEAD` | `/apps/<app>/rollback`, `/secrets/<app>` (names only), `/git/tokens` (names only) |
-| `POST` | `/apps/<app>/` followed by `source`, `start`, `stop`, `restart`, `redeploy`, `rollback` or `promote`; `/git/deploy` |
-| `PUT` | `/secrets/<app>` |
+| `GET`, `HEAD` | `/apps/<app>/rollback`, `/apps/<app>/domain`, `/secrets/<app>` (names only), `/git/tokens` (names only) |
+| `POST` | `/apps/<app>/` followed by `source`, `start`, `stop`, `restart`, `redeploy`, `rollback`, `promote` or `domain/verify`; `/git/deploy` |
+| `PUT` | `/secrets/<app>`, `/apps/<app>/domain` |
 | `DELETE` | `/apps/<app>`, `/secrets/<app>/<KEY>` |
+
+---
+
+## Domains and certificates of a worker
+
+An app on a worker gets `<app>.<the worker's domain>`, and Caddy on the worker
+gets the certificate. The main server takes no part, so these need to be right
+on the worker:
+
+1. **Find its public IP address.** The **Nodes** page shows it under the app
+   domain. "No public IP on this server" means that the worker is behind NAT. Its
+   provider's console shows the address then, and `DROP_PUBLIC_IPS=<address>` in
+   its `/etc/drop/drop.env` tells DROP (restart DROP after that).
+2. **Point DNS at it:** an `A` record for `*.<the worker's domain>`. The worker's
+   domain must not be the main server's. A subdomain of it is fine: with
+   `*.example.com` on the main server, `*.n2.example.com` can be the worker, because
+   DNS prefers the closer name.
+3. **Open TCP 80 and 443** to the worker in your provider's firewall, and nothing
+   else new. Behind NAT, forward both ports to it.
+
+Check from your own computer, with an app that runs on the worker:
+`curl -I https://<app>.<the worker's domain>`.
+
+**A custom domain** is set on the app's page on the main dashboard, under
+**Domains**. Create the DNS record it shows, then choose **Verify DNS**. The worker
+checks that the name points at the worker, routes it, and gets the certificate.
+To move a name from an app on the main server to one on a worker, set it on the
+worker first, change the DNS record, verify, and then remove it from the old app.
+Visitors get a certificate error between the DNS change and the verification.
 
 ---
 
@@ -627,6 +658,7 @@ The answer uses the API's usual envelope. These fields are inside `data`:
 |---|---|
 | `role`, `roleKnown` | `standalone` or `worker`. `roleKnown` is `false` when `DROP_ROLE` has a value DROP does not know. |
 | `version`, `isolation`, `domainSuffix`, `time` | What this DROP runs, and its clock. |
+| `publicAddresses` | The addresses its DNS records should point at: `DROP_PUBLIC_IPS`, else the public addresses on its interfaces. Empty behind NAT. |
 | `apiCompat`, `surfaceVersion` | What the main server checks before it works with this one. Nothing to do with them by hand. |
 | `instanceId` | A random id for this installation, kept in `/var/drop/data/drop-svc/node.json` and not part of a backup. `null` means the file cannot be used; the log has a warning. It is a label, not a password. |
 | `privateListener.state` | `n/a`: a standalone server. `closed`: not listening, see `violations`. `binding`: the checks pass but no address is open yet. `partial`: some addresses are open. `open`: all of them are. |

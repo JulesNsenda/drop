@@ -40,6 +40,7 @@ export const PRIVATE_SURFACE_PATHS: readonly string[] = [
   '/api/v1/apps/:name/rollback',
   '/api/v1/secrets/:name',
   '/api/v1/git/tokens',
+  '/api/v1/apps/:name/domain',
 ];
 
 /**
@@ -59,6 +60,8 @@ export const PRIVATE_SURFACE_WRITES: readonly { method: string; path: string }[]
   { method: 'POST', path: '/api/v1/git/deploy' },
   { method: 'PUT', path: '/api/v1/secrets/:name' },
   { method: 'DELETE', path: '/api/v1/secrets/:name/:key' },
+  { method: 'PUT', path: '/api/v1/apps/:name/domain' },
+  { method: 'POST', path: '/api/v1/apps/:name/domain/verify' },
 ];
 
 /**
@@ -77,12 +80,14 @@ export const FORWARDED_SURFACE_PATHS: readonly string[] = ['/api/v1/health'];
  * 404. `FORWARDED_SURFACE_PATHS` is not part of it: no control plane calls
  * through Caddy.
  */
-export const PRIVATE_SURFACE_VERSION = 3;
+export const PRIVATE_SURFACE_VERSION = 4;
 
 /** The first surface version that offers a worker's apps, logs and deploys. */
 export const APP_READS_SURFACE_VERSION = 2;
 /** The first one that lets a control plane change them. */
 export const APP_WRITES_SURFACE_VERSION = 3;
+/** The first one that lets it set and verify their custom domains. */
+export const APP_DOMAINS_SURFACE_VERSION = 4;
 
 const PARAMETERS: Readonly<Record<string, (segment: string) => boolean>> = {
   ':name': isRouteAppName,
