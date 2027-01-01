@@ -55,7 +55,7 @@ describe('release rollback and the git commit', () => {
       }),
       updateApp,
     };
-    p.appConfigService = { upsertConfig: jest.fn().mockResolvedValue(undefined), getConfig: jest.fn() };
+    p.appConfigService = { assertWritable: jest.fn(), upsertConfig: jest.fn().mockResolvedValue(undefined), getConfig: jest.fn() };
     p.runtime = { getStatus: jest.fn().mockResolvedValue({ name: 'web' }) };
     p.detector = { detect: jest.fn().mockResolvedValue({ type: 'static' }) };
     p.assertDependenciesCurrent = jest.fn().mockResolvedValue(undefined);
@@ -111,7 +111,7 @@ describe('a new release records its commit', () => {
     const p = platform as unknown as Internals;
     const updateSystemConfig = jest.fn().mockResolvedValue(undefined);
     p.releaseStore = { isReleasePathOf: () => true, prune: jest.fn().mockResolvedValue(undefined) };
-    p.appConfigService = { getConfig: jest.fn().mockReturnValue({}), updateSystemConfig };
+    p.appConfigService = { assertWritable: jest.fn(), getConfig: jest.fn().mockReturnValue({}), updateSystemConfig };
     p.stateManager = {
       getApp: jest.fn().mockReturnValue({ name: 'web', gitSource: { lastCommitSha: 'c'.repeat(40) } }),
     };
@@ -137,6 +137,7 @@ describe('a new release records its commit', () => {
     const updateSystemConfig = jest.fn().mockResolvedValue(undefined);
     p.releaseStore = { isReleasePathOf: () => true, prune: jest.fn().mockResolvedValue(undefined) };
     p.appConfigService = {
+      assertWritable: jest.fn(),
       getConfig: jest.fn().mockReturnValue({ groupContainer: 'box' }),
       updateSystemConfig,
     };

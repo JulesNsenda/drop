@@ -11,7 +11,7 @@ import { ValidationError } from '../middleware/error';
 import { AuthContext } from '../middleware/auth';
 import { getGitDeployService } from '../../core/git-deploy';
 import { AppInProgressError, AppSuspendedError, getPlatformOps } from '../platform-ops';
-import { appSuspendedResponse } from './suspension-response';
+import { platformRefusalResponse } from './suspension-response';
 import { getStateManager } from '../../managers/app/state-manager';
 import { getSettingsManager } from '../../managers/settings/settings-manager';
 import { getUserById, isAuthEnabled } from '../middleware/auth';
@@ -130,9 +130,8 @@ gitDeploy.post('/deploy', async (c) => {
       c.header('Retry-After', String(err.retryAfterSeconds));
       return c.json(error(ErrorCodes.RATE_LIMITED, err.message), 429);
     }
-    if (err instanceof AppSuspendedError) {
-      return appSuspendedResponse(c, err);
-    }
+    const refused = platformRefusalResponse(c, err);
+    if (refused) return refused;
     if (err instanceof AppInProgressError) {
       return c.json(error(ErrorCodes.CONFLICT, err.message), 409);
     }
@@ -249,9 +248,8 @@ gitDeploy.post('/redeploy/:name', async (c) => {
       c.header('Retry-After', String(err.retryAfterSeconds));
       return c.json(error(ErrorCodes.RATE_LIMITED, err.message), 429);
     }
-    if (err instanceof AppSuspendedError) {
-      return appSuspendedResponse(c, err);
-    }
+    const refused = platformRefusalResponse(c, err);
+    if (refused) return refused;
     if (err instanceof AppInProgressError) {
       return c.json(
         error(ErrorCodes.CONFLICT, `Application '${name}' is building or deploying — retry once it settles`),

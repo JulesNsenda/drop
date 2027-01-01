@@ -688,9 +688,25 @@ export class AppConfigService {
    * caller that would have something to undo by the time it wrote.
    */
   assertWritable(appName: string, changes: Partial<AppConfig>): void {
+    this.assertNotHeld(appName);
     const existing = this.configs.get(appName);
     const refused = this.refuseWrite?.(existing, { ...existing, ...changes } as AppConfig);
     if (refused) throw refused;
+  }
+
+  /**
+   * Throws when a listed file names this app and no config of it loaded: that file is
+   * the only copy of its settings, so no fresh one is written beside or over it.
+   * Ignoring case, as the hold does.
+   */
+  private assertNotHeld(appName: string): void {
+    const name = appName.toLowerCase();
+    if (this.configs.has(appName) || !this.getUnreadableApps().some(app => app.toLowerCase() === name)) return;
+    const shown = printableName(appName);
+    throw new Error(
+      `The config of '${shown}' is not saved: its file in data/appconf/webapps could not be loaded. ` +
+        `To fix it, ${unreadableRemedy(shown)}.`
+    );
   }
 
   /**
@@ -895,17 +911,7 @@ export class AppConfigService {
    * incident in this repo started.
    */
   private async saveConfig(config: AppConfig): Promise<void> {
-    // A listed file names this app and no config of it loaded: that file is the only
-    // copy of its settings, so no fresh one is written beside or over it. Ignoring
-    // case, as the hold does.
-    const name = config.name.toLowerCase();
-    if (!this.configs.has(config.name) && this.getUnreadableApps().some(app => app.toLowerCase() === name)) {
-      const shown = printableName(config.name);
-      throw new Error(
-        `The config of '${shown}' is not saved: its file in data/appconf/webapps could not be loaded. ` +
-          `To fix it, ${unreadableRemedy(shown)}.`
-      );
-    }
+    this.assertNotHeld(config.name);
     const configPath = this.getConfigPath(config.name);
     const content = yaml.stringify(config, { indent: 2 });
     // M1 review item 5 (round-2 diff pass): 0600, matching secrets.json — a

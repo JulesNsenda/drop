@@ -489,6 +489,9 @@ describe('AppConfigService loading and deleting config files', () => {
     const service = await load();
 
     await expect(service.upsertConfig('shop', { type: 'nodejs' })).rejects.toThrow(/is not saved/);
+    // Asked beforehand, the answer is the same one.
+    expect(() => service.assertWritable('Shop', { mcp: undefined })).toThrow(/is not saved/);
+    expect(() => service.assertWritable('web', { mcp: undefined })).not.toThrow();
 
     const [aside] = service.getUnreadableFiles();
     expect(await fs.readFile(path.join(configDir, aside), 'utf-8')).toBe('access: [unclosed');

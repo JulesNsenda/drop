@@ -625,6 +625,7 @@ describe('DropPlatform.attachService', () => {
       getAllApps: jest.fn().mockReturnValue([stateFor(appA), stateFor(appB)]),
     };
     (platform as any).appConfigService = {
+      assertWritable: jest.fn(),
       getConfig: jest.fn((name: string) => baseConfig({ name, path: `/apps/${name}` })),
       // Truthy (attach checks this return value) — the specific shape isn't
       // asserted by this test, only that attach isn't refused over it.

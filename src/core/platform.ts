@@ -30,14 +30,13 @@ import {
   DetectionResult,
   DropYamlConfig,
   AppType,
-  detectMcp,
-  readMcpInputs,
 } from './detector';
 import { getProcfileWebCommand } from './detector/procfile';
 import { BuilderService, getBuilder, resetBuilder } from './builder';
 import { RouterService, RouteConflictError, getRouterService, resetRouterService, type CaddyReloadOutcome } from './router';
 import type { McpAuthConfig } from './router/router.types';
 import { NotSupportedOnWorkerError, workerWriteRefusal } from './worker-state';
+import { assertTreeMcpStorable, readTreeMcp } from './tree-mcp';
 import { asksForDropGuard } from './detector/mcp-detect';
 import { isDeepStrictEqual } from 'util';
 import { AppRuntime, AppProcessInfo, AppStartSpec, getAppRuntime, resetAppRuntime } from '../managers/runtime';
@@ -9771,7 +9770,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
       return guardMoves ? [{ mcpAuth: null }] : [];
     };
     try {
-      const read = await this.readMcp(targetPath);
+      const read = await readTreeMcp(targetPath);
       const asked = read ? read.mcp : previousMcp;
       if (mcpGuardPath(asked) !== undefined && !this.mcpGuardFor(appName, asked)) {
         throw new CutoverError('The MCP endpoint cannot be guarded: the API port is not usable', false);
@@ -10419,26 +10418,11 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
   }
 
   /**
-   * What the tree at `treePath` says about the app's MCP endpoint, as
-   * `AppConfig.mcp` holds it: from drop.yaml, else inferred from its manifests
-   * (Step 11). `mcp` is undefined for a tree with neither, which is how removing
-   * the block clears it. Null when drop.yaml cannot be parsed: a typo must not
-   * lift a guard.
-   */
-  private async readMcp(treePath: string): Promise<{ mcp: AppConfig['mcp'] } | null> {
-    const dropYaml = await parseDropYaml(treePath);
-    if (!dropYaml.success) return null;
-    const found = detectMcp(await readMcpInputs(treePath, dropYaml.config?.mcp));
-    return { mcp: found && { path: found.path, auth: found.auth, source: found.source } };
-  }
-
-  /**
    * Throws, before anything is built, taken down or recorded, when the store would
    * refuse the tree's `mcp`: a worker takes no more than is stored.
    */
   private async assertMcpStorable(appName: string, treePath: string): Promise<void> {
-    const read = await this.readMcp(treePath);
-    if (read) this.appConfigService?.assertWritable(appName, { mcp: read.mcp });
+    await assertTreeMcpStorable(appName, treePath, this.appConfigService);
   }
 
   /**
@@ -10452,7 +10436,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
    * (see cutoverTo).
    */
   private async applyMcp(appName: string, treePath: string, port?: number): Promise<() => Promise<void>> {
-    const read = await this.readMcp(treePath);
+    const read = await readTreeMcp(treePath);
     const config = this.appConfigService?.getConfig(appName);
     const previous = config?.mcp;
     const next = read ? read.mcp : previous; // an unparseable drop.yaml keeps the stored one

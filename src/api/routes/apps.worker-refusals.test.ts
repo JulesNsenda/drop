@@ -12,6 +12,7 @@ import { gateVerdict } from '../__testutils__/gate-verdict';
 import { loadEmptySuspensionStore } from '../../core/__testutils__/suspension';
 import { getStateManager } from '../../managers/app/state-manager';
 import { getAppConfigService, resetAppConfigService } from '../../managers/app/app-config';
+import * as gitDeploy from '../../core/git-deploy';
 import { NotSupportedOnWorkerError, workerWriteRefusal } from '../../core/worker-state';
 
 const WORKER = {
@@ -220,6 +221,28 @@ describe.each([
     setPlatformOps(makePlatformOpsStub({ attachService: refusal, detachService: refusal }));
 
     await refused(await call(method, '/services/postgres'), 'mcp-auth-drop', /^mcp\.auth: drop is not supported/);
+  });
+
+  it('answers a git deploy and redeploy refused before the land with the same error', async () => {
+    const refusal = jest.fn().mockRejectedValue(new NotSupportedOnWorkerError('mcp-auth-drop'));
+    jest
+      .spyOn(gitDeploy, 'getGitDeployService')
+      .mockReturnValue({ isAvailable: () => true, deploy: refusal, redeploy: refusal } as never);
+    const post = (url: string, body: unknown) =>
+      t.hono.request(
+        `/api/v1/git${url}`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${admin}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        },
+        { incoming: { socket: { remoteAddress: '127.0.0.1' } } }
+      );
+    await getStateManager().updateApp('shop', { gitSource: { repoUrl: 'https://github.com/u/shop', branch: 'main' } } as never);
+
+    await refused(await post('/deploy', { repoUrl: 'https://github.com/u/new' }), 'mcp-auth-drop', /^mcp\.auth: drop/);
+    await refused(await post('/redeploy/shop', {}), 'mcp-auth-drop', /^mcp\.auth: drop/);
+    expect(refusal).toHaveBeenCalledTimes(2);
   });
 
   it('says that the scopes were changed when only the restart was refused', async () => {

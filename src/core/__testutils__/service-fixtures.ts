@@ -51,6 +51,7 @@ export function stubAppConfigService(platform: DropPlatform, config: AppConfig |
   const setServiceIntent = jest.fn().mockResolvedValue(config ? { ...config } : null);
   (platform as any).appConfigService = {
     getConfig: jest.fn().mockReturnValue(config),
+    assertWritable: jest.fn(),
     setServiceIntent,
   };
   return setServiceIntent;

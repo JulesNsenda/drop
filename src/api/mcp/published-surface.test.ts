@@ -54,6 +54,7 @@ const PUBLISHED_API_ERROR_CODES = [
   'MFA_REQUIRED',
   'MFA_INVALID',
   'MFA_REPLAY',
+  'NOT_SUPPORTED_ON_WORKER',
 ];
 
 /** Structured deploy result `error_code` values, as listed in llms.txt. */

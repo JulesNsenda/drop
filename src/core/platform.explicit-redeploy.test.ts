@@ -140,6 +140,7 @@ describe('explicit redeploy: reservation, group rule, redeployApp', () => {
       finishBuild: jest.fn().mockResolvedValue(undefined),
     };
     p().appConfigService = {
+      assertWritable: jest.fn(),
       updateConfig: jest.fn().mockResolvedValue(undefined),
       getConfig: jest.fn().mockReturnValue(undefined),
     };

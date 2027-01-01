@@ -32,6 +32,7 @@ import { logActivityFor } from '../../managers/activity';
 import { getDeployTracker } from '../../managers/deploy-tracker';
 import { getPlatformOps, AppInProgressError, AppSuspendedError } from '../../api/platform-ops';
 import { refusalForApp, preSwapEpisodeCode, holdsApp, hasUnreadableConfig } from '../suspension-policy';
+import { assertTreeMcpStorable } from '../tree-mcp';
 import { getStateManager } from '../../managers/app/state-manager';
 import type { AppState } from '../../managers/app/state-manager';
 import { isAdminPrincipalId, getUserById } from '../../api/middleware/auth';
@@ -784,6 +785,10 @@ export class GitDeployService {
           'GIT-DEPLOY'
         );
       }
+      // They are never landed, and one named drop.yaml must not be read through below.
+      for (const link of info.symlinks) await fs.rm(path.join(cloneDir, link), { force: true });
+      // Asked of the clone: once landed it is what an in-place app serves.
+      await assertTreeMcpStorable(appName, cloneDir);
       // Last look before writing: another create may have taken the folder
       // while the clone ran.
       if (firstDeploy && (await pathTaken(destPath))) {

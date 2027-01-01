@@ -385,6 +385,7 @@ describe('DropPlatform', () => {
 
     const stubConfig = (config?: Record<string, unknown>) => {
       (dockerPlatform as any).appConfigService = {
+        assertWritable: jest.fn(),
         getConfig: jest.fn().mockReturnValue(config),
       };
     };
@@ -462,6 +463,7 @@ describe('DropPlatform', () => {
         caddyfilePath: path.join(tempDir, 'Caddyfile'),
       });
       (pm2Platform as any).appConfigService = {
+        assertWritable: jest.fn(),
         getConfig: jest.fn().mockReturnValue({ outputDirectory: 'dist' }),
       };
       const spec = await (pm2Platform as any).buildStartSpec(
@@ -1761,6 +1763,7 @@ describe('buildStartSpec — depends_on cannot overwrite the assembled env (DROP
       getAll: jest.fn().mockReturnValue({ SESSION_SECRET: 'owner-set-value' }),
     };
     (platform as any).appConfigService = {
+      assertWritable: jest.fn(),
       getConfig: jest.fn().mockReturnValue({ port: 4300 }),
     };
     jest.spyOn((platform as any).logger, 'warn').mockImplementation(() => undefined);
@@ -1868,6 +1871,7 @@ describe('buildStartSpec — DROP_API_KEY provisioning grant (PR2)', () => {
     });
     await platform.start();
     (platform as any).appConfigService = {
+      assertWritable: jest.fn(),
       getConfig: jest.fn().mockReturnValue({ grantedApiScopes: ['users:create'] }),
     };
 
@@ -1904,6 +1908,7 @@ describe('buildStartSpec — DROP_API_KEY provisioning grant (PR2)', () => {
     await platform.start();
     let scopes: unknown = ['users:create'];
     (platform as any).appConfigService = {
+      assertWritable: jest.fn(),
       getConfig: jest.fn(() => ({ grantedApiScopes: scopes })),
     };
     (createApiKey as jest.Mock).mockImplementationOnce(async () => {
@@ -1935,6 +1940,7 @@ describe('buildStartSpec — DROP_API_KEY provisioning grant (PR2)', () => {
     });
     await platform.start();
     (platform as any).appConfigService = {
+      assertWritable: jest.fn(),
       getConfig: jest.fn(() => ({ grantedApiScopes: 'users:create' })),
     };
     (createApiKey as jest.Mock).mockClear();
@@ -1964,7 +1970,7 @@ describe('buildStartSpec — DROP_API_KEY provisioning grant (PR2)', () => {
       isolation: 'none',
     });
     await platform.start();
-    (platform as any).appConfigService = { getConfig: jest.fn().mockReturnValue(undefined) };
+    (platform as any).appConfigService = { assertWritable: jest.fn(), getConfig: jest.fn().mockReturnValue(undefined) };
     owedKeyRevocations.add('app-owed');
     arrange();
 
@@ -1990,6 +1996,7 @@ describe('buildStartSpec — DROP_API_KEY provisioning grant (PR2)', () => {
     });
     await platform.start();
     (platform as any).appConfigService = {
+      assertWritable: jest.fn(),
       getConfig: jest.fn().mockReturnValue(undefined),
     };
 
@@ -2116,6 +2123,7 @@ describe('resolveBuildEnv / resolveDependencies (M1: build-time env + browser-re
         domainSuffix: 'localhost',
       });
       (platform as any).appConfigService = {
+        assertWritable: jest.fn(),
         getConfig: jest.fn().mockReturnValue({ port: 4001 }),
       };
 
@@ -2174,6 +2182,7 @@ describe('resolveBuildEnv / resolveDependencies (M1: build-time env + browser-re
         domainSuffix: 'dropkit.sh',
       });
       (platform as any).appConfigService = {
+        assertWritable: jest.fn(),
         getConfig: jest.fn().mockReturnValue({ domains: ['api.example.com'], port: 4002 }),
       };
 
@@ -2201,6 +2210,7 @@ describe('resolveBuildEnv / resolveDependencies (M1: build-time env + browser-re
         domainSuffix: 'dropkit.sh',
       });
       (platform as any).appConfigService = {
+        assertWritable: jest.fn(),
         getConfig: jest.fn().mockReturnValue({ port: 4003 }),
       };
 
@@ -2226,6 +2236,7 @@ describe('resolveBuildEnv / resolveDependencies (M1: build-time env + browser-re
         // domainSuffix defaults to 'localhost', enableHttps defaults to false
       });
       (platform as any).appConfigService = {
+        assertWritable: jest.fn(),
         getConfig: jest.fn().mockReturnValue({ port: 4004 }),
       };
 
@@ -2250,6 +2261,7 @@ describe('resolveBuildEnv / resolveDependencies (M1: build-time env + browser-re
         logLevel: 'error',
       });
       (platform as any).appConfigService = {
+        assertWritable: jest.fn(),
         getConfig: jest.fn().mockReturnValue(undefined),
       };
       const warnSpy = jest.spyOn((platform as any).logger, 'warn').mockImplementation(() => undefined);
@@ -2302,6 +2314,7 @@ describe('resolveBuildEnv / resolveDependencies (M1: build-time env + browser-re
           logLevel: 'error',
         });
         (platform as any).appConfigService = {
+          assertWritable: jest.fn(),
           getConfig: jest.fn().mockReturnValue({ port: 4005 }),
         };
 
@@ -2329,6 +2342,7 @@ describe('resolveBuildEnv / resolveDependencies (M1: build-time env + browser-re
             logLevel: 'error',
           });
           (platform as any).appConfigService = {
+            assertWritable: jest.fn(),
             getConfig: jest.fn().mockReturnValue({ port: 4005 }),
           };
           const warnSpy = jest.spyOn((platform as any).logger, 'warn').mockImplementation(() => undefined);
@@ -2355,6 +2369,7 @@ describe('resolveBuildEnv / resolveDependencies (M1: build-time env + browser-re
           logLevel: 'error',
         });
         (platform as any).appConfigService = {
+          assertWritable: jest.fn(),
           getConfig: jest.fn().mockReturnValue({ port: 4005 }),
         };
         jest.spyOn((platform as any).logger, 'warn').mockImplementation(() => undefined);
@@ -2929,6 +2944,7 @@ describe('expandMonorepo (M2: monorepo -> per-service app expansion)', () => {
       const addRoute = jest.fn().mockResolvedValue(undefined);
       (platform as any).router = { addRoute };
       (platform as any).appConfigService = {
+        assertWritable: jest.fn(),
         getDomainOwners: jest.fn().mockReturnValue(new Map()),
         getUnreadableFiles: jest.fn().mockReturnValue([]),
         getConfig: jest.fn().mockReturnValue({ group: 'ezsign' }),
@@ -2960,6 +2976,7 @@ describe('expandMonorepo (M2: monorepo -> per-service app expansion)', () => {
       const addRoute = jest.fn().mockResolvedValue(undefined);
       (platform as any).router = { addRoute };
       (platform as any).appConfigService = {
+        assertWritable: jest.fn(),
         getDomainOwners: jest.fn().mockReturnValue(new Map()),
         getUnreadableFiles: jest.fn().mockReturnValue([]),
         getConfig: jest.fn().mockReturnValue({ group: 'ezsign' }),
@@ -2991,6 +3008,7 @@ describe('expandMonorepo (M2: monorepo -> per-service app expansion)', () => {
       const updateConfig = jest.fn().mockResolvedValue(undefined);
       (platform as any).router = { addRoute: jest.fn().mockResolvedValue(undefined) };
       (platform as any).appConfigService = {
+        assertWritable: jest.fn(),
         getDomainOwners: jest.fn().mockReturnValue(new Map()),
         getUnreadableFiles: jest.fn().mockReturnValue([]),
         getConfig: jest.fn().mockReturnValue({ group: 'ezsign' }),
@@ -3017,6 +3035,7 @@ describe('expandMonorepo (M2: monorepo -> per-service app expansion)', () => {
       const updateConfig = jest.fn().mockResolvedValue(undefined);
       (platform as any).router = { addRoute: jest.fn().mockResolvedValue(undefined) };
       (platform as any).appConfigService = {
+        assertWritable: jest.fn(),
         getDomainOwners: jest.fn().mockReturnValue(new Map()),
         getUnreadableFiles: jest.fn().mockReturnValue([]),
         getConfig: jest.fn().mockReturnValue({ group: 'ezsign' }),
@@ -3035,6 +3054,7 @@ describe('expandMonorepo (M2: monorepo -> per-service app expansion)', () => {
       const updateConfig = jest.fn().mockResolvedValue(undefined);
       (platform as any).router = { addRoute: jest.fn().mockResolvedValue(undefined) };
       (platform as any).appConfigService = {
+        assertWritable: jest.fn(),
         getDomainOwners: jest.fn().mockReturnValue(new Map()),
         getUnreadableFiles: jest.fn().mockReturnValue([]),
         getConfig: jest.fn().mockReturnValue(undefined),
@@ -3058,6 +3078,7 @@ describe('expandMonorepo (M2: monorepo -> per-service app expansion)', () => {
       const updateConfig = jest.fn().mockResolvedValue(undefined);
       (platform as any).router = { addRoute: jest.fn().mockResolvedValue(undefined) };
       (platform as any).appConfigService = {
+        assertWritable: jest.fn(),
         getDomainOwners: jest.fn().mockReturnValue(new Map()),
         getUnreadableFiles: jest.fn().mockReturnValue([]),
         // No `route` on disk (no drop.yaml) → not same-origin this run, but a
@@ -3086,6 +3107,7 @@ describe('expandMonorepo (M2: monorepo -> per-service app expansion)', () => {
       const updateConfig = jest.fn().mockResolvedValue(undefined);
       (platform as any).router = { addRoute: jest.fn().mockResolvedValue(undefined) };
       (platform as any).appConfigService = {
+        assertWritable: jest.fn(),
         getDomainOwners: jest.fn().mockReturnValue(new Map()),
         getUnreadableFiles: jest.fn().mockReturnValue([]),
         getConfig: jest.fn().mockReturnValue({ group: 'ezsign' }),
@@ -3107,6 +3129,7 @@ describe('expandMonorepo (M2: monorepo -> per-service app expansion)', () => {
       const addRoute = jest.fn().mockResolvedValue(undefined);
       (platform as any).router = { addRoute };
       (platform as any).appConfigService = {
+        assertWritable: jest.fn(),
         getDomainOwners: jest.fn().mockReturnValue(new Map()),
         getUnreadableFiles: jest.fn().mockReturnValue([]),
         getConfig: jest.fn().mockReturnValue(undefined),
@@ -3142,6 +3165,7 @@ describe('expandMonorepo (M2: monorepo -> per-service app expansion)', () => {
         const addRoute = jest.fn().mockResolvedValue(undefined);
         (platform as any).router = { addRoute };
         (platform as any).appConfigService = {
+          assertWritable: jest.fn(),
           getDomainOwners: jest.fn().mockReturnValue(new Map()),
           getUnreadableFiles: jest.fn().mockReturnValue([]),
           getConfig: jest.fn().mockReturnValue(undefined),
@@ -3172,6 +3196,7 @@ describe('expandMonorepo (M2: monorepo -> per-service app expansion)', () => {
           };
           (platform as any).router = router;
           (platform as any).appConfigService = {
+            assertWritable: jest.fn(),
             getConfig,
             updateConfig: jest.fn(),
             updateSystemConfig: jest.fn().mockResolvedValue(undefined),
@@ -3331,6 +3356,7 @@ describe('expandMonorepo (M2: monorepo -> per-service app expansion)', () => {
         const addRoute = jest.fn().mockResolvedValue(undefined);
         (platform as any).router = { addRoute };
         (platform as any).appConfigService = {
+          assertWritable: jest.fn(),
           getConfig: jest.fn().mockReturnValue(undefined),
           updateConfig: jest.fn(),
         };
@@ -3575,6 +3601,7 @@ describe('drop.yaml build/start overrides', () => {
         getApp: jest.fn().mockReturnValue(undefined),
       };
       (platform as any).appConfigService = {
+        assertWritable: jest.fn(),
         updateConfig: jest.fn().mockResolvedValue(undefined),
       };
       (platform as any).buildLogService = null;
@@ -3854,6 +3881,7 @@ describe('teardownApp / removeGroup (M4: group lifecycle)', () => {
       ...overrides.dbProvisioner,
     };
     (platform as any).appConfigService = {
+      assertWritable: jest.fn(),
       getConfig: jest.fn().mockReturnValue(undefined),
       deleteConfig: jest.fn().mockResolvedValue(true),
       hasConfig: jest.fn().mockReturnValue(false),

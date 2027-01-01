@@ -16,6 +16,7 @@ import {
   getAppConfigService,
   resetAppConfigService,
 } from '../../managers/app/app-config';
+import { workerWriteRefusal } from '../worker-state';
 import * as diskUtils from '../../utils/disk';
 import * as breakerModule from '../../managers/guardrail/deploy-breaker';
 import { tryReserve, ownerOf, isReserved, resetDeployReservations } from '../deploy-reservations';
@@ -37,6 +38,8 @@ import type { AppDetectedPayload, AppUpdatePayload } from '../event-bus/event-bu
 // `.git/`, as a real clone has), and the same list from `ls-files`. A gate
 // lets a test hold a clone open to observe overlap.
 let mockCloneFiles: Record<string, string> = { 'index.html': '<h1>v1</h1>' };
+/** Tracked symbolic links of the clone: path -> target. */
+let mockCloneLinks: Record<string, string> = {};
 let mockCloneGate: Promise<void> | null = null;
 let mockCloneActive = 0;
 let mockCloneMaxActive = 0;
@@ -82,6 +85,9 @@ jest.mock('child_process', () => ({
           nodeFs.mkdirSync(nodePath.dirname(nodePath.join(dest, rel)), { recursive: true });
           nodeFs.writeFileSync(nodePath.join(dest, rel), content);
         }
+        for (const [rel, target] of Object.entries(mockCloneLinks)) {
+          nodeFs.symlinkSync(target, nodePath.join(dest, rel));
+        }
         mockCloneActive--;
         callback(null, { stdout: '', stderr: '' });
       });
@@ -98,6 +104,7 @@ jest.mock('child_process', () => ({
             rel +
             '\0'
         )
+        .concat(Object.keys(mockCloneLinks).map((rel) => `120000 ${'0'.repeat(40)} 0\t${rel}\0`))
         .join('');
       callback(null, { stdout: out, stderr: '' });
       return {} as any;
@@ -2295,6 +2302,68 @@ describe('GitDeployService', () => {
       await getSuspensionStore(file).load();
 
       expect(service.findAppsForWebhook('https://github.com/user/any-hook', 'main')).toEqual([]);
+    });
+  });
+
+  describe('a tree a worker refuses (mcp.auth: drop)', () => {
+    const GUARD = 'name: guarded\nmcp:\n  path: /mcp\n  auth: drop\n';
+    const REPO = { repoUrl: 'https://github.com/user/guarded', branch: 'main' };
+    const appDir = (): string => path.join(tempDir, 'webapps', 'guarded');
+
+    beforeEach(async () => {
+      mockCloneFiles = { 'index.html': 'v1' };
+      resetAppConfigService();
+      await getAppConfigService({
+        configDir: path.join(tempDir, 'appconf'),
+        webappsDir: path.join(tempDir, 'webapps'),
+        refuseWrite: workerWriteRefusal,
+      }).initialize();
+    });
+
+    afterEach(() => {
+      mockCloneLinks = {};
+      mockCloneFiles = { 'index.html': '<h1>v1</h1>' };
+      resetPlatformOps();
+    });
+
+    it('a redeploy leaves the served folder as it was, publishes nothing and frees the app', async () => {
+      await service.deploy(REPO);
+      mockCloneFiles = { 'index.html': 'v2', 'drop.yaml': GUARD };
+      const updates: AppUpdatePayload[] = [];
+      const unsub = eventBus.subscribe('app:update', (p) => void updates.push(p));
+
+      await expect(service.redeploy('guarded')).rejects.toMatchObject({ code: 'NOT_SUPPORTED_ON_WORKER' });
+      unsub();
+
+      expect(await fs.readFile(path.join(appDir(), 'index.html'), 'utf-8')).toBe('v1');
+      await expect(fs.access(path.join(appDir(), 'drop.yaml'))).rejects.toThrow();
+      expect(updates).toEqual([]);
+      expect(reservedNow.size).toBe(0);
+    });
+
+    it('a first deploy registers and writes nothing', async () => {
+      mockCloneFiles = { 'index.html': 'v1', 'drop.yaml': GUARD };
+
+      await expect(service.deploy(REPO)).rejects.toMatchObject({ code: 'NOT_SUPPORTED_ON_WORKER' });
+
+      expect(getStateManager().getApp('guarded')).toBeUndefined();
+      expect(await fs.readdir(path.join(tempDir, 'webapps'))).toEqual([]);
+    });
+
+    it('does not read through a drop.yaml that is a symbolic link, which is never landed', async () => {
+      const outside = path.join(tempDir, 'outside.yaml');
+      await fs.writeFile(outside, GUARD);
+      try {
+        await fs.symlink(outside, path.join(tempDir, 'probe'));
+      } catch {
+        return; // no symlink privilege on this machine
+      }
+      mockCloneLinks = { 'drop.yaml': outside };
+
+      await service.deploy(REPO);
+
+      await expect(fs.lstat(path.join(appDir(), 'drop.yaml'))).rejects.toThrow();
+      expect(await fs.readFile(outside, 'utf-8')).toBe(GUARD);
     });
   });
 

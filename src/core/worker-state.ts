@@ -109,7 +109,6 @@ export function workerWriteRefusal(
   return widened && new NotSupportedOnWorkerError(widened.id);
 }
 
-/** A worker's answer to a deploy whose drop.yaml resolves to this `mcp`, whatever is stored. */
 /** Used in place of a remedy that would put an unusable name into a URL or a path. */
 const UNNAMEABLE_REMEDY =
   'Its name cannot be used in a URL or a path as it is: clear this in its file under data/appconf/webapps ' +

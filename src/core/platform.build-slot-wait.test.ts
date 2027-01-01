@@ -106,6 +106,7 @@ describe('redeploy of a running app while the builder is at its cap', () => {
       finishBuild: jest.fn().mockResolvedValue(undefined),
     };
     p().appConfigService = {
+      assertWritable: jest.fn(),
       updateConfig: jest.fn().mockResolvedValue(undefined),
       getConfig: jest.fn().mockReturnValue(undefined),
     };

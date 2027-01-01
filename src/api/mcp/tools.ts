@@ -33,6 +33,7 @@ import { isValidAppName } from '../middleware/validate';
 import { getStateManager } from '../../managers/app/state-manager';
 import { getAppConfigService } from '../../managers/app/app-config';
 import { getAppRuntime } from '../../managers/runtime';
+import { NotSupportedOnWorkerError } from '../../core/worker-state';
 import { getPlatformOps, AppInProgressError, AppSuspendedError, StaleDependenciesError } from '../platform-ops';
 import { refusalForApp, holdsApp } from '../../core/suspension-policy';
 import {
@@ -629,6 +630,7 @@ export async function handleDeployFiles(
       err instanceof UploadNotFoundError ||
       err instanceof UploadConflictError ||
       err instanceof AppInProgressError ||
+      err instanceof NotSupportedOnWorkerError ||
       err instanceof InsufficientDiskSpaceError
     ) {
       return toolError(err.message);

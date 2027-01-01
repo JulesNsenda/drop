@@ -261,7 +261,7 @@ describe('build exec parity between the two build paths', () => {
       };
       (platform as any).builder = { build };
       (platform as any).buildLogService = null;
-      (platform as any).appConfigService = { updateConfig: jest.fn().mockResolvedValue(undefined) };
+      (platform as any).appConfigService = { assertWritable: jest.fn(), updateConfig: jest.fn().mockResolvedValue(undefined) };
       (platform as any).stateManager = {
         // A running app, so handleAppUpdate takes its hot-reload path; handleBuildApp
         // only reads it to tell a redeploy from a new app.
@@ -326,7 +326,7 @@ describe('build exec parity between the two build paths', () => {
         };
         (platform as any).builder = { build };
         (platform as any).buildLogService = null;
-        (platform as any).appConfigService = { updateConfig: jest.fn().mockResolvedValue(undefined) };
+        (platform as any).appConfigService = { assertWritable: jest.fn(), updateConfig: jest.fn().mockResolvedValue(undefined) };
         (platform as any).stateManager = {
           getApp: jest.fn().mockReturnValue({ name: appName, status: 'running', port: 3005 }),
           setAppStatus: jest.fn().mockResolvedValue(undefined),

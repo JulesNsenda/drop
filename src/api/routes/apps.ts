@@ -691,9 +691,8 @@ apps.post('/:name/source', async c => {
     if (err instanceof UploadNotFoundError) {
       return c.json(error(ErrorCodes.NOT_FOUND, err.message), 404);
     }
-    if (err instanceof AppSuspendedError) {
-      return appSuspendedResponse(c, err);
-    }
+    const refused = platformRefusalResponse(c, err);
+    if (refused) return refused;
     if (err instanceof UploadConflictError || err instanceof AppInProgressError) {
       return c.json(error(ErrorCodes.CONFLICT, err.message), 409);
     }

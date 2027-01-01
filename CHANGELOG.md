@@ -27,70 +27,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Changed
-
-- **Admins have no per-user limit on databases, Redis or object storage.** This goes
-  by who owns the app, so it includes apps deployed with an admin's API key or agent
-  token. The dashboard no longer shows a limit for an app an admin owns.
-
-### Fixed
-
-- **A redeploy no longer takes away an app's database when its owner is at the limit.**
-  With `DROP_MAX_DBS_PER_USER` reached, an app that already had a database was
-  started without its `DATABASE_URL`, and could crash. The limit now applies only
-  to new databases.
-
-### Security
-
-- **An app's database role can no longer connect to databases that are not its own.**
-  PostgreSQL lets every role connect to every database by default. DROP already closed
-  this on each app database, but not on `postgres`, `template1` or its own
-  `drop_internal`. It now revokes public `CONNECT` on every database it creates,
-  and on all others each time it starts, so existing installs are fixed on their
-  next restart. An app that opens the `postgres` database at boot, or a role you
-  added yourself, may have relied on the default: run
-  `GRANT CONNECT ON DATABASE postgres TO "<role>"` for it. A grant to `PUBLIC`
-  is removed again at the next start.
-
-### Security
-
-- **An app whose config file cannot be loaded is no longer served without its rules** (#448).
-  A damaged `data/appconf/webapps/<app>.yaml` was set aside at start and the app was then
-  onboarded again with a fresh config, so an access rule it had was gone. Such an app is now
-  not deployed, started or routed until an operator, with DROP stopped, repairs the file and
-  gives it back its name `<app>.yaml`, or removes it (the app then starts with a fresh
-  config). Whatever was still running of it is stopped. It reads as `errored`, and deploying,
-  starting or restarting it is refused, saying its saved settings could not be loaded
-  (`APP_SUSPENDED` in the API); `drop deploy --git` still clones into a free folder, which
-  the platform then does not deploy. Removing the file discards the app's access rule, API
-  scopes and domains. Access and sharing requests for the app are refused the same way, and
-  `drop restore` names any set-aside file it leaves behind.
-  Unsuspending does not lift this, and deleting the app removes the set-aside file. Other
-  apps keep running, including the rest of its monorepo group, but **while any app's config
-  cannot be loaded no app gets a new custom domain**: not from `drop.yaml` `domains`, and
-  none is newly verified. Each keeps the domains it already has, and a redeploy after the
-  repair picks a new one up. A monorepo owned by a non-admin is also not expanded while a
-  held app of another owner is in its group. A file already set aside and left beside a
-  newer `<app>.yaml` holds the app too: check it and remove it.
-
 ### Added
 
+- **A DROP server can run as a worker** (#448). `DROP_ROLE=worker` keeps the whole API on
+  `127.0.0.1` and opens a second, private listener on the WireGuard address listed in
+  `DROP_API_HOST` (interface `wg0`, or `DROP_NODE_INTERFACE`). That listener answers only
+  `GET` and `HEAD` on `/api/v1/health` and `/api/v1/admin/node`, and only to the tunnel's
+  subnet. It opens while every worker check passes: docker isolation, authentication on,
+  signup off, a tunnel address with its mesh prefix, and no app using a feature a worker
+  does not support. A failed check never stops DROP or an app: the listener stays closed,
+  the log says why, and DROP keeps trying. Unset, nothing changes.
 - On a node started with `DROP_ROLE=worker`, setting or widening an access rule,
   sharing an app, inviting a guest and granting API scopes are refused with 409
   `NOT_SUPPORTED_ON_WORKER`, and a deploy whose `drop.yaml` asks for
-  `mcp.auth: drop`, where none is stored, fails before anything is built.
+  `mcp.auth: drop`, where none is stored, is refused: an upload or git deploy before
+  anything is written to the app's folder, any other before anything is built.
   Narrowing, clearing and revoking still work.
-
-### Changed
-
-- A redeploy applies changes to `mcp`. A restart, a rollback and a promotion take
-  the setting of the version they start. An app whose `drop.yaml` changed `mcp`
-  since its first deploy gets that setting at its next restart or redeploy.
-- An app that asks for `mcp.auth: drop` is not started until Caddy has taken the
-  guard on every route of the app.
-
-### Added
-
 - **A worker answers a request Caddy forwarded with its health and nothing else** (#448).
   On a node started with `DROP_ROLE=worker`, a request that reaches the API's loopback
   listener and is not plainly local gets `GET` and `HEAD` on `/api/v1/health`, and a 404
@@ -134,13 +86,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and how to undo it. This release only makes a server run as a worker: managing a worker
   from another DROP is not there yet.
 
+### Changed
+
+- **Admins have no per-user limit on databases, Redis or object storage.** This goes
+  by who owns the app, so it includes apps deployed with an admin's API key or agent
+  token. The dashboard no longer shows a limit for an app an admin owns.
+- A redeploy applies changes to `mcp`. A restart, a rollback and a promotion take
+  the setting of the version they start. An app whose `drop.yaml` changed `mcp`
+  since its first deploy gets that setting at its next restart or redeploy.
+- An app that asks for `mcp.auth: drop` is not started until Caddy has taken the
+  guard on every route of the app.
+
 ### Fixed
 
+- **A redeploy no longer takes away an app's database when its owner is at the limit.**
+  With `DROP_MAX_DBS_PER_USER` reached, an app that already had a database was
+  started without its `DATABASE_URL`, and could crash. The limit now applies only
+  to new databases.
 - **A failed write of a state file no longer leaves its temp file behind** (#448). DROP
   writes its JSON stores to a hidden temp file beside the target and renames it. The temp
   file was removed only when the rename failed, so a write that failed earlier, as on a full
   disk, left a `.<name>.<pid>.<random>.tmp` file each time. It is now removed whichever step
   fails, and the target is left as it was.
+- **An app's own DROP API key ends with its scopes or its app** (#448). Narrowing an app's API
+  scopes, or deleting the app, now revokes its key before anything else can fail, and a
+  key left behind by an app that holds no grant is removed at the next start.
+
+### Security
+
+- **An app's database role can no longer connect to databases that are not its own.**
+  PostgreSQL lets every role connect to every database by default. DROP already closed
+  this on each app database, but not on `postgres`, `template1` or its own
+  `drop_internal`. It now revokes public `CONNECT` on every database it creates,
+  and on all others each time it starts, so existing installs are fixed on their
+  next restart. An app that opens the `postgres` database at boot, or a role you
+  added yourself, may have relied on the default: run
+  `GRANT CONNECT ON DATABASE postgres TO "<role>"` for it. A grant to `PUBLIC`
+  is removed again at the next start.
+- **An app whose config file cannot be loaded is no longer served without its rules** (#448).
+  A damaged `data/appconf/webapps/<app>.yaml` was set aside at start and the app was then
+  onboarded again with a fresh config, so an access rule it had was gone. Such an app is now
+  not deployed, started or routed until an operator, with DROP stopped, repairs the file and
+  gives it back its name `<app>.yaml`, or removes it (the app then starts with a fresh
+  config). Whatever was still running of it is stopped. It reads as `errored`, and deploying,
+  starting or restarting it is refused, saying its saved settings could not be loaded
+  (`APP_SUSPENDED` in the API); `drop deploy --git` still clones into a free folder, which
+  the platform then does not deploy. Removing the file discards the app's access rule, API
+  scopes and domains. Access and sharing requests for the app are refused the same way, and
+  `drop restore` names any set-aside file it leaves behind.
+  Unsuspending does not lift this, and deleting the app removes the set-aside file. Other
+  apps keep running, including the rest of its monorepo group, but **while any app's config
+  cannot be loaded no app gets a new custom domain**: not from `drop.yaml` `domains`, and
+  none is newly verified. Each keeps the domains it already has, and a redeploy after the
+  repair picks a new one up. A monorepo owned by a non-admin is also not expanded while a
+  held app of another owner is in its group. A file already set aside and left beside a
+  newer `<app>.yaml` holds the app too: check it and remove it.
 
 ## [1.8.4] - 2026-12-18
 
