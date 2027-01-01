@@ -42,6 +42,7 @@ describe('handleConfigureRoute: dashboard custom domain (#302)', () => {
       updateConfig: jest.fn().mockResolvedValue(undefined),
       updateSystemConfig,
       getDomainOwners: jest.fn(() => owners),
+      getUnreadableFiles: jest.fn(() => []),
     };
   }
 
@@ -171,6 +172,7 @@ describe('handleConfigureRoute: route keys are unambiguous across apps', () => {
       updateConfig: jest.fn().mockResolvedValue(undefined),
       updateSystemConfig: jest.fn().mockResolvedValue(undefined),
       getDomainOwners: jest.fn(() => new Map()),
+      getUnreadableFiles: jest.fn(() => []),
     };
   });
 

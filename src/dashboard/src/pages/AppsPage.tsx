@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { ReactNode, useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
   ArrowRight,
@@ -13,13 +13,14 @@ import {
   RefreshCw,
   RotateCw,
   Search,
+  Server,
   Square,
   Trash2,
   User,
 } from 'lucide-react';
-import { useApps, appAction, deleteApp, appBucketRisk } from '../hooks/useApi';
+import { useApps, useNodeApps, nodeAppRequest, appAction, deleteApp, appBucketRisk } from '../hooks/useApi';
 import { describeDeleteBucketWarning } from '../components/attach-state';
-import type { App } from '../hooks/useApi';
+import type { App, AppNode } from '../hooks/useApi';
 import { useAuth } from '../hooks/useAuth';
 import { appLinkInfo } from '../api/client';
 import StatusBadge from '../components/StatusBadge';
@@ -56,6 +57,33 @@ const DOT_COLOR: Record<string, string> = {
  */
 type AppWithStats = App & { cpu?: number; memory?: number };
 
+/** An app in the merged list. `node` is absent for one on this server. */
+type ListedApp = Omit<App, 'path'> & { node?: AppNode };
+
+/** Two servers can each have an app of the same name, or a group. */
+const keyOf = (app: ListedApp): string => `${app.node?.id ?? ''}/${app.name}`;
+
+/** The node filter's values beside a worker's id. */
+const ALL_NODES = 'all';
+const THIS_SERVER = 'local';
+
+function FilterPill({ active, onClick, children }: { active: boolean; onClick: () => void; children: ReactNode }) {
+  return (
+    <button
+      onClick={onClick}
+      aria-pressed={active}
+      className="rounded-full px-3 py-1.5 text-xs font-medium transition-colors"
+      style={
+        active
+          ? { background: 'var(--accent)', color: 'var(--accent-ink)' }
+          : { background: 'var(--bg-2)', color: 'var(--text-2)' }
+      }
+    >
+      {children}
+    </button>
+  );
+}
+
 function formatDate(dateString?: string) {
   if (!dateString) return 'Never';
   const date = new Date(dateString);
@@ -66,10 +94,13 @@ function formatDate(dateString?: string) {
 function AppListCard({
   app,
   isAdmin,
+  showNode,
   onChanged,
 }: {
-  app: App;
+  app: ListedApp;
   isAdmin: boolean;
+  /** Say which server it is on: only once there is more than one. */
+  showNode: boolean;
   onChanged: () => void;
 }) {
   const { toast } = useToast();
@@ -79,6 +110,12 @@ function AppListCard({
   const run = async (action: 'start' | 'stop' | 'restart') => {
     setBusy(action);
     try {
+      if (app.node) {
+        const res = await nodeAppRequest(app.node.id, `/apps/${app.name}/${action}`, { method: 'POST' });
+        toast(res.success ? 'success' : 'error', res.success ? `${app.name}: ${action} done` : res.error || `Failed to ${action} ${app.name}`);
+        onChanged();
+        return;
+      }
       const okAction = await appAction(app.name, action);
       toast(okAction ? 'success' : 'error', okAction ? `${app.name}: ${action} requested` : `Failed to ${action} ${app.name}`);
       if (okAction) onChanged();
@@ -113,9 +150,11 @@ function AppListCard({
   };
 
   const isRunning = app.status === 'running';
+  // The fallback link guesses this browser's own host, which is right only for an app on this server.
+  const hasLink = isRunning && (app.node ? !!app.url : !!app.port);
 
   return (
-    <Link to={`/apps/${app.name}`} className="block">
+    <Link to={app.node ? `/nodes/${app.node.id}/apps/${app.name}` : `/apps/${app.name}`} className="block">
       <Card className="transition-colors hover:!border-[var(--accent-2)]">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex min-w-0 items-center gap-3">
@@ -130,6 +169,12 @@ function AppListCard({
                   {app.name}
                 </h3>
                 <StatusBadge status={app.status} />
+                {showNode && (
+                  <Badge tone="neutral">
+                    <Server className="h-3 w-3" aria-hidden="true" />
+                    {app.node?.name ?? 'this server'}
+                  </Badge>
+                )}
               </div>
               <p className="truncate text-sm text-faint">
                 {app.type}
@@ -142,7 +187,7 @@ function AppListCard({
           <div
             className="flex flex-wrap items-center gap-x-5 gap-y-1 text-sm sm:justify-end text-muted"
           >
-            {app.port && app.status === 'running' && (
+            {hasLink && (
               <a
                 href={appLinkInfo(app).href}
                 target="_blank"
@@ -200,11 +245,16 @@ function AppListCard({
                     Start
                   </DropdownMenuItem>
                 )}
-                <DropdownMenuSeparator />
-                <DropdownMenuItem tone="danger" onSelect={remove}>
-                  <Trash2 className="h-4 w-4" aria-hidden="true" />
-                  Delete
-                </DropdownMenuItem>
+                {/* Deleting a worker's app is on its own page, which can pass on what the worker asks. */}
+                {!app.node && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem tone="danger" onSelect={remove}>
+                      <Trash2 className="h-4 w-4" aria-hidden="true" />
+                      Delete
+                    </DropdownMenuItem>
+                  </>
+                )}
               </DropdownMenuContent>
             </DropdownMenu>
           </div>
@@ -227,9 +277,21 @@ function AppListCard({
 }
 
 function AppsPage() {
-  const { apps, loading, error, refresh } = useApps();
+  const { apps: localApps, loading, error, refresh: refreshLocal } = useApps();
   const { role } = useAuth();
   const isAdmin = role === 'admin';
+  const { nodes, nodeApps, error: nodesError, refresh: refreshNodes } = useNodeApps(isAdmin);
+  const [nodeFilter, setNodeFilter] = useState<string>(ALL_NODES);
+  const allApps = useMemo<ListedApp[]>(() => [...localApps, ...nodeApps], [localApps, nodeApps]);
+  // A node that was removed takes its filter with it.
+  const shownNode = nodeFilter === THIS_SERVER || nodes.some(n => n.id === nodeFilter) ? nodeFilter : ALL_NODES;
+  const apps = useMemo(
+    () => (shownNode === ALL_NODES ? allApps : allApps.filter(app => (app.node?.id ?? THIS_SERVER) === shownNode)),
+    [allApps, shownNode]
+  );
+  const missingNodes = nodes.filter(
+    n => n.state !== 'healthy' && (shownNode === ALL_NODES || shownNode === n.id)
+  );
   const navigate = useNavigate();
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
@@ -241,7 +303,7 @@ function AppsPage() {
   const handleRefresh = async () => {
     setManualRefreshing(true);
     try {
-      await refresh();
+      await Promise.all([refreshLocal(), refreshNodes()]);
     } finally {
       setManualRefreshing(false);
     }
@@ -266,17 +328,18 @@ function AppsPage() {
   // root) are clustered under a labeled section; apps with no group render as
   // a plain flat list, same as before grouping existed.
   const { groupedSections, ungroupedApps } = useMemo(() => {
-    const sections: { group: string; apps: App[] }[] = [];
+    const sections: { key: string; group: string; apps: ListedApp[] }[] = [];
     const sectionIndexByGroup = new Map<string, number>();
-    const ungrouped: App[] = [];
+    const ungrouped: ListedApp[] = [];
 
     for (const app of filteredApps) {
       if (app.group) {
-        let idx = sectionIndexByGroup.get(app.group);
+        const key = `${app.node?.id ?? ''}/${app.group}`;
+        let idx = sectionIndexByGroup.get(key);
         if (idx === undefined) {
           idx = sections.length;
-          sectionIndexByGroup.set(app.group, idx);
-          sections.push({ group: app.group, apps: [] });
+          sectionIndexByGroup.set(key, idx);
+          sections.push({ key, group: app.group, apps: [] });
         }
         sections[idx].apps.push(app);
       } else {
@@ -303,7 +366,7 @@ function AppsPage() {
   const runningCount = useMemo(() => apps.filter(app => app.status === 'running').length, [apps]);
 
   const avgCpu = useMemo(() => {
-    const samples = (apps as AppWithStats[])
+    const samples = (apps as (ListedApp & AppWithStats)[])
       .filter(app => app.status === 'running' && typeof app.cpu === 'number')
       .map(app => app.cpu as number);
     if (samples.length === 0) return null;
@@ -338,6 +401,17 @@ function AppsPage() {
         </div>
       )}
 
+      {nodes.length > 0 && (
+        <div className="mb-4 flex flex-wrap items-center gap-1" role="group" aria-label="Filter by server">
+          <Server className="mr-1 h-4 w-4 text-faint" aria-hidden="true" />
+          {[{ id: ALL_NODES, name: 'All servers' }, { id: THIS_SERVER, name: 'This server' }, ...nodes].map(n => (
+            <FilterPill key={n.id} active={shownNode === n.id} onClick={() => setNodeFilter(n.id)}>
+              {n.name}
+            </FilterPill>
+          ))}
+        </div>
+      )}
+
       {/* Search and filter bar */}
       {apps.length > 0 && (
         <div className="mb-6 flex flex-col gap-3 sm:flex-row">
@@ -360,20 +434,11 @@ function AppsPage() {
             <Filter className="h-4 w-4 text-faint" />
             <div className="flex flex-wrap gap-1">
               {STATUS_OPTIONS.map(s => (
-                <button
-                  key={s}
-                  onClick={() => setStatusFilter(s)}
-                  className="rounded-full px-3 py-1.5 text-xs font-medium transition-colors"
-                  style={
-                    statusFilter === s
-                      ? { background: 'var(--accent)', color: 'var(--accent-ink)' }
-                      : { background: 'var(--bg-2)', color: 'var(--text-2)' }
-                  }
-                >
+                <FilterPill key={s} active={statusFilter === s} onClick={() => setStatusFilter(s)}>
                   {s === 'all'
                     ? `All (${statusCounts.all || 0})`
                     : `${s} (${statusCounts[s] || 0})`}
-                </button>
+                </FilterPill>
               ))}
             </div>
           </div>
@@ -395,6 +460,30 @@ function AppsPage() {
         </div>
       )}
 
+      {/* A worker that cannot be read takes only its own rows with it. */}
+      {(nodesError || missingNodes.length > 0) && (
+        <div className="mb-6 flex flex-col gap-3">
+          {nodesError && <p className="text-sm text-err">{nodesError}</p>}
+          {missingNodes.map(n => (
+            <Card key={n.id} role="status">
+              <div className="flex items-center gap-2">
+                <Server className="h-4 w-4 text-faint" aria-hidden="true" />
+                <h2 className="font-semibold text-fg">{n.name}</h2>
+                <Badge tone="err" dot>
+                  {n.state === 'unreachable' || n.state === 'no-tunnel' ? 'node unreachable' : 'node not usable'}
+                </Badge>
+              </div>
+              <p className="mt-1 text-sm text-muted">
+                Its apps are not shown, and may still be running. {n.message}{' '}
+                <Link to="/nodes" className="text-accent hover:underline">
+                  Nodes
+                </Link>
+              </p>
+            </Card>
+          ))}
+        </div>
+      )}
+
       {/* First load only. Without this the body was empty until the first
           response arrived — every block below is gated on either `!loading` or
           `apps.length > 0`, so there was nothing at all to render at t=0. */}
@@ -410,7 +499,7 @@ function AppsPage() {
           leaves `apps` empty without ever having loaded, and telling someone
           whose API is down to "deploy your first app" is a lie — that is
           exactly the population reporting this page. */}
-      {!loading && !error && apps.length === 0 && (
+      {!loading && !error && localApps.length === 0 && nodeApps.length === 0 && shownNode === ALL_NODES && (
         <Card className="mx-auto max-w-lg p-10 text-center">
           <div
             className="mx-auto mb-6 flex h-16 w-16 items-center justify-center rounded-2xl bg-accent-soft"
@@ -429,6 +518,10 @@ function AppsPage() {
             <ArrowRight className="h-4 w-4" />
           </Button>
         </Card>
+      )}
+
+      {shownNode !== ALL_NODES && apps.length === 0 && missingNodes.length === 0 && !loading && (
+        <EmptyState icon={Server} title="No apps on this server" />
       )}
 
       {/* No results from filter */}
@@ -456,7 +549,7 @@ function AppsPage() {
         <div className="flex flex-col gap-6">
           {/* Monorepo groups — sibling apps deployed from the same repo root */}
           {groupedSections.map(section => (
-            <div key={section.group}>
+            <div key={section.key}>
               <div className="mb-2 flex flex-wrap items-center gap-2">
                 <Layers className="h-4 w-4 text-faint" />
                 <h2 className="text-sm font-semibold text-fg">
@@ -472,7 +565,7 @@ function AppsPage() {
                 className="flex flex-col gap-3 border-l-2 pl-4 border-line"
               >
                 {section.apps.map(app => (
-                  <AppListCard key={app.name} app={app} isAdmin={isAdmin} onChanged={refresh} />
+                  <AppListCard key={keyOf(app)} app={app} isAdmin={isAdmin} showNode={nodes.length > 0} onChanged={app.node ? refreshNodes : refreshLocal} />
                 ))}
               </div>
             </div>
@@ -482,7 +575,7 @@ function AppsPage() {
           {ungroupedApps.length > 0 && (
             <div className="flex flex-col gap-3">
               {ungroupedApps.map(app => (
-                <AppListCard key={app.name} app={app} isAdmin={isAdmin} onChanged={refresh} />
+                <AppListCard key={keyOf(app)} app={app} isAdmin={isAdmin} showNode={nodes.length > 0} onChanged={app.node ? refreshNodes : refreshLocal} />
               ))}
             </div>
           )}

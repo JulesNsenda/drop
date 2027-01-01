@@ -160,6 +160,33 @@ describe('GET /api/v1/openapi.json (#297)', () => {
       // #301: kept buckets are the owner's data, so listing and destroying them is admin-only.
       ['GET', '/api/v1/admin/object-storage/retired', 'admin'],
       ['DELETE', '/api/v1/admin/object-storage/retired/{id}', 'admin'],
+      // Multi-node M1: the one admin route a worker's private door admits.
+      ['GET', '/api/v1/admin/node', 'admin'],
+      // Multi-node M2: each write decides where a worker's admin key is sent.
+      ['GET', '/api/v1/admin/nodes', 'admin'],
+      ['POST', '/api/v1/admin/nodes', 'admin'],
+      ['PUT', '/api/v1/admin/nodes/{id}', 'admin'],
+      ['DELETE', '/api/v1/admin/nodes/{id}', 'admin'],
+      ['GET', '/api/v1/admin/nodes/apps', 'admin'],
+      ['GET', '/api/v1/admin/nodes/{id}/apps/{name}', 'admin'],
+      ['GET', '/api/v1/admin/nodes/{id}/logs/{name}', 'admin'],
+      ['GET', '/api/v1/admin/nodes/{id}/logs/{name}/stream', 'admin'],
+      ['GET', '/api/v1/admin/nodes/{id}/logs/{name}/build', 'admin'],
+      ['GET', '/api/v1/admin/nodes/{id}/deploys', 'admin'],
+      ['GET', '/api/v1/admin/nodes/{id}/apps/{name}/rollback', 'admin'],
+      ['GET', '/api/v1/admin/nodes/{id}/secrets/{name}', 'admin'],
+      ['GET', '/api/v1/admin/nodes/{id}/git/tokens', 'admin'],
+      ['POST', '/api/v1/admin/nodes/{id}/apps/{name}/source', 'admin'],
+      ['POST', '/api/v1/admin/nodes/{id}/apps/{name}/start', 'admin'],
+      ['POST', '/api/v1/admin/nodes/{id}/apps/{name}/stop', 'admin'],
+      ['POST', '/api/v1/admin/nodes/{id}/apps/{name}/restart', 'admin'],
+      ['POST', '/api/v1/admin/nodes/{id}/apps/{name}/redeploy', 'admin'],
+      ['POST', '/api/v1/admin/nodes/{id}/apps/{name}/rollback', 'admin'],
+      ['POST', '/api/v1/admin/nodes/{id}/apps/{name}/promote', 'admin'],
+      ['DELETE', '/api/v1/admin/nodes/{id}/apps/{name}', 'admin'],
+      ['POST', '/api/v1/admin/nodes/{id}/git/deploy', 'admin'],
+      ['PUT', '/api/v1/admin/nodes/{id}/secrets/{name}', 'admin'],
+      ['DELETE', '/api/v1/admin/nodes/{id}/secrets/{name}/{key}', 'admin'],
     ])('%s %s has floor %s', (method, p, role) => {
       const operation = op(method, p);
       expect(operation['x-drop-min-role']).toBe(role);

@@ -127,7 +127,11 @@ export async function customDomainStatus(
     configs?.getConfig(appName)?.customDomainVerified?.domain.toLowerCase() === domain.toLowerCase();
   const dns = addresses.length > 0 ? await checkDomainDns(domain, addresses) : null;
 
-  if (!verified && opts.verify && dns?.pointsHere && configs) {
+  // While any app config is unreadable a domain may be that app's, and its file can no
+  // longer say so: none is newly verified (handleConfigureRoute holds `domains:` the same way).
+  const frozen = !verified && (configs?.getUnreadableFiles().length ?? 0) > 0;
+
+  if (!verified && !frozen && opts.verify && dns?.pointsHere && configs) {
     await configs.updateSystemConfig(appName, {
       customDomainVerified: { domain, verifiedAt: new Date().toISOString() },
     });
@@ -166,9 +170,13 @@ export async function customDomainStatus(
     routed: false,
     dns,
     certificate: null,
-    message: dns.resolves
-      ? `${domain} resolves, but not to this platform. Create one of the records listed, then verify again.`
-      : `${domain} does not resolve yet. Create one of the records listed, then verify again.`,
+    message:
+      frozen && dns.pointsHere
+        ? `${domain} points here, but no new domain is verified while an app's saved settings cannot be ` +
+          'loaded. Once an operator has repaired or removed that file, verify again.'
+        : dns.resolves
+          ? `${domain} resolves, but not to this platform. Create one of the records listed, then verify again.`
+          : `${domain} does not resolve yet. Create one of the records listed, then verify again.`,
   };
 }
 

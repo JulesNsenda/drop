@@ -85,7 +85,7 @@ describe('holdForPromotion', () => {
     updateConfig = jest.fn().mockResolvedValue(undefined);
     updateApp = jest.fn().mockResolvedValue(undefined);
     getConfig = jest.fn().mockReturnValue({ promotion: 'manual' });
-    (platform as any).appConfigService = { getConfig, updateConfig };
+    (platform as any).appConfigService = { getConfig, updateConfig, assertWritable: jest.fn() };
     (platform as any).stateManager = {
       snapshotTransientStatus: jest.fn(),
       getApp: jest.fn().mockReturnValue({ name: 'app', status: 'running', userId: 'u1' }),
@@ -160,7 +160,7 @@ describe('promoteApp', () => {
       promotion: 'manual',
       pendingPromotion: { builtAt: '2026-07-27T00:00:00.000Z', outputDirectory: '/built' },
     });
-    (platform as any).appConfigService = { getConfig, updateConfig };
+    (platform as any).appConfigService = { getConfig, updateConfig, assertWritable: jest.fn() };
     (platform as any).stateManager = {
       snapshotTransientStatus: jest.fn(),
       getApp: jest.fn().mockReturnValue({ name: 'app', status: 'running', userId: 'u1' }),
@@ -263,6 +263,7 @@ describe('the redeploy path holds BEFORE the old process is removed', () => {
     (platform as any).appConfigService = {
       getConfig: jest.fn().mockReturnValue({ promotion: 'manual' }),
       updateConfig: jest.fn().mockResolvedValue(undefined),
+      assertWritable: jest.fn(),
     };
     (platform as any).stateManager = {
       snapshotTransientStatus: jest.fn(),

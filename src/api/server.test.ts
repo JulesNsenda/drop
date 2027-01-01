@@ -8,6 +8,7 @@ import * as os from 'os';
 import * as net from 'net';
 import { ApiServer, createApiServer } from './server';
 import { isPathWithin } from '../utils/paths';
+import { freePort } from '../utils/__testutils__/free-port';
 
 interface ApiResponse<T = unknown> {
   success: boolean;
@@ -53,7 +54,7 @@ describe('ApiServer', () => {
     it('should create server with custom config', () => {
       server = new ApiServer({
         port: 3002,
-        hosts: ['127.0.0.1'],
+        listen: { role: 'standalone', hosts: ['127.0.0.1'] },
         corsOrigins: ['http://localhost:3000'],
         enableAuth: false,
       });
@@ -312,17 +313,6 @@ describe('ApiServer', () => {
 
   describe('listen addresses (#455)', () => {
     /** A port nothing is listening on right now, on the given address. */
-    async function freePort(host: string): Promise<number> {
-      const probe = net.createServer();
-      await new Promise<void>((resolve, reject) => {
-        probe.once('error', reject);
-        probe.listen(0, host, resolve);
-      });
-      const { port } = probe.address() as net.AddressInfo;
-      await new Promise<void>(resolve => probe.close(() => resolve()));
-      return port;
-    }
-
     /** Whether this host can bind IPv6 loopback (absent on some CI runners). */
     async function hasIpv6Loopback(): Promise<boolean> {
       try {
@@ -335,7 +325,7 @@ describe('ApiServer', () => {
 
     it('listens on exactly the configured address, not every interface', async () => {
       const port = await freePort('127.0.0.1');
-      server = new ApiServer({ port, hosts: ['127.0.0.1'], enableAuth: false });
+      server = new ApiServer({ port, listen: { role: 'standalone', hosts: ['127.0.0.1'] }, enableAuth: false });
       await server.start();
 
       expect(server.listenAddresses().map(a => [a.address, a.port])).toEqual([['127.0.0.1', port]]);
@@ -344,7 +334,7 @@ describe('ApiServer', () => {
     it('opens one listener per address on the same port', async () => {
       if (!(await hasIpv6Loopback())) return;
       const port = await freePort('127.0.0.1');
-      server = new ApiServer({ port, hosts: ['127.0.0.1', '::1'], enableAuth: false });
+      server = new ApiServer({ port, listen: { role: 'standalone', hosts: ['127.0.0.1', '::1'] }, enableAuth: false });
       await server.start();
 
       expect(server.listenAddresses().map(a => [a.address, a.port])).toEqual([
@@ -361,7 +351,7 @@ describe('ApiServer', () => {
       const squatter = net.createServer();
       await new Promise<void>(resolve => squatter.listen(port, '127.0.0.1', resolve));
       try {
-        server = new ApiServer({ port, hosts: ['::1', '127.0.0.1'], enableAuth: false });
+        server = new ApiServer({ port, listen: { role: 'standalone', hosts: ['::1', '127.0.0.1'] }, enableAuth: false });
         await expect(server.start()).rejects.toThrow(/could not listen on 127\.0\.0\.1/);
         expect(server.listenAddresses()).toEqual([]);
         // The ::1 listener opened first was closed: the port is free there again.
@@ -378,14 +368,14 @@ describe('ApiServer', () => {
     });
 
     it('refuses to start with no address rather than widening to every interface', async () => {
-      server = new ApiServer({ port: 0, hosts: [], enableAuth: false });
+      server = new ApiServer({ port: 0, listen: { role: 'standalone', hosts: [] }, enableAuth: false });
       await expect(server.start()).rejects.toThrow(/no address/);
       expect(server.listenAddresses()).toEqual([]);
     });
 
     it('stop closes every listener', async () => {
       const port = await freePort('127.0.0.1');
-      server = new ApiServer({ port, hosts: ['127.0.0.1'], enableAuth: false });
+      server = new ApiServer({ port, listen: { role: 'standalone', hosts: ['127.0.0.1'] }, enableAuth: false });
       await server.start();
       await server.stop();
 

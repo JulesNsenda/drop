@@ -23,6 +23,9 @@ import {
   GitTokenInfo,
   gitTokenOwnerLabel,
   App,
+  NodeApp,
+  nodeApiPrefix,
+  useNodeApps,
   useHealth,
 } from '../hooks/useApi';
 import { appLinkInfo } from '../api/client';
@@ -46,6 +49,12 @@ const deployTabs: TabDef[] = [
 /** Compact select/text-input styling that matches the `Input` primitive's `.dui-input` look for controls the primitive doesn't cover (native `<select>`, inline icon buttons). */
 const inlineFieldClass =
   'w-full rounded-lg px-3 py-2 text-sm outline-none transition-colors dui-input';
+
+/** The app name a repository suggests. The API needs one for a worker; a local deploy derives its own. */
+function repoNameOf(repoUrl: string): string {
+  const last = repoUrl.trim().replace(/\/+$/, '').split('/').pop() ?? '';
+  return last.replace(/\.git$/, '').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^[-_]+/, '').slice(0, 64);
+}
 
 function DeployPage() {
   const [tab, setTab] = useState<Tab>('github');
@@ -92,9 +101,34 @@ function DeployPage() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
 
+  // Which server to deploy to: '' is this one, otherwise a worker's id.
+  const { nodes } = useNodeApps(role === 'admin');
+  const [nodeId, setNodeId] = useState('');
+  const onWorker = nodeId !== '';
+  const apiPrefix = onWorker ? nodeApiPrefix(nodeId) : '';
+  const appPage = (name: string): string => (onWorker ? `/nodes/${nodeId}/apps/${name}` : `/apps/${name}`);
+
+  // Each server has its own tokens: a choice made for one means nothing on another.
   useEffect(() => {
-    getGitTokens().then(setTokens);
-  }, []);
+    let current = true;
+    setSelectedToken('');
+    setTokens([]);
+    setShowTokenForm(false);
+    getGitTokens(apiPrefix).then(list => {
+      if (current) setTokens(list);
+    });
+    return () => {
+      current = false;
+    };
+  }, [apiPrefix]);
+
+  /** Where the app answers. Without a URL, this browser's own host is a fair guess for a local app only. */
+  const liveMessage = (app: App): string => {
+    const label = onWorker && !app.url ? '' : appLinkInfo(app).label;
+    return `${app.name} is live${label ? ` at ${label}` : ''}`;
+  };
+  // A worker is asked through this server, which limits requests per minute.
+  const pollMs = onWorker ? 2_000 : 500;
 
   const resetState = () => {
     setStatus('idle');
@@ -118,13 +152,16 @@ function DeployPage() {
     setMessage('');
     setDeployStep('Cloning repository...');
 
-    const result = await gitDeploy({
-      repoUrl: repoUrl.trim(),
-      branch: branch.trim() || 'main',
-      name: gitAppName.trim() || undefined,
-      autoRedeploy,
-      tokenId: selectedToken || undefined,
-    });
+    const result = await gitDeploy(
+      {
+        repoUrl: repoUrl.trim(),
+        branch: branch.trim() || 'main',
+        name: gitAppName.trim() || (onWorker ? repoNameOf(repoUrl) : undefined),
+        autoRedeploy: autoRedeploy && !onWorker,
+        tokenId: selectedToken || undefined,
+      },
+      apiPrefix
+    );
 
     if (result.success && result.data) {
       const appName = result.data.appName;
@@ -136,7 +173,7 @@ function DeployPage() {
       const poll = setInterval(async () => {
         attempts++;
         try {
-          const res = await fetch(`/api/v1/apps/${appName}`, { headers: getAuthHeaders() });
+          const res = await fetch(`/api/v1${apiPrefix}/apps/${appName}`, { headers: getAuthHeaders() });
           const json = await res.json();
           if (json.success && json.data) {
             const appStatus = json.data.status;
@@ -145,8 +182,7 @@ function DeployPage() {
             else if (appStatus === 'running') {
               clearInterval(poll);
               setStatus('success');
-              const { label } = appLinkInfo(json.data);
-              setMessage(`${appName} is live${label ? ` at ${label}` : ''}`);
+              setMessage(liveMessage(json.data));
               toast('success', `${appName} deployed!`);
             } else if (appStatus === 'errored') {
               clearInterval(poll);
@@ -156,12 +192,12 @@ function DeployPage() {
           }
         } catch {}
         if (attempts > 60) {
-          // 30 second timeout
+          // 60 polls
           clearInterval(poll);
           setStatus('success');
           setMessage(`${appName} is being deployed. Check the app detail for status.`);
         }
-      }, 500);
+      }, pollMs);
     } else {
       setStatus('error');
       setMessage(result.error || 'Deploy failed');
@@ -301,7 +337,7 @@ function DeployPage() {
     const poll = setInterval(async () => {
       attempts++;
       try {
-        const res = await fetch(`/api/v1/apps/${appName}`, { headers: getAuthHeaders() });
+        const res = await fetch(`/api/v1${apiPrefix}/apps/${appName}`, { headers: getAuthHeaders() });
         const json = await res.json();
         if (json.success && json.data) {
           const appStatus = json.data.status;
@@ -310,8 +346,7 @@ function DeployPage() {
           else if (appStatus === 'running') {
             clearInterval(poll);
             setStatus('success');
-            const { label } = appLinkInfo(json.data);
-            setMessage(`${appName} is live${label ? ` at ${label}` : ''}`);
+            setMessage(liveMessage(json.data));
             toast('success', `${appName} deployed!`);
           } else if (appStatus === 'errored') {
             clearInterval(poll);
@@ -321,12 +356,12 @@ function DeployPage() {
         }
       } catch {}
       if (attempts > 60) {
-        // 30 second timeout
+        // 60 polls
         clearInterval(poll);
         setStatus('success');
         setMessage(`${appName} is being deployed. Check the app detail for status.`);
       }
-    }, 500);
+    }, pollMs);
   };
 
   const uploadFiles = async (files: FileList) => {
@@ -374,15 +409,15 @@ function DeployPage() {
       // that would sever a git-deployed app's link, and requires
       // confirmation before an upload that would otherwise silently prune
       // an existing app's files to match the new archive.
-      const existingRes = await fetch(`/api/v1/apps/${name}`, { headers: getAuthHeaders() });
+      const existingRes = await fetch(`/api/v1${apiPrefix}/apps/${name}`, { headers: getAuthHeaders() });
       if (existingRes.status === 200) {
         const existingJson = await existingRes.json();
-        const existingApp = existingJson?.data as App | undefined;
+        const existingApp = existingJson?.data as (App & Pick<NodeApp, 'gitBacked'>) | undefined;
         // `groupGitBacked` covers a monorepo child, which carries no
         // `gitSource` of its own (the hidden group container holds it) —
         // without this, uploading over a child pays the full tar+gzip
         // before the server's 409 tells us the same thing.
-        if (existingApp?.gitSource || existingApp?.groupGitBacked) {
+        if (existingApp?.gitSource || existingApp?.groupGitBacked || existingApp?.gitBacked) {
           setStatus('error');
           setMessage(
             `"${name}" is deployed from git; uploading would sever the git link. Redeploy from the GitHub tab instead, or delete the app first to switch to uploads.`
@@ -413,7 +448,7 @@ function DeployPage() {
       setUploadSkipped(archive.skipped);
 
       setDeployStep('Uploading...');
-      const res = await fetch(`/api/v1/apps/${name}/source`, {
+      const res = await fetch(`/api/v1${apiPrefix}/apps/${name}/source`, {
         method: 'POST',
         headers: { ...getAuthHeaders(), 'Content-Type': 'application/gzip' },
         body: archive.blob,
@@ -461,7 +496,7 @@ function DeployPage() {
             </p>
             <div className="flex flex-col justify-center gap-3 sm:flex-row">
               {deployedApp && (
-                <Button variant="primary" onClick={() => navigate(`/apps/${deployedApp}`)}>
+                <Button variant="primary" onClick={() => navigate(appPage(deployedApp))}>
                   View application
                   <ArrowRight className="h-4 w-4" />
                 </Button>
@@ -533,6 +568,36 @@ function DeployPage() {
         </p>
       </div>
 
+      {nodes.length > 0 && (
+        <Card className="mb-6 max-w-2xl">
+          <Field label="Deploy to">
+            {({ id }) => (
+              <select
+                id={id}
+                value={nodeId}
+                onChange={e => setNodeId(e.target.value)}
+                className={inlineFieldClass}
+                disabled={status === 'deploying'}
+              >
+                <option value="">This server</option>
+                {nodes.map(n => (
+                  <option key={n.id} value={n.id} disabled={n.state !== 'healthy'}>
+                    {n.name}
+                    {n.state === 'healthy' ? '' : ' (not reachable)'}
+                  </option>
+                ))}
+              </select>
+            )}
+          </Field>
+          {onWorker && tab === 'github' && (
+            <p className="mt-2 text-sm text-muted">
+              The tokens listed are the ones stored on that server; add one in its own dashboard. A push does not
+              redeploy an app there: use Redeploy on its page.
+            </p>
+          )}
+        </Card>
+      )}
+
       <div className="max-w-2xl">
         <Tabs tabs={deployTabs} active={tab} onChange={id => setTab(id as Tab)} label="Deployment source" />
       </div>
@@ -589,15 +654,17 @@ function DeployPage() {
                     </option>
                   ))}
                 </select>
-                <button
-                  type="button"
-                  onClick={() => setShowTokenForm(!showTokenForm)}
-                  title="Manage tokens"
-                  aria-label="Manage tokens"
-                  className="dui-btn-secondary flex-shrink-0 rounded-lg border px-3 py-2 transition-colors"
-                >
-                  <Key className="h-4 w-4" />
-                </button>
+                {!onWorker && (
+                  <button
+                    type="button"
+                    onClick={() => setShowTokenForm(!showTokenForm)}
+                    title="Manage tokens"
+                    aria-label="Manage tokens"
+                    className="dui-btn-secondary flex-shrink-0 rounded-lg border px-3 py-2 transition-colors"
+                  >
+                    <Key className="h-4 w-4" />
+                  </button>
+                )}
               </div>
               )}
             </Field>
@@ -669,37 +736,41 @@ function DeployPage() {
               </div>
             )}
 
-            {/* Options */}
-            <div className="flex items-center gap-3">
-              <input
-                type="checkbox"
-                id="autoRedeploy"
-                checked={autoRedeploy}
-                onChange={e => setAutoRedeploy(e.target.checked)}
-                className="h-4 w-4 rounded"
-                style={{ accentColor: 'var(--accent)' }}
-                disabled={status === 'deploying'}
-              />
-              <label htmlFor="autoRedeploy" className="text-sm text-muted">
-                Auto-redeploy when code is pushed (via GitHub webhook)
-              </label>
-            </div>
-            <p className="-mt-2 text-xs text-faint">
-              {/* The Git webhooks settings tab is admin-only — don't deep-link
-                  non-admins to a tab they can't open (SettingsPage would
-                  silently fall back to the Account tab). */}
-              {role === 'admin' ? (
-                <>
-                  Requires a webhook secret — configure one in{' '}
-                  <Link to="/settings?tab=git-webhooks" className="underline">
-                    Settings &rarr; Git webhooks
-                  </Link>
-                  .
-                </>
-              ) : (
-                <>Requires a webhook secret — ask an admin to configure one in Settings.</>
-              )}
-            </p>
+            {/* A push never reaches a worker. */}
+            {!onWorker && (
+              <>
+                <div className="flex items-center gap-3">
+                  <input
+                    type="checkbox"
+                    id="autoRedeploy"
+                    checked={autoRedeploy}
+                    onChange={e => setAutoRedeploy(e.target.checked)}
+                    className="h-4 w-4 rounded"
+                    style={{ accentColor: 'var(--accent)' }}
+                    disabled={status === 'deploying'}
+                  />
+                  <label htmlFor="autoRedeploy" className="text-sm text-muted">
+                    Auto-redeploy when code is pushed (via GitHub webhook)
+                  </label>
+                </div>
+                <p className="-mt-2 text-xs text-faint">
+                  {/* The Git webhooks settings tab is admin-only — don't deep-link
+                      non-admins to a tab they can't open (SettingsPage would
+                      silently fall back to the Account tab). */}
+                  {role === 'admin' ? (
+                    <>
+                      Requires a webhook secret — configure one in{' '}
+                      <Link to="/settings?tab=git-webhooks" className="underline">
+                        Settings &rarr; Git webhooks
+                      </Link>
+                      .
+                    </>
+                  ) : (
+                    <>Requires a webhook secret — ask an admin to configure one in Settings.</>
+                  )}
+                </p>
+              </>
+            )}
 
             {/* Deploy button */}
             <Button

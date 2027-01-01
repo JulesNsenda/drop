@@ -39,7 +39,7 @@ Full documentation lives at **[dropkit.sh/docs](https://dropkit.sh/docs)**, and 
 | Connecting Claude, Cursor and other agents | [docs → Integrations](https://dropkit.sh/docs#claude-web) |
 | Every CLI command and REST endpoint | [reference](https://dropkit.sh/docs/api) |
 
-Also in this repo: [HTTPS setup](docs/HTTPS-SETUP.md), [git redeploy and custom domains](docs/GIT-REDEPLOY-AND-CUSTOM-DOMAINS.md), [agent deploys](docs/AGENT-DEPLOY.md).
+Also in this repo: [HTTPS setup](docs/HTTPS-SETUP.md), [git redeploy and custom domains](docs/GIT-REDEPLOY-AND-CUSTOM-DOMAINS.md), [agent deploys](docs/AGENT-DEPLOY.md), [multi-node: setting up a worker server](docs/MULTI-NODE.md).
 
 Agents can deploy to DROP unaided with the [deploy-to-drop skill](skills/deploy-to-drop/SKILL.md) (Claude Code, Cursor and any SKILL.md-compatible agent).
 

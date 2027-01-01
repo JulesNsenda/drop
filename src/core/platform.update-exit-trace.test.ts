@@ -142,6 +142,7 @@ describe('handleAppUpdate exit trace', () => {
       finishBuild: jest.fn().mockResolvedValue(undefined),
     };
     p().appConfigService = {
+      assertWritable: jest.fn(),
       updateConfig: jest.fn().mockResolvedValue(undefined),
       getConfig: jest.fn().mockReturnValue(undefined),
     };

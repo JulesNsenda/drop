@@ -15,6 +15,7 @@ jest.mock('../api', () => ({
     initialize: jest.fn().mockResolvedValue(undefined),
     start: jest.fn().mockResolvedValue(undefined),
     stop: jest.fn().mockResolvedValue(undefined),
+    reevaluate: jest.fn().mockResolvedValue(undefined),
   })),
   ApiServer: jest.fn(),
 }));
@@ -57,7 +58,7 @@ describe('DropPlatform API bind addresses (#455)', () => {
     jest.spyOn(internals, 'revokeSuspendedKeys').mockResolvedValue(undefined);
     await internals.startApiServer();
     expect(createApiServer).toHaveBeenCalledTimes(1);
-    return (createApiServer as jest.Mock).mock.calls[0][0].hosts;
+    return (createApiServer as jest.Mock).mock.calls[0][0].listen.hosts;
   }
 
   it('passes the DROP_API_HOST list through to the API server', async () => {

@@ -71,11 +71,13 @@ export interface App {
 
 /**
  * Why an app cannot be started. `record` is a suspension (`at` for everyone,
- * `by` and `reason` for admins only); the other two kinds, shown to admins only,
- * mean the platform's suspension store cannot answer and every app is refused.
+ * `by` and `reason` for admins only); `config-unreadable` means the app's saved
+ * settings could not be loaded; the last two, shown to admins only, mean the
+ * platform's suspension store cannot answer and every app is refused.
  */
 export type AppSuspensionDto =
   | { kind: 'record'; at?: string; by?: string; reason?: string }
+  | { kind: 'config-unreadable' }
   | { kind: 'store-unreadable' }
   | { kind: 'not-loaded' };
 
@@ -135,9 +137,11 @@ const GONE_STATUSES = new Set([404, 410]);
  * hooks. Each used to hand-roll this and each carried the same two defects:
  * `loading` was re-raised on every poll, and responses were applied in
  * whatever order they happened to arrive.
+ *
+ * A null path asks for nothing and is never loading.
  */
 function usePolledJson<T>(
-  path: string,
+  path: string | null,
   intervalMs: number,
   failureMessage: string
 ): PolledResource<T> {
@@ -151,7 +155,7 @@ function usePolledJson<T>(
 
   const fetchNow = useCallback(async () => {
     const tracker = trackerRef.current;
-    if (!tracker) return;
+    if (!tracker || path === null) return;
     const ticket = tracker.begin();
 
     const json = await apiJsonWithStatus<T>(path);
@@ -195,7 +199,8 @@ function usePolledJson<T>(
     trackerRef.current = createPollTracker();
     setData(null);
     setError(null);
-    setLoading(true);
+    setLoading(path !== null);
+    if (path === null) return;
 
     fetchNow();
     const interval = setInterval(fetchNow, intervalMs);
@@ -207,7 +212,7 @@ function usePolledJson<T>(
       // would be silent.
       trackerRef.current = null;
     };
-  }, [fetchNow, intervalMs]);
+  }, [path, fetchNow, intervalMs]);
 
   return { data, loading, error, refresh: fetchNow };
 }
@@ -232,6 +237,61 @@ export function useApps() {
   // (DROP-237). The fallback is returned by identity, so the stable-array
   // rationale above still holds.
   return { apps: asArrayOr(data, NO_APPS), ...rest };
+}
+
+/** The worker an app runs on; absent for an app on this server. */
+export interface AppNode {
+  id: string;
+  name: string;
+}
+
+/** An app on a worker: the fields the worker's own dashboard shows, less the ones only this server knows. */
+export type NodeApp = Omit<App, 'path'> & { node: AppNode; gitBacked?: boolean };
+
+/** `state` is `healthy` when the node's apps are in the list; else `message` says why they are not. */
+export interface NodeListing extends AppNode {
+  state: string;
+  message?: string;
+}
+
+const NO_NODE_APPS: NodeApp[] = [];
+const NO_NODES: NodeListing[] = [];
+
+/** The workers' apps, polled apart from this server's own so that a slow worker holds up nothing else. Admins only. */
+export function useNodeApps(enabled: boolean) {
+  const { data, error, refresh } = usePolledJson<{ nodes: NodeListing[]; apps: NodeApp[] }>(
+    enabled ? '/admin/nodes/apps' : null,
+    5000,
+    "Failed to fetch the workers' apps"
+  );
+  return {
+    nodes: asArrayOr(data?.nodes, NO_NODES),
+    nodeApps: asArrayOr(data?.apps, NO_NODE_APPS),
+    error,
+    refresh,
+  };
+}
+
+/** Where the API serves a worker's apps, logs and deploys: the local paths, under this prefix. */
+export const nodeApiPrefix = (nodeId: string): string => `/admin/nodes/${encodeURIComponent(nodeId)}`;
+
+/** Change an app on a worker. The error is the worker's own reason. */
+export async function nodeAppRequest(
+  nodeId: string,
+  path: string,
+  init: RequestInit
+): Promise<{ success: boolean; error?: string }> {
+  const json = await apiJson(`${nodeApiPrefix(nodeId)}${path}`, init);
+  return { success: json.success, error: json.error?.message };
+}
+
+export function useNodeApp(nodeId: string, name: string) {
+  const { data, ...rest } = usePolledJson<NodeApp>(
+    `${nodeApiPrefix(nodeId)}/apps/${encodeURIComponent(name)}`,
+    3000,
+    'Failed to fetch app'
+  );
+  return { app: data, ...rest };
 }
 
 export function useApp(name: string) {
@@ -271,9 +331,9 @@ export interface DeployEpisodeDto {
 /** Same stable-identity rationale as NO_APPS above. */
 const NO_EPISODES: DeployEpisodeDto[] = [];
 
-export function useDeployTimeline(appName: string) {
+export function useDeployTimeline(appName: string, apiPrefix = '') {
   const { data, ...rest } = usePolledJson<DeployEpisodeDto[]>(
-    `/deploys?app=${encodeURIComponent(appName)}`,
+    `${apiPrefix}/deploys?app=${encodeURIComponent(appName)}`,
     5000,
     'Failed to fetch deploy timeline'
   );
@@ -384,14 +444,17 @@ export function gitTokenOwnerLabel(t: GitTokenInfo): string {
   return t.ownerUserId ? `owner ${t.ownerName ?? 'unknown user'}` : 'legacy';
 }
 
-export async function gitDeploy(request: {
-  repoUrl: string;
-  branch?: string;
-  name?: string;
-  autoRedeploy?: boolean;
-  tokenId?: string;
-}): Promise<{ success: boolean; data?: GitDeployResult; error?: string }> {
-  const json = await apiJson<GitDeployResult>('/git/deploy', {
+export async function gitDeploy(
+  request: {
+    repoUrl: string;
+    branch?: string;
+    name?: string;
+    autoRedeploy?: boolean;
+    tokenId?: string;
+  },
+  apiPrefix = ''
+): Promise<{ success: boolean; data?: GitDeployResult; error?: string }> {
+  const json = await apiJson<GitDeployResult>(`${apiPrefix}/git/deploy`, {
     method: 'POST',
     ...jsonBody(request),
   });
@@ -420,8 +483,9 @@ export async function gitRedeploy(
   return { success: json.success, error: json.error?.message };
 }
 
-export async function getGitTokens(): Promise<GitTokenInfo[]> {
-  const json = await apiJson<GitTokenInfo[]>('/git/tokens');
+/** `apiPrefix` is set for the tokens stored on a worker; see `nodeApiPrefix`. */
+export async function getGitTokens(apiPrefix = ''): Promise<GitTokenInfo[]> {
+  const json = await apiJson<GitTokenInfo[]>(`${apiPrefix}/git/tokens`);
   return asArray<GitTokenInfo>(json.data);
 }
 

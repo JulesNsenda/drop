@@ -4,6 +4,8 @@ import { SkeletonText } from './ui/Skeleton';
 
 interface DeployTimelineProps {
   appName: string;
+  /** Set for an app on a worker; see `nodeApiPrefix`. */
+  apiPrefix?: string;
 }
 
 const STAGE_LABELS: Record<DeployStageName, string> = {
@@ -119,8 +121,8 @@ function LatestEpisode({ episode }: { episode: DeployEpisodeDto }) {
   );
 }
 
-function DeployTimeline({ appName }: DeployTimelineProps) {
-  const { episodes, loading, error } = useDeployTimeline(appName);
+function DeployTimeline({ appName, apiPrefix }: DeployTimelineProps) {
+  const { episodes, loading, error } = useDeployTimeline(appName, apiPrefix);
 
   return (
     <div className="dui-card rounded-xl mb-6">

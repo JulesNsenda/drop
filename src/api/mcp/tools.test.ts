@@ -797,6 +797,27 @@ describe('MCP tool handlers', () => {
         );
       });
 
+      it('a config that could not be loaded is named as such to the owner; the file only to an admin', async () => {
+        const configDir = path.join(tempDir, 'unloadable');
+        await fs.mkdir(configDir, { recursive: true });
+        await fs.writeFile(path.join(configDir, 'alice-app.yaml.unreadable-1'), 'env: [unclosed');
+        resetAppConfigService();
+        await getAppConfigService({ configDir, webappsDir: tempDir }).initialize();
+
+        expect(firstText(await handleAppStatus(alice, { name: 'alice-app' }))).toContain('suspended: config-unreadable');
+
+        setPlatformOps(
+          makeOps({ restartApp: jest.fn().mockRejectedValue(new AppSuspendedError('alice-app', 'config-unreadable')) })
+        );
+        const asOwner = firstText(await handleRestartApp(alice, { name: 'alice-app' }));
+        expect(asOwner).toContain('saved settings could not be loaded');
+        expect(asOwner).not.toContain('yaml');
+        const asAdmin = firstText(await handleRestartApp(admin, { name: 'alice-app' }));
+        expect(asAdmin).toContain("'alice-app.yaml.unreadable-*'");
+        expect(asAdmin).toContain('Do not retry');
+        expect(asAdmin).not.toContain('suspension store');
+      });
+
       it("the suspension store's own state is for an admin; anyone else sees a plain record", async () => {
         const storeFile = path.join(tempDir, 'unreadable-suspensions.json');
         await fs.writeFile(storeFile, '{ broken');
