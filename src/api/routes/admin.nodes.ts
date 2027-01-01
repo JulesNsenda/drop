@@ -5,25 +5,30 @@
  * Every write needs a person's session: it decides where a worker's admin key is
  * sent, which a leaked API key must not be able to change. No route returns a key.
  *
- * The reads of a worker's apps (M3) repeat the local paths under `/:id`, so the
- * dashboard shows a remote app with the components it has for a local one. A
+ * The reads and writes of a worker's apps (M3, M4) repeat the local paths under `/:id`, so the
+ * dashboard shows a remote app with the components it has for a local one. The
+ * worker is the judge of every write: its refusals are passed on in its words. A
  * refusal by the worker never goes out as a 401: that would sign this server's
  * own user out.
  */
 
 import { Readable } from 'stream';
 import { Hono, type Context } from 'hono';
-import { logActivityFor } from '../../managers/activity';
+import type { ContentfulStatusCode } from 'hono/utils/http-status';
+import { logActivityFor, type ActivityEntry } from '../../managers/activity';
 import {
   getNodeRegistryOrNull,
   NodeKeyUnavailableError,
   NodeRequestError,
+  NodeRefusedError,
   NodeUnavailableError,
   nodeAppOf,
   NodeStoreUnreadableError,
   type NodeInput,
+  type NodeWrite,
   type NodeRegistry,
 } from '../../managers/node';
+import { getStateManager } from '../../managers/app/state-manager';
 import { interactiveSessionOnly } from '../access';
 import type { AuthContext } from '../middleware/auth';
 import { isValidAppName } from '../middleware/validate';
@@ -42,6 +47,9 @@ async function withRegistry(c: Context, run: (registry: NodeRegistry) => Promise
       if (err.kind === 'not-found') return c.json(error(ErrorCodes.NOT_FOUND, err.message), 404);
       if (err.kind === 'conflict') return c.json(error(ErrorCodes.CONFLICT, err.message), 409);
       return c.json(error(ErrorCodes.VALIDATION_ERROR, err.message), 400);
+    }
+    if (err instanceof NodeRefusedError) {
+      return c.json(error(err.code, err.message), err.statusCode as ContentfulStatusCode);
     }
     if (
       err instanceof NodeUnavailableError ||
@@ -104,7 +112,7 @@ nodes.delete('/:id', c =>
   })
 );
 
-// ============ A worker's apps, read-only (M3) ============
+// ============ Reading a worker's apps (M3) ============
 
 const MAX_LOG_LINES = 5_000;
 const MAX_DEPLOYS = 200;
@@ -116,7 +124,7 @@ function countOf(value: string | undefined, fallback: number, max: number): numb
 }
 
 /** Run with the node id and a valid app name, the only parts of a worker path that come from the caller. */
-function readApp(
+function withApp(
   c: Context,
   app: string | undefined,
   run: (registry: NodeRegistry, id: string, app: string) => Promise<Response>
@@ -132,7 +140,7 @@ const unusable = (): NodeUnavailableError => new NodeUnavailableError('bad-respo
 nodes.get('/apps', c => withRegistry(c, async registry => c.json(success(await registry.apps()))));
 
 nodes.get('/:id/apps/:name', c =>
-  readApp(c, c.req.param('name'), async (registry, id, name) => {
+  withApp(c, c.req.param('name'), async (registry, id, name) => {
     const node = { id, name: await registry.nodeName(id) };
     const app = nodeAppOf(await registry.read(id, `/api/v1/apps/${name}`), node);
     if (!app) throw unusable();
@@ -141,7 +149,7 @@ nodes.get('/:id/apps/:name', c =>
 );
 
 nodes.get('/:id/logs/:name', c =>
-  readApp(c, c.req.param('name'), async (registry, id, name) => {
+  withApp(c, c.req.param('name'), async (registry, id, name) => {
     const lines = countOf(c.req.query('lines'), 100, MAX_LOG_LINES);
     const data = (await registry.read(id, `/api/v1/logs/${name}?lines=${lines}`)) as { logs?: unknown } | undefined;
     if (!Array.isArray(data?.logs)) throw unusable();
@@ -151,7 +159,7 @@ nodes.get('/:id/logs/:name', c =>
 );
 
 nodes.get('/:id/logs/:name/build', c =>
-  readApp(c, c.req.param('name'), async (registry, id, name) => {
+  withApp(c, c.req.param('name'), async (registry, id, name) => {
     const data = (await registry.read(id, `/api/v1/logs/${name}/build`)) as { log?: unknown } | undefined;
     if (typeof data?.log !== 'string') throw unusable();
     return c.json(success({ name, log: data.log }));
@@ -159,7 +167,7 @@ nodes.get('/:id/logs/:name/build', c =>
 );
 
 nodes.get('/:id/logs/:name/stream', c =>
-  readApp(c, c.req.param('name'), async (registry, id, name) => {
+  withApp(c, c.req.param('name'), async (registry, id, name) => {
     const body = await registry.stream(id, `/api/v1/logs/${name}/stream`, c.req.raw.signal);
     return new Response(Readable.toWeb(body) as ReadableStream, {
       // Ours, whatever the worker sent: its bytes must never be read as a page of this server.
@@ -169,11 +177,141 @@ nodes.get('/:id/logs/:name/stream', c =>
 );
 
 nodes.get('/:id/deploys', c =>
-  readApp(c, c.req.query('app'), async (registry, id, app) => {
+  withApp(c, c.req.query('app'), async (registry, id, app) => {
     const limit = countOf(c.req.query('limit'), MAX_DEPLOYS, MAX_DEPLOYS);
     const data = await registry.read(id, `/api/v1/deploys?app=${app}&limit=${limit}`);
     if (!Array.isArray(data)) throw unusable();
     return c.json(success(data));
+  })
+);
+
+nodes.get('/:id/apps/:name/rollback', c =>
+  withApp(c, c.req.param('name'), async (registry, id, name) => {
+    const data = (await registry.read(id, `/api/v1/apps/${name}/rollback`)) as Record<string, unknown> | undefined;
+    if (typeof data?.available !== 'boolean') throw unusable();
+    const takenAt = typeof data.snapshotTakenAt === 'string' ? data.snapshotTakenAt : undefined;
+    return c.json(success({ app: name, available: data.available, snapshotTakenAt: takenAt }));
+  })
+);
+
+nodes.get('/:id/secrets/:name', c =>
+  withApp(c, c.req.param('name'), async (registry, id, name) => {
+    const data = (await registry.read(id, `/api/v1/secrets/${name}`)) as { keys?: unknown } | undefined;
+    if (!Array.isArray(data?.keys)) throw unusable();
+    return c.json(success({ appName: name, keys: data.keys.filter((key): key is string => typeof key === 'string') }));
+  })
+);
+
+/** The git tokens stored on the worker, to choose one for a deploy. Storing one takes a person's session there. */
+nodes.get('/:id/git/tokens', c =>
+  withRegistry(c, async registry => {
+    const data = await registry.read(c.req.param('id'), '/api/v1/git/tokens');
+    if (!Array.isArray(data)) throw unusable();
+    const tokens = data.filter(t => typeof t?.id === 'string' && typeof t.name === 'string');
+    return c.json(success(tokens.map(({ id, name }: { id: string; name: string }) => ({ id, name }))));
+  })
+);
+
+// ============ Changing a worker's apps (M4) ============
+
+/** What a deploy or redeploy reports to follow it by. The worker's own `follow` path means nothing on this server. */
+function followOf(data: unknown): { acceptedAt?: string; deployId?: string } {
+  const { acceptedAt, deployId } = (data ?? {}) as Record<string, unknown>;
+  return {
+    ...(typeof acceptedAt === 'string' ? { acceptedAt } : {}),
+    ...(typeof deployId === 'string' ? { deployId } : {}),
+  };
+}
+
+/** Send one change to the worker, and record who made it. The app is named in the detail only: `appName` is a local app's. */
+async function change(
+  c: Context,
+  registry: NodeRegistry,
+  id: string,
+  app: string,
+  action: ActivityEntry['action'],
+  request: NodeWrite
+): Promise<unknown> {
+  const auth = (c.get as Function)('auth') as AuthContext | undefined;
+  if (auth?.kind === 'agent') {
+    throw new NodeRefusedError(403, ErrorCodes.UNAUTHORIZED, 'Agent credentials cannot change apps on another server.');
+  }
+  const node = await registry.nodeName(id);
+  const data = await registry.write(id, request);
+  await logActivityFor(auth, { action, detail: `${app} on node ${node}` });
+  return data;
+}
+
+const isLocalApp = (name: string): boolean => getStateManager().hasApp(name);
+
+for (const action of ['start', 'stop', 'restart', 'redeploy', 'rollback', 'promote'] as const) {
+  nodes.post(`/:id/apps/:name/${action}`, c =>
+    withApp(c, c.req.param('name'), async (registry, id, name) => {
+      const data = await change(c, registry, id, name, action, { method: 'POST', path: `/api/v1/apps/${name}/${action}` });
+      return c.json(success({ app: name, action, ...followOf(data) }), action === 'redeploy' ? 202 : 200);
+    })
+  );
+}
+
+nodes.delete('/:id/apps/:name', c =>
+  withApp(c, c.req.param('name'), async (registry, id, name) => {
+    const keep = c.req.query('keepData') === 'true' ? '?keepData=true' : '';
+    await change(c, registry, id, name, 'delete', { method: 'DELETE', path: `/api/v1/apps/${name}${keep}` });
+    return c.json(success({ removed: name }));
+  })
+);
+
+nodes.post('/:id/apps/:name/source', c =>
+  withApp(c, c.req.param('name'), async (registry, id, name) => {
+    const archive = c.req.raw.body;
+    if (!archive) throw new NodeRequestError('invalid', 'Request body (gzipped tarball) is required');
+    const data = await registry.place(id, name, isLocalApp, () =>
+      change(c, registry, id, name, 'upload-deploy', {
+        method: 'POST',
+        path: `/api/v1/apps/${name}/source`,
+        body: { type: 'application/gzip', content: Readable.fromWeb(archive as Parameters<typeof Readable.fromWeb>[0]) },
+      })
+    );
+    return c.json(success({ app: name, ...followOf(data) }), 202);
+  })
+);
+
+nodes.post('/:id/git/deploy', async c => {
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown> | null;
+  const { name, repoUrl, branch, tokenId } = body ?? {};
+  // Required here, unlike for a local deploy: it has to be known to be free before the worker clones.
+  return withApp(c, typeof name === 'string' ? name : undefined, async (registry, id, app) => {
+    const data = await registry.place(id, app, isLocalApp, () =>
+      change(c, registry, id, app, 'git-deploy', {
+        method: 'POST',
+        path: '/api/v1/git/deploy',
+        // No push webhook reaches a worker: its door refuses GitHub.
+        body: { type: 'application/json', content: JSON.stringify({ name: app, repoUrl, branch, tokenId, autoRedeploy: false }) },
+      })
+    );
+    const deployed = (data as { appName?: unknown } | undefined)?.appName;
+    return c.json(success({ appName: typeof deployed === 'string' ? deployed : app }), 201);
+  });
+});
+
+nodes.put('/:id/secrets/:name', async c => {
+  const body = (await c.req.json().catch(() => null)) as { key?: unknown; value?: unknown } | null;
+  return withApp(c, c.req.param('name'), async (registry, id, name) => {
+    await change(c, registry, id, name, 'node-app-env', {
+      method: 'PUT',
+      path: `/api/v1/secrets/${name}`,
+      body: { type: 'application/json', content: JSON.stringify({ key: body?.key, value: body?.value }) },
+    });
+    return c.json(success({ appName: name, key: body?.key }));
+  });
+});
+
+nodes.delete('/:id/secrets/:name/:key', c =>
+  withApp(c, c.req.param('name'), async (registry, id, name) => {
+    const key = c.req.param('key') ?? '';
+    if (!/^[A-Z][A-Z0-9_]{0,127}$/.test(key)) throw new NodeRequestError('invalid', 'Invalid variable name');
+    await change(c, registry, id, name, 'node-app-env', { method: 'DELETE', path: `/api/v1/secrets/${name}/${key}` });
+    return c.json(success({ appName: name, key }));
   })
 );
 

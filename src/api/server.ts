@@ -74,7 +74,8 @@ import appAccessRoutes from './routes/app-access';
 import { handleMcpRequest, methodNotAllowed } from './mcp/transport';
 
 /** Matches POST /api/v1/apps/:name/source — the upload-deploy endpoint (PRD-039). */
-const UPLOAD_SOURCE_PATH_RE = /^\/api\/v1\/apps\/[A-Za-z0-9_-]+\/source$/;
+/** The same for an app on a worker, which the body is streamed on to. */
+const UPLOAD_SOURCE_PATH_RE = /^\/api\/v1\/(?:admin\/nodes\/[A-Za-z0-9-]+\/)?apps\/[A-Za-z0-9_-]+\/source$/;
 /** Matches the access gate's verify hop, which is exempt from the general limiter. */
 const ACCESS_VERIFY_PATH_RE = /^\/api\/v1\/app-access\/[A-Za-z0-9_-]+\/verify$/;
 /** Matches /api/v1/mcp — the hosted MCP endpoint (PRD-040). */
@@ -425,6 +426,7 @@ export class ApiServer {
     // registered unconditionally like the auth-login limiter above — an
     // auth-disabled (single-operator) box still gets flood protection.
     v1.use('/apps/*/source', uploadRateLimitMiddleware());
+    v1.use('/admin/nodes/:id/apps/:name/source', uploadRateLimitMiddleware());
 
     // An explicit redeploy waits for a builder slot and runs a full install
     // and build, so it gets its own bucket too, registered unconditionally. One
@@ -1009,7 +1011,7 @@ export class ApiServer {
   /**
    * Open one listener. A `full` one serves the whole app. A `worker-loopback`
    * one does too, but only to a local caller. A `private` one answers
-   * only `PRIVATE_SURFACE_PATHS` (the rest never reaches the app), whatever else
+   * only the private surface (the rest never reaches the app), whatever else
    * is configured; `onConnection` sees each accepted socket before a byte is read
    * from it.
    */

@@ -2,6 +2,7 @@ export {
   NodeRegistry,
   NodeRequestError,
   NodeUnavailableError,
+  NodeRefusedError,
   configureNodeRegistry,
   getNodeRegistryOrNull,
   resetNodeRegistry,
@@ -9,5 +10,5 @@ export {
   LOCAL_NODE_NAME,
 } from './node-registry';
 export { nodeAppOf } from './node-app';
-export type { NodeInput, NodeRegistryOptions } from './node-registry';
+export type { NodeInput, NodeWrite, NodeRegistryOptions } from './node-registry';
 export { NodeStoreUnreadableError, NodeKeyUnavailableError } from './node-store';

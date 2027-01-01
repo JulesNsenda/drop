@@ -47,6 +47,7 @@ export function nodeAppOf(raw: unknown, node: NodeApp['node']): NodeApp | null {
       ? missingSecrets.filter((s): s is string => typeof s === 'string')
       : undefined,
     group: text(app.group),
+    gitBacked: (typeof app.gitSource === 'object' && app.gitSource !== null) || app.groupGitBacked === true,
     ownerName: text(app.ownerName),
     memory: number(app.memory),
     cpu: number(app.cpu),

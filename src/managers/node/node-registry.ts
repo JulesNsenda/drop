@@ -11,12 +11,12 @@ import * as crypto from 'crypto';
 import * as os from 'os';
 import type { IncomingMessage } from 'http';
 import type { ManagedNode, ManagedNodeState, ManagedNodeStatus, NodeAppsList } from '../../api/managed-nodes-wire.types';
-import { APP_READS_SURFACE_VERSION } from '../../api/private-surface';
+import { APP_READS_SURFACE_VERSION, APP_WRITES_SURFACE_VERSION } from '../../api/private-surface';
 import { NODE_API_COMPAT } from '../../core/node-description';
 import type { InterfaceMap } from '../../core/node-interface';
 import { canonicalHost, isLinkLocalAddress, isLoopbackHost, isV4MappedV6, isWildcardHost } from '../../utils/ip-address';
 import { nodeAppOf } from './node-app';
-import { askNode, streamNode, tunnelProblem } from './node-client';
+import { askNode, streamNode, tunnelProblem, type AskOptions } from './node-client';
 import { NodeKeyStore, NodeRecordStore, NodeStoreUnreadableError, nodeStoreDir, type NodeRecord } from './node-store';
 
 /** The name this server itself goes by once nodes are listed together. */
@@ -33,6 +33,8 @@ const APPS_TTL_MS = 3_000;
 /** An app list waits for the worker's container stats; logs can be long. */
 const READ_TIMEOUT_MS = 10_000;
 const MAX_READ_BYTES = 16 * 1024 * 1024;
+/** A start waits for the app to come up, and a git deploy for the clone. */
+const WRITE_TIMEOUT_MS = 10 * 60_000;
 
 /** A request the registry refuses; the message is safe to show. */
 export class NodeRequestError extends Error {
@@ -54,6 +56,24 @@ export class NodeUnavailableError extends Error {
     super(message);
     this.name = 'NodeUnavailableError';
   }
+}
+
+/** The worker understood the request and said no. Its own words, which are safe to show. */
+export class NodeRefusedError extends Error {
+  constructor(
+    readonly statusCode: number,
+    readonly code: string,
+    message: string
+  ) {
+    super(message);
+    this.name = 'NodeRefusedError';
+  }
+}
+
+export interface NodeWrite {
+  method: 'POST' | 'PUT' | 'DELETE';
+  path: string;
+  body?: AskOptions['body'];
 }
 
 export interface NodeInput {
@@ -120,6 +140,10 @@ export class NodeRegistry {
   private queue: Promise<unknown> = Promise.resolve();
   private readonly checks = new Map<string, { at: number; status: Promise<ManagedNodeStatus> }>();
   private readonly appLists = new Map<string, { at: number; answer: Promise<unknown> }>();
+  /** The names each node last listed. Only a cache, kept while a node is away; the node itself decides what runs on it. */
+  private readonly placements = new Map<string, Set<string>>();
+  /** New apps being created right now: name to node id. */
+  private readonly reserved = new Map<string, string>();
 
   constructor(dropSvcDir: string, options: NodeRegistryOptions = {}) {
     this.records = new NodeRecordStore(dropSvcDir);
@@ -200,6 +224,7 @@ export class NodeRegistry {
       if (!record) throw new NodeRequestError('not-found', 'Node not found');
       await this.keys.delete(id);
       await this.records.write(nodes.filter(n => n.id !== id));
+      this.placements.delete(id);
       this.checks.delete(id);
       this.appLists.delete(id);
       return record;
@@ -214,6 +239,7 @@ export class NodeRegistry {
         try {
           const data = await this.appsOf(id);
           const apps = data.map(raw => nodeAppOf(raw, { id, name })).filter(app => app !== null);
+          this.placements.set(id, new Set(apps.map(app => app.name)));
           return { node: { id, name, state: 'healthy' as ManagedNodeState }, apps };
         } catch (err) {
           if (err instanceof NodeUnavailableError) {
@@ -245,6 +271,73 @@ export class NodeRegistry {
     return data;
   }
 
+  /**
+   * Change something on the worker. Throws `NodeRefusedError` with the worker's
+   * own reason when it says no. When no answer comes back after the request was
+   * sent, nobody here can know whether it took effect, and the message says so.
+   */
+  async write(id: string, { method, path, body }: NodeWrite): Promise<unknown> {
+    const { record, apiKey } = await this.reachable(id, APP_WRITES_SURFACE_VERSION);
+    try {
+      const answer = await this.ask(record.address, record.port, apiKey, {
+        method,
+        path,
+        body,
+        timeoutMs: WRITE_TIMEOUT_MS,
+      });
+      if (answer.kind === 'failed') {
+        this.checks.delete(id);
+        throw new NodeUnavailableError(
+          'unreachable',
+          `The connection to ${record.name} was lost (${answer.reason}), so it is not known whether this took effect. ` +
+            'Look at the app before you try again.'
+        );
+      }
+      if (answer.statusCode >= 200 && answer.statusCode < 300) {
+        return (answer.body as { data?: unknown } | undefined)?.data;
+      }
+      const refusal = (answer.body as { error?: { code?: unknown; message?: unknown } } | undefined)?.error;
+      if (
+        answer.statusCode >= 400 &&
+        answer.statusCode !== 401 &&
+        refusal?.code !== 'MUST_CHANGE_PASSWORD' &&
+        typeof refusal?.message === 'string'
+      ) {
+        const code = typeof refusal.code === 'string' && /^[A-Z_]{1,64}$/.test(refusal.code) ? refusal.code : 'INTERNAL_ERROR';
+        throw new NodeRefusedError(answer.statusCode, code, `${record.name}: ${refusal.message.slice(0, 2_000)}`);
+      }
+      this.assertServed(record, answer.statusCode);
+      return undefined;
+    } finally {
+      // Whatever happened, the list from before it is no longer the truth.
+      this.appLists.delete(id);
+    }
+  }
+
+  /**
+   * Deploy an app by name. A name that is new on the node is held until `run`
+   * ends, and is refused when this server or another node has it: one name, one
+   * place. A node that is away counts with the apps it last listed.
+   */
+  async place<T>(id: string, app: string, isLocal: (app: string) => boolean, run: () => Promise<T>): Promise<T> {
+    const taken = (where: string): NodeRequestError =>
+      new NodeRequestError('conflict', `An app named '${app}' already exists on ${where}. Choose another name.`);
+    const { nodes } = await this.apps();
+    if (this.placements.get(id)?.has(app)) return run();
+    if (isLocal(app)) throw taken('this server');
+    const other = nodes.find(node => node.id !== id && this.placements.get(node.id)?.has(app));
+    if (other) throw taken(other.name);
+    if (this.reserved.has(app)) {
+      throw new NodeRequestError('conflict', `An app named '${app}' is being created already.`);
+    }
+    this.reserved.set(app, id);
+    try {
+      return await run();
+    } finally {
+      this.reserved.delete(app);
+    }
+  }
+
   /** The name of a node; refuses an id there is none for. */
   async nodeName(id: string): Promise<string> {
     const record = (await this.locked(() => this.records.read())).find(n => n.id === id);
@@ -257,7 +350,7 @@ export class NodeRegistry {
    * `data`. `path` is built by the caller from validated parts.
    */
   async read(id: string, path: string): Promise<unknown> {
-    const { record, apiKey } = await this.readable(id);
+    const { record, apiKey } = await this.reachable(id, APP_READS_SURFACE_VERSION);
     const answer = await this.ask(record.address, record.port, apiKey, {
       path,
       timeoutMs: READ_TIMEOUT_MS,
@@ -270,7 +363,7 @@ export class NodeRegistry {
 
   /** The same for a stream. The caller owns the body, and ends it through `signal`. */
   async stream(id: string, path: string, signal: AbortSignal): Promise<IncomingMessage> {
-    const { record, apiKey } = await this.readable(id);
+    const { record, apiKey } = await this.reachable(id, APP_READS_SURFACE_VERSION);
     const answer = await this.openStream(record.address, record.port, apiKey, { path, signal });
     if (answer.kind === 'failed') throw this.lost(record, answer.reason);
     try {
@@ -282,15 +375,16 @@ export class NodeRegistry {
     return answer.body;
   }
 
-  /** The node and its key, once it is known to be the registered worker and to offer these reads. */
-  private async readable(id: string): Promise<{ record: NodeRecord; apiKey: string }> {
+  /** The node and its key, once it is known to be the registered worker and to offer that much. */
+  private async reachable(id: string, surfaceVersion: number): Promise<{ record: NodeRecord; apiKey: string }> {
     const name = await this.nodeName(id);
     const status = await this.statusOf(id);
     if (status.state !== 'healthy') {
       throw new NodeUnavailableError(status.state, status.message ?? `${name} cannot be used right now.`);
     }
-    if ((status.surfaceVersion ?? 0) < APP_READS_SURFACE_VERSION) {
-      throw new NodeUnavailableError('incompatible', `DROP on ${name} is too old to show its apps here. Upgrade it.`);
+    if ((status.surfaceVersion ?? 0) < surfaceVersion) {
+      const what = surfaceVersion === APP_READS_SURFACE_VERSION ? 'show its apps here' : 'be changed from here';
+      throw new NodeUnavailableError('incompatible', `DROP on ${name} is too old to ${what}. Upgrade it.`);
     }
     // The tunnel may have gone down since that check.
     const target = await this.targetOf(id);

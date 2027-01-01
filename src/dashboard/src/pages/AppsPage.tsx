@@ -18,7 +18,7 @@ import {
   Trash2,
   User,
 } from 'lucide-react';
-import { useApps, useNodeApps, appAction, deleteApp, appBucketRisk } from '../hooks/useApi';
+import { useApps, useNodeApps, nodeAppRequest, appAction, deleteApp, appBucketRisk } from '../hooks/useApi';
 import { describeDeleteBucketWarning } from '../components/attach-state';
 import type { App, AppNode } from '../hooks/useApi';
 import { useAuth } from '../hooks/useAuth';
@@ -110,6 +110,12 @@ function AppListCard({
   const run = async (action: 'start' | 'stop' | 'restart') => {
     setBusy(action);
     try {
+      if (app.node) {
+        const res = await nodeAppRequest(app.node.id, `/apps/${app.name}/${action}`, { method: 'POST' });
+        toast(res.success ? 'success' : 'error', res.success ? `${app.name}: ${action} done` : res.error || `Failed to ${action} ${app.name}`);
+        onChanged();
+        return;
+      }
       const okAction = await appAction(app.name, action);
       toast(okAction ? 'success' : 'error', okAction ? `${app.name}: ${action} requested` : `Failed to ${action} ${app.name}`);
       if (okAction) onChanged();
@@ -206,8 +212,6 @@ function AppListCard({
 
             {/* Row actions. The whole card is a <Link>, so every handler here
                 stops propagation — otherwise opening the menu navigates. */}
-            {/* A worker's apps are read-only from here. */}
-            {!app.node && (
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <button
@@ -241,14 +245,18 @@ function AppListCard({
                     Start
                   </DropdownMenuItem>
                 )}
-                <DropdownMenuSeparator />
-                <DropdownMenuItem tone="danger" onSelect={remove}>
-                  <Trash2 className="h-4 w-4" aria-hidden="true" />
-                  Delete
-                </DropdownMenuItem>
+                {/* Deleting a worker's app is on its own page, which can pass on what the worker asks. */}
+                {!app.node && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem tone="danger" onSelect={remove}>
+                      <Trash2 className="h-4 w-4" aria-hidden="true" />
+                      Delete
+                    </DropdownMenuItem>
+                  </>
+                )}
               </DropdownMenuContent>
             </DropdownMenu>
-            )}
           </div>
         </div>
 
@@ -557,7 +565,7 @@ function AppsPage() {
                 className="flex flex-col gap-3 border-l-2 pl-4 border-line"
               >
                 {section.apps.map(app => (
-                  <AppListCard key={keyOf(app)} app={app} isAdmin={isAdmin} showNode={nodes.length > 0} onChanged={refreshLocal} />
+                  <AppListCard key={keyOf(app)} app={app} isAdmin={isAdmin} showNode={nodes.length > 0} onChanged={app.node ? refreshNodes : refreshLocal} />
                 ))}
               </div>
             </div>
@@ -567,7 +575,7 @@ function AppsPage() {
           {ungroupedApps.length > 0 && (
             <div className="flex flex-col gap-3">
               {ungroupedApps.map(app => (
-                <AppListCard key={keyOf(app)} app={app} isAdmin={isAdmin} showNode={nodes.length > 0} onChanged={refreshLocal} />
+                <AppListCard key={keyOf(app)} app={app} isAdmin={isAdmin} showNode={nodes.length > 0} onChanged={app.node ? refreshNodes : refreshLocal} />
               ))}
             </div>
           )}

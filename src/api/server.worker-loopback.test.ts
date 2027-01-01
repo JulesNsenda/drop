@@ -20,7 +20,7 @@ import * as path from 'path';
 import { serve } from '@hono/node-server';
 import { createTestApiServer, teardownTestApiServer, type TestApiServer } from './__testutils__/api-server';
 import { gateVerdict } from './__testutils__/gate-verdict';
-import { FORWARDED_SURFACE_PATHS, PRIVATE_SURFACE_PATHS } from './private-surface';
+import { FORWARDED_SURFACE_PATHS, PRIVATE_SURFACE_PATHS, PRIVATE_SURFACE_WRITES } from './private-surface';
 import type { ApiListenConfig } from './server';
 import { WorkerNode } from '../core/worker-node';
 import type { AppRuntime } from '../managers/runtime';
@@ -106,13 +106,15 @@ describe('the worker loopback door', () => {
     return `http://${host.includes(':') ? `[${host}]` : host}:${port}${requestPath}`;
   }
 
+  const named = (path: string): string => path.replace(':name', 'demo').replace(':key', 'API_KEY');
+
   /** Every route and middleware the app registers, once each, by its path with `:name` filled in. */
   function registeredRoutes(): RouteRequest[] {
     const seen = new Map<string, RouteRequest>();
     for (const route of t!.hono.routes) {
       const method = route.method === 'ALL' ? 'GET' : route.method;
       // With a real name in it: the private door admits no other.
-      const path = route.path.replace(':name', 'demo');
+      const path = named(route.path);
       seen.set(`${method} ${path}`, { method, path });
     }
     return [...seen.values()];
@@ -230,14 +232,15 @@ describe('the worker loopback door', () => {
     );
 
     itNet(
-      'a mesh peer at the private door gets the listed reads, and no others',
+      'a mesh peer at the private door gets what is listed, and no others',
       async () => {
         const port = await start(workerListen([STAND_IN!]));
         expect(t!.server.getPrivateListenerStatus()!.state).toBe('open');
 
         const passed = await admitted(STAND_IN!, port, {});
 
-        expect(passed).toEqual(PRIVATE_SURFACE_PATHS.map(p => `GET ${p.replace(':name', 'demo')}`).sort());
+        const listed = [...PRIVATE_SURFACE_PATHS.map(path => ({ method: 'GET', path })), ...PRIVATE_SURFACE_WRITES];
+        expect(passed).toEqual(listed.map(({ method, path }) => `${method} ${named(path)}`).sort());
       },
       SWEEP_TIMEOUT_MS
     );

@@ -1,6 +1,6 @@
 /**
- * Talking to a worker (multi-node M2, M3): `GET` requests to its private door,
- * with the worker's admin API key.
+ * Talking to a worker (multi-node M2 to M4): requests to its private door, with
+ * the worker's admin API key.
  *
  * The request is plain HTTP; WireGuard encrypts it and proves who the peer is.
  * So the key may only leave through a tunnel, which `tunnelProblem` decides from
@@ -10,6 +10,7 @@
 
 import * as http from 'http';
 import type * as os from 'os';
+import { pipeline, type Readable } from 'stream';
 import { interfaceEntries, type InterfaceMap } from '../../core/node-interface';
 import { canonicalHost, isLinkLocalAddress, parseCidr, subnetSetHas, subnetSetOf } from '../../utils/ip-address';
 
@@ -57,11 +58,15 @@ export interface AskOptions {
   path?: string;
   timeoutMs?: number;
   maxBytes?: number;
+  /** `GET` when left out. */
+  method?: string;
+  /** A stream is passed on as it arrives and never held here. */
+  body?: { type: string; content: string | Readable };
 }
 
 /** Ask the node, for its status by default. Follows no redirect and never throws; a failure names an error code, never the key. */
 export function askNode(address: string, port: number, apiKey: string, options: AskOptions = {}): Promise<NodeAnswer> {
-  const { path = NODE_STATUS_PATH, timeoutMs = TIMEOUT_MS, maxBytes = MAX_BODY_BYTES } = options;
+  const { path = NODE_STATUS_PATH, timeoutMs = TIMEOUT_MS, maxBytes = MAX_BODY_BYTES, method = 'GET', body: sent } = options;
   return new Promise(resolve => {
     let settled = false;
     const finish = (answer: NodeAnswer): void => {
@@ -82,9 +87,13 @@ export function askNode(address: string, port: number, apiKey: string, options: 
           host: address,
           port,
           path,
-          method: 'GET',
+          method,
           agent: false,
-          headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            Accept: 'application/json',
+            ...(sent ? { 'Content-Type': sent.type } : {}),
+          },
         },
         response => {
           const chunks: Buffer[] = [];
@@ -108,7 +117,14 @@ export function askNode(address: string, port: number, apiKey: string, options: 
         }
       );
       request.on('error', err => finish({ kind: 'failed', reason: codeOf(err) }));
-      request.end();
+      if (!sent || typeof sent.content === 'string') {
+        request.end(sent?.content);
+      } else {
+        // The worker may answer before it has read everything (a refusal), which ends this pipe early: no failure.
+        pipeline(sent.content, request, err => {
+          if (err) setImmediate(() => finish({ kind: 'failed', reason: codeOf(err) }));
+        });
+      }
     } catch (err) {
       finish({ kind: 'failed', reason: codeOf(err) });
     }

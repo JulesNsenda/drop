@@ -371,7 +371,7 @@ describe('ApiServer private listener', () => {
     });
 
     itNet.each([
-      ['GET', '/api/v1/secrets/demo'],
+      ['GET', '/api/v1/db/demo'],
       ['GET', '/api/v1/apps/demo/source'],
       ['GET', '/api/v1/admin/nodes'],
       ['GET', '/api/v1/admin/settings'],
@@ -382,7 +382,7 @@ describe('ApiServer private listener', () => {
       ['GET', '/api/v1/health/live'],
       ['POST', '/api/v1/health'],
       ['POST', '/api/v1/auth/login'],
-      ['DELETE', '/api/v1/apps/x'],
+      ['PUT', '/api/v1/apps/x'],
     ])('answers %s %s with a plain 404 though the app has it', async (method, path) => {
       const port = await openServer();
       const response = await fetch(urlOf(privateHost, port, path), { method });
@@ -421,14 +421,14 @@ describe('ApiServer private listener', () => {
         'GET /api/v1/%2e%2e/v1/health HTTP/1.1',
         'GET /api/v1/%2E%2E/v1/health HTTP/1.1',
         'GET /api/v1/health%23x HTTP/1.1',
-        'GET /api/v1/health/../secrets/x HTTP/1.1',
-        'GET /api/v1/apps/x/../../secrets/x HTTP/1.1',
-        'GET /api/v1/apps/%2e%2e/secrets HTTP/1.1',
+        'GET /api/v1/health/../db/x HTTP/1.1',
+        'GET /api/v1/apps/x/../../db/x HTTP/1.1',
+        'GET /api/v1/apps/%2e%2e/db HTTP/1.1',
         'GET /api/v1/apps/x%2Fsource HTTP/1.1',
-        'GET /api/v1/logs/%2e%2e%2Fsecrets%2Fx HTTP/1.1',
+        'GET /api/v1/logs/%2e%2e%2Fdb%2Fx HTTP/1.1',
         'GET /api/v1/admin/x/%2e%2e/settings HTTP/1.1',
         'GET http://h/api/v1/apps/../health HTTP/1.1',
-        'GET http://h/api/v1/secrets/x HTTP/1.1',
+        'GET http://h/api/v1/db/x HTTP/1.1',
         'GET //api/v1/health HTTP/1.1',
       ];
 
@@ -522,10 +522,10 @@ describe('ApiServer private listener', () => {
 
       peers = LOOPBACK_PEERS;
       await server!.reevaluate();
-      const response = await fetch(urlOf(privateHost, port, '/api/v1/secrets/x'));
+      const response = await fetch(urlOf(privateHost, port, '/api/v1/db/x'));
       expect(response.status).toBe(404);
       expect(server!.getRefusalCounts()).toEqual({ private: { requests: 1, connections: 2 }, loopback: { requests: 0, connections: 0 } });
-      expect(logs.filter(([level, m]) => level === 'warn' && /refused GET "\/api\/v1\/secrets\/x"/.test(m))).toHaveLength(1);
+      expect(logs.filter(([level, m]) => level === 'warn' && /refused GET "\/api\/v1\/db\/x"/.test(m))).toHaveLength(1);
     });
 
     itNet('judges a connection by its remote address', async () => {

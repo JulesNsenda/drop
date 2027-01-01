@@ -27,8 +27,27 @@ describe('private surface', () => {
     for (const path of PRIVATE_SURFACE_PATHS) expect(privateSurfaceAllows(method, asked(path))).toBe(true);
   });
 
-  it.each(['POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'get'])('refuses %s even on an allowed path', method => {
+  it.each(['PATCH', 'OPTIONS', 'TRACE', 'get', 'post'])('refuses %s even on a listed path', method => {
     for (const path of PRIVATE_SURFACE_PATHS) expect(privateSurfaceAllows(method, asked(path))).toBe(false);
+  });
+
+  it.each([
+    ['POST', '/api/v1/apps'],
+    ['PUT', '/api/v1/apps/demo'],
+    ['GET', '/api/v1/apps/demo/source'],
+    ['POST', '/api/v1/apps/demo/migrate-runtime'],
+    ['PUT', '/api/v1/apps/demo/capabilities'],
+    ['PUT', '/api/v1/apps/demo/access'],
+    ['DELETE', '/api/v1/secrets/demo'],
+    ['DELETE', '/api/v1/secrets/demo/../x'],
+    ['DELETE', '/api/v1/secrets/demo/a%2Fb'],
+    ['POST', '/api/v1/git/tokens'],
+    ['POST', '/api/v1/git/webhook'],
+    ['PUT', '/api/v1/admin/node'],
+    ['POST', '/api/v1/auth/login'],
+    ['POST', '/api/v1/health'],
+  ])('refuses %s %s: near a listed write, and not one', (method, path) => {
+    expect(privateSurfaceAllows(method, path)).toBe(false);
   });
 
   it.each([
@@ -42,7 +61,7 @@ describe('private surface', () => {
     '/api/v1/logs/demo/builds',
     '/api/v1/logs/demo/stream/x',
     '/api/v1/deploys/stream',
-    '/api/v1/secrets/demo',
+    '/api/v1/db/demo',
     '/api/v1/health/',
     '/api/v1/health/live',
     '/api/v1/health/../apps',

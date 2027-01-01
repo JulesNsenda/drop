@@ -246,7 +246,7 @@ export interface AppNode {
 }
 
 /** An app on a worker: the fields the worker's own dashboard shows, less the ones only this server knows. */
-export type NodeApp = Omit<App, 'path'> & { node: AppNode };
+export type NodeApp = Omit<App, 'path'> & { node: AppNode; gitBacked?: boolean };
 
 /** `state` is `healthy` when the node's apps are in the list; else `message` says why they are not. */
 export interface NodeListing extends AppNode {
@@ -274,6 +274,16 @@ export function useNodeApps(enabled: boolean) {
 
 /** Where the API serves a worker's apps, logs and deploys: the local paths, under this prefix. */
 export const nodeApiPrefix = (nodeId: string): string => `/admin/nodes/${encodeURIComponent(nodeId)}`;
+
+/** Change an app on a worker. The error is the worker's own reason. */
+export async function nodeAppRequest(
+  nodeId: string,
+  path: string,
+  init: RequestInit
+): Promise<{ success: boolean; error?: string }> {
+  const json = await apiJson(`${nodeApiPrefix(nodeId)}${path}`, init);
+  return { success: json.success, error: json.error?.message };
+}
 
 export function useNodeApp(nodeId: string, name: string) {
   const { data, ...rest } = usePolledJson<NodeApp>(
@@ -434,14 +444,17 @@ export function gitTokenOwnerLabel(t: GitTokenInfo): string {
   return t.ownerUserId ? `owner ${t.ownerName ?? 'unknown user'}` : 'legacy';
 }
 
-export async function gitDeploy(request: {
-  repoUrl: string;
-  branch?: string;
-  name?: string;
-  autoRedeploy?: boolean;
-  tokenId?: string;
-}): Promise<{ success: boolean; data?: GitDeployResult; error?: string }> {
-  const json = await apiJson<GitDeployResult>('/git/deploy', {
+export async function gitDeploy(
+  request: {
+    repoUrl: string;
+    branch?: string;
+    name?: string;
+    autoRedeploy?: boolean;
+    tokenId?: string;
+  },
+  apiPrefix = ''
+): Promise<{ success: boolean; data?: GitDeployResult; error?: string }> {
+  const json = await apiJson<GitDeployResult>(`${apiPrefix}/git/deploy`, {
     method: 'POST',
     ...jsonBody(request),
   });
@@ -470,8 +483,9 @@ export async function gitRedeploy(
   return { success: json.success, error: json.error?.message };
 }
 
-export async function getGitTokens(): Promise<GitTokenInfo[]> {
-  const json = await apiJson<GitTokenInfo[]>('/git/tokens');
+/** `apiPrefix` is set for the tokens stored on a worker; see `nodeApiPrefix`. */
+export async function getGitTokens(apiPrefix = ''): Promise<GitTokenInfo[]> {
+  const json = await apiJson<GitTokenInfo[]>(`${apiPrefix}/git/tokens`);
   return asArray<GitTokenInfo>(json.data);
 }
 

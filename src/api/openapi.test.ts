@@ -173,6 +173,20 @@ describe('GET /api/v1/openapi.json (#297)', () => {
       ['GET', '/api/v1/admin/nodes/{id}/logs/{name}/stream', 'admin'],
       ['GET', '/api/v1/admin/nodes/{id}/logs/{name}/build', 'admin'],
       ['GET', '/api/v1/admin/nodes/{id}/deploys', 'admin'],
+      ['GET', '/api/v1/admin/nodes/{id}/apps/{name}/rollback', 'admin'],
+      ['GET', '/api/v1/admin/nodes/{id}/secrets/{name}', 'admin'],
+      ['GET', '/api/v1/admin/nodes/{id}/git/tokens', 'admin'],
+      ['POST', '/api/v1/admin/nodes/{id}/apps/{name}/source', 'admin'],
+      ['POST', '/api/v1/admin/nodes/{id}/apps/{name}/start', 'admin'],
+      ['POST', '/api/v1/admin/nodes/{id}/apps/{name}/stop', 'admin'],
+      ['POST', '/api/v1/admin/nodes/{id}/apps/{name}/restart', 'admin'],
+      ['POST', '/api/v1/admin/nodes/{id}/apps/{name}/redeploy', 'admin'],
+      ['POST', '/api/v1/admin/nodes/{id}/apps/{name}/rollback', 'admin'],
+      ['POST', '/api/v1/admin/nodes/{id}/apps/{name}/promote', 'admin'],
+      ['DELETE', '/api/v1/admin/nodes/{id}/apps/{name}', 'admin'],
+      ['POST', '/api/v1/admin/nodes/{id}/git/deploy', 'admin'],
+      ['PUT', '/api/v1/admin/nodes/{id}/secrets/{name}', 'admin'],
+      ['DELETE', '/api/v1/admin/nodes/{id}/secrets/{name}/{key}', 'admin'],
     ])('%s %s has floor %s', (method, p, role) => {
       const operation = op(method, p);
       expect(operation['x-drop-min-role']).toBe(role);

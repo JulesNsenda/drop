@@ -71,6 +71,8 @@ export interface NodeApp {
   error?: string;
   missingSecrets?: string[];
   group?: string;
+  /** Deployed from git, itself or through its monorepo: an upload over it is refused. */
+  gitBacked: boolean;
   ownerName?: string;
   memory?: number;
   cpu?: number;

@@ -9,7 +9,8 @@
  * doors, each with its own list of paths:
  * - the private (WireGuard) listeners: every request is from a mesh peer and
  *   gets `PRIVATE_SURFACE_PATHS` (`createPrivateFetch`): the node's health and
- *   self-description, and what a control plane shows of its apps. All read-only;
+ *   self-description, what a control plane shows of its apps
+ *   (`PRIVATE_SURFACE_PATHS`), and what it does to them (`PRIVATE_SURFACE_WRITES`);
  * - a worker's loopback listeners: a request that is not plainly local, such as
  *   one Caddy relays from the internet, gets `FORWARDED_SURFACE_PATHS`
  *   (`createWorkerLoopbackFetch`). That list does not follow the private one.
@@ -25,7 +26,7 @@ import { ErrorCodes, error } from './types';
 /**
  * What a mesh peer may read through the private door: exact paths (no prefix,
  * no trailing slash, no encoded variants), by GET and HEAD. A `:name` segment
- * stands for one valid app name and nothing else.
+ * stands for one valid app name and nothing else, `:key` for one secret's name.
  */
 export const PRIVATE_SURFACE_PATHS: readonly string[] = [
   '/api/v1/health',
@@ -36,6 +37,28 @@ export const PRIVATE_SURFACE_PATHS: readonly string[] = [
   '/api/v1/logs/:name/stream',
   '/api/v1/logs/:name/build',
   '/api/v1/deploys',
+  '/api/v1/apps/:name/rollback',
+  '/api/v1/secrets/:name',
+  '/api/v1/git/tokens',
+];
+
+/**
+ * What a mesh peer may change, by that one method. Each route asks for the same
+ * credential as on loopback; what only a person's session may do there stays out
+ * of reach of the API key a control plane holds.
+ */
+export const PRIVATE_SURFACE_WRITES: readonly { method: string; path: string }[] = [
+  { method: 'POST', path: '/api/v1/apps/:name/source' },
+  { method: 'POST', path: '/api/v1/apps/:name/start' },
+  { method: 'POST', path: '/api/v1/apps/:name/stop' },
+  { method: 'POST', path: '/api/v1/apps/:name/restart' },
+  { method: 'POST', path: '/api/v1/apps/:name/redeploy' },
+  { method: 'POST', path: '/api/v1/apps/:name/rollback' },
+  { method: 'POST', path: '/api/v1/apps/:name/promote' },
+  { method: 'DELETE', path: '/api/v1/apps/:name' },
+  { method: 'POST', path: '/api/v1/git/deploy' },
+  { method: 'PUT', path: '/api/v1/secrets/:name' },
+  { method: 'DELETE', path: '/api/v1/secrets/:name/:key' },
 ];
 
 /**
@@ -48,35 +71,49 @@ export const FORWARDED_SURFACE_PATHS: readonly string[] = ['/api/v1/health'];
 
 /**
  * The version of what a mesh peer may call. Bump it whenever that changes: a
- * path added to or removed from `PRIVATE_SURFACE_PATHS`, or a method admitted
+ * path added to or removed from either list, or a method admitted
  * or dropped in `surfaceAllows`. `/admin/node` reports it, so a control plane
  * can tell a worker that does not offer a route yet from a route that answers
  * 404. `FORWARDED_SURFACE_PATHS` is not part of it: no control plane calls
  * through Caddy.
  */
-export const PRIVATE_SURFACE_VERSION = 2;
+export const PRIVATE_SURFACE_VERSION = 3;
 
 /** The first surface version that offers a worker's apps, logs and deploys. */
 export const APP_READS_SURFACE_VERSION = 2;
+/** The first one that lets a control plane change them. */
+export const APP_WRITES_SURFACE_VERSION = 3;
+
+const PARAMETERS: Readonly<Record<string, (segment: string) => boolean>> = {
+  ':name': isValidAppName,
+  ':key': segment => /^[A-Z][A-Z0-9_]{0,127}$/.test(segment),
+};
 
 /** Whether the raw path is this one, segment by segment. */
 function matchesPath(allowed: string, pathname: string): boolean {
-  if (!allowed.includes(':name')) return allowed === pathname;
+  if (!allowed.includes(':')) return allowed === pathname;
   const want = allowed.split('/');
   const have = pathname.split('/');
   return (
-    want.length === have.length && want.every((part, i) => (part === ':name' ? isValidAppName(have[i]) : part === have[i]))
+    want.length === have.length &&
+    want.every((part, i) => (part.startsWith(':') ? PARAMETERS[part]?.(have[i]) === true : part === have[i]))
   );
 }
 
 /** Whether a door with these paths admits the request. Compares the raw path, so any other spelling is refused. */
-function surfaceAllows(paths: readonly string[], method: string, pathname: string): boolean {
-  return (method === 'GET' || method === 'HEAD') && paths.some(path => matchesPath(path, pathname));
+function surfaceAllows(
+  paths: readonly string[],
+  writes: readonly { method: string; path: string }[],
+  method: string,
+  pathname: string
+): boolean {
+  if (method === 'GET' || method === 'HEAD') return paths.some(path => matchesPath(path, pathname));
+  return writes.some(write => write.method === method && matchesPath(write.path, pathname));
 }
 
 /** Whether a request may pass the private door. */
 export function privateSurfaceAllows(method: string, pathname: string): boolean {
-  return surfaceAllows(PRIVATE_SURFACE_PATHS, method, pathname);
+  return surfaceAllows(PRIVATE_SURFACE_PATHS, PRIVATE_SURFACE_WRITES, method, pathname);
 }
 
 /**
@@ -87,11 +124,15 @@ export function privateSurfaceAllows(method: string, pathname: string): boolean 
  * spelling the two read differently (`#`, dot segments, encoded separators) can
  * never reach a route the door did not mean to expose. Never throws.
  */
-export function requestAllowed(request: Request, paths: readonly string[]): boolean {
+export function requestAllowed(
+  request: Request,
+  paths: readonly string[],
+  writes: readonly { method: string; path: string }[] = []
+): boolean {
   try {
     return (
-      surfaceAllows(paths, request.method, new URL(request.url).pathname) &&
-      surfaceAllows(paths, request.method, getPath(request))
+      surfaceAllows(paths, writes, request.method, new URL(request.url).pathname) &&
+      surfaceAllows(paths, writes, request.method, getPath(request))
     );
   } catch {
     return false;
@@ -217,13 +258,13 @@ function refuse(
 type AppFetch<Env> = (request: Request, env: Env) => Response | Promise<Response>;
 
 /**
- * Wrap the app's fetch so only `PRIVATE_SURFACE_PATHS` reach it. The runtime
+ * Wrap the app's fetch so only the private surface reaches it. The runtime
  * bindings (`env`, which carries the raw socket) are passed through untouched:
  * the middleware behind the door reads the peer address from them.
  */
 export function createPrivateFetch<Env>(fetch: AppFetch<Env>, refusals?: RefusalLog): AppFetch<Env> {
   return (request, env) => {
-    if (requestAllowed(request, PRIVATE_SURFACE_PATHS)) return fetch(request, env);
+    if (requestAllowed(request, PRIVATE_SURFACE_PATHS, PRIVATE_SURFACE_WRITES)) return fetch(request, env);
     return refuse(request, peerOf(env), refusals);
   };
 }

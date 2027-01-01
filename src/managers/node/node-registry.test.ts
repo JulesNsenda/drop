@@ -297,7 +297,83 @@ describe('NodeRegistry', () => {
         name: 'shop',
         type: 'nodejs',
         status: 'running',
+        gitBacked: false,
       });
+    });
+  });
+
+  describe('changing apps', () => {
+    const START = { method: 'POST' as const, path: '/api/v1/apps/shop/start' };
+    /** Workers by address, each with the apps it lists; `reply` answers every write. */
+    const serve = (apps: Record<string, string[]>, reply: () => Promise<NodeAnswer> = () => Promise.resolve(ok)): void => {
+      ask.mockImplementation((address, _p, _k, options?: { method?: string }) => {
+        if (!options) return Promise.resolve(worker({ surfaceVersion: 3, instanceId: address }));
+        if (options.method) return reply();
+        const data = apps[address].map(name => ({ name, type: 'nodejs', status: 'running' }));
+        return Promise.resolve({ kind: 'answer', statusCode: 200, body: { data } });
+      });
+    };
+    const ok: NodeAnswer = { kind: 'answer', statusCode: 200, body: { data: { done: true } } };
+    const no = (): boolean => false;
+
+    it('passes on a refusal in the words of the worker, and marks nothing as down', async () => {
+      const body = { error: { code: 'CONFLICT', message: 'busy' } };
+      serve({ '10.99.0.7': [] }, () => Promise.resolve({ kind: 'answer', statusCode: 409, body }));
+      const { id } = await registry.add(B);
+
+      await expect(registry.write(id, START)).rejects.toMatchObject({ statusCode: 409, code: 'CONFLICT', message: 'n2: busy' });
+      expect((await registry.list())[0].status.state).toBe('healthy');
+    });
+
+    it('says that the outcome is unknown when no answer came back', async () => {
+      serve({ '10.99.0.7': [] }, () => Promise.resolve({ kind: 'failed', reason: 'ECONNRESET' }));
+      const { id } = await registry.add(B);
+
+      await expect(registry.write(id, START)).rejects.toThrow(/not known whether this took effect/);
+    });
+
+    it('sends no write to a worker that only offers reads', async () => {
+      ask.mockResolvedValue(worker({ surfaceVersion: 2 }));
+      const { id } = await registry.add(B);
+      ask.mockClear();
+
+      await expect(registry.write(id, START)).rejects.toMatchObject({ state: 'incompatible' });
+      expect(ask).not.toHaveBeenCalled();
+    });
+
+    it('places a new name once across all servers, and lets an app be deployed again where it is', async () => {
+      const apps: Record<string, string[]> = { '10.99.0.7': ['shop'], '10.99.0.8': [] };
+      serve(apps);
+      const { id } = await registry.add(B);
+      const { id: other } = await registry.add({ ...B, name: 'n3', address: '10.99.0.8' });
+      const run = jest.fn().mockResolvedValue('ran');
+
+      await expect(registry.place(id, 'shop', no, run)).resolves.toBe('ran');
+      await expect(registry.place(other, 'shop', no, run)).rejects.toThrow("already exists on n2");
+      await expect(registry.place(other, 'blog', name => name === 'blog', run)).rejects.toThrow('already exists on this server');
+      expect(run).toHaveBeenCalledTimes(1);
+
+      // n2 goes away: what it listed last still counts.
+      apps['10.99.0.7'] = [];
+      const up = ask.getMockImplementation()!;
+      ask.mockImplementation((address, ...rest) =>
+        address === '10.99.0.7' ? Promise.resolve({ kind: 'failed', reason: 'ETIMEDOUT' }) : up(address, ...rest)
+      );
+      now += 11_000;
+      await expect(registry.place(other, 'shop', no, run)).rejects.toThrow('already exists on n2');
+    });
+
+    it('holds a new name while its first deploy runs', async () => {
+      serve({ '10.99.0.7': [] });
+      const { id } = await registry.add(B);
+      let end!: () => void;
+      const first = registry.place(id, 'new', no, () => new Promise<void>(r => (end = r)));
+      await new Promise(r => setTimeout(r, 50));
+
+      await expect(registry.place(id, 'new', no, jest.fn())).rejects.toMatchObject({ kind: 'conflict' });
+      end();
+      await first;
+      await expect(registry.place(id, 'new', no, () => Promise.resolve(1))).resolves.toBe(1);
     });
   });
 });

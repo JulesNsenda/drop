@@ -5,11 +5,15 @@ server. This page turns an installed DROP into a worker. Each step says what
 the command does, how to check it and how to undo it.
 
 - **The main server can register a worker, watch its health and show its
-  apps**, with their logs, metrics and deploys. You cannot deploy, restart or
-  change a worker's apps from the main dashboard yet. That comes in a later
-  milestone.
-- Until then you change a worker's apps on the worker itself: with the `drop` CLI,
-  with the API on `127.0.0.1`, or with its dashboard through an SSH tunnel.
+  apps**, with their logs, metrics and deploys. From the main dashboard you can
+  also deploy to a worker, start, stop, restart, redeploy, roll back and delete
+  its apps, and set their environment variables.
+- The rest is done on the worker itself: an app's database panel and attached
+  services, its custom domain, deleting an app that has a storage bucket, and
+  storing git tokens. Use the `drop` CLI there, the API on `127.0.0.1`, or its
+  dashboard through an SSH tunnel.
+- A worker's apps are reached at the worker's own addresses. The main server does
+  not pass their traffic on yet.
 - Every step is done by hand. The installer has no worker mode yet.
 
 ---
@@ -24,7 +28,7 @@ changes is who can reach its API (port 3000 unless you set `DROP_API_PORT`):
 |---|---|---|
 | Loopback (`127.0.0.1`) | A local caller: it connects from this server and names `localhost`, `127.0.0.1` or `[::1]` as the host, with any port | The whole API and the dashboard |
 | Loopback (`127.0.0.1`) | Anyone else. That is what Caddy forwards from the internet | `GET` and `HEAD` on `/api/v1/health`. A 404 for the rest |
-| Private (the WireGuard address) | A server in the WireGuard subnet. Other connections are dropped | `GET` and `HEAD` on `/api/v1/health`; on `/api/v1/admin/node`, which needs an admin credential; and on `/api/v1/apps`, `/api/v1/apps/<app>`, `/api/v1/logs/<app>` (with `/stream` and `/build`) and `/api/v1/deploys`, which need a credential and show what it may see. A 404 for the rest |
+| Private (the WireGuard address) | A server in the WireGuard subnet. Other connections are dropped | `GET` and `HEAD` on `/api/v1/health`; on `/api/v1/admin/node`, which needs an admin credential; and on `/api/v1/apps`, `/api/v1/apps/<app>`, `/api/v1/logs/<app>` (with `/stream` and `/build`) and `/api/v1/deploys`, which need a credential and show what it may see. Also, with a credential, the reads and writes listed under [Changing a worker's apps](#changing-a-workers-apps). A 404 for the rest |
 
 **A failed check closes the private listener and nothing else.** A worker
 never refuses to start because of a worker check. Caddy, the databases and the
@@ -565,12 +569,42 @@ show **Healthy** with its DROP version.
 | Bad response | Something else answers at that address, a DROP from before the worker role, or a worker without an instance id. |
 
 **Applications** now lists the apps of every server, with a filter per server.
-Open a worker's app to see its logs, metrics and deploys; it is read-only. When
+Open a worker's app to see its logs, metrics and deploys, and to change it. When
 a worker cannot be read, its own apps are replaced by a notice and the rest of
 the list is not affected. Its apps may well still be running: only the main
 server cannot see them. All of this is for admins.
 
 To undo it, remove the node.
+
+### Changing a worker's apps
+
+On **Deploy**, choose the server under **Deploy to**, then upload files or give a
+repository. An app's page has the buttons for the rest. All of it is for admins,
+and the main server's activity log records who did it.
+
+- **The worker decides.** It applies its own checks and limits, and the main
+  dashboard shows its reason when it refuses.
+- **A new app on a worker needs a name that is free on every server**: on this
+  one, and among the apps each worker last listed. Apps that already share a name
+  keep working. A worker that has not answered since the main server started
+  cannot be checked, and a deploy to the main server itself does not look at the
+  workers' names.
+- **A git deploy uses the worker's own git tokens** and its own network access to
+  the repository. A push does not redeploy it, because GitHub cannot reach a
+  worker. Use **Redeploy**.
+- **If the connection breaks during a change**, the message says that the outcome
+  is not known. Look at the app before you try again.
+- **Both servers need this version of DROP.** An older worker still shows its apps,
+  but refuses changes until you upgrade it.
+
+What the private listener takes for this, always with a credential:
+
+| Method | Routes under `/api/v1` |
+|---|---|
+| `GET`, `HEAD` | `/apps/<app>/rollback`, `/secrets/<app>` (names only), `/git/tokens` (names only) |
+| `POST` | `/apps/<app>/` followed by `source`, `start`, `stop`, `restart`, `redeploy`, `rollback` or `promote`; `/git/deploy` |
+| `PUT` | `/secrets/<app>` |
+| `DELETE` | `/apps/<app>`, `/secrets/<app>/<KEY>` |
 
 ---
 
@@ -717,6 +751,7 @@ the dashboard on the bare domain again.
 ## What the private listener does not prove
 
 It trusts an address, not an identity: any host that can send from the mesh
-subnet can ask for its few routes. That is why they are read-only, and why
-the firewall rules of step 3 are yours to keep. DROP does not check them.
+subnet can ask for its few routes. Everything but the health route also needs a
+credential of the worker. An admin API key of a worker can deploy code there and
+delete its apps, so guard it, and keep the firewall rules of step 3. DROP does not check them.
 Authentication between servers comes with a later milestone.

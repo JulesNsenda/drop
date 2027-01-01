@@ -32,19 +32,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A DROP server can run as a worker** (#448). `DROP_ROLE=worker` keeps the whole API on
   `127.0.0.1` and opens a second, private listener on the WireGuard address listed in
   `DROP_API_HOST` (interface `wg0`, or `DROP_NODE_INTERFACE`). That listener answers only
-  `GET` and `HEAD` on `/api/v1/health`, `/api/v1/admin/node` and the app reads below, and
+  `/api/v1/health` and `/api/v1/admin/node` by `GET` and `HEAD`, and the app routes of the two entries below, and
   only to the tunnel's subnet. It opens while every worker check passes: docker isolation, authentication on,
   signup off, a tunnel address with its mesh prefix, and no app using a feature a worker
   does not support. A failed check never stops DROP or an app: the listener stays closed,
   the log says why, and DROP keeps trying. Unset, nothing changes.
+- **Apps on a worker can be deployed and managed from the main dashboard** (#451). The
+  **Deploy** page has a server to choose, for uploads and for git. A worker's app has
+  buttons to start, stop, restart, redeploy, roll back and delete it, and a tab for its
+  environment variables. The worker applies its own checks, and its reason is shown when it
+  refuses. A new app on a worker needs a name that is free on every server. The API repeats the local paths
+  under `/api/v1/admin/nodes/<id>`, for admins: `/apps/<app>` and
+  `/apps/<app>/{source,start,stop,restart,redeploy,rollback,promote}`, `/git/deploy`,
+  `/git/tokens` and `/secrets/<app>`. A worker takes these changes on its private address
+  (surface version 3), each by its one method and with a credential; an older worker stays
+  read-only. Databases, services, domains and storage buckets are still managed on the worker.
 - **One dashboard shows the apps of every server** (#450). For an admin, **Applications**
   lists the apps of each registered worker beside this server's own, with the server's name
-  on each and a filter per server. A worker's app opens with its logs, metrics and deploys,
-  read-only. A worker that cannot be read is shown as **node unreachable** and takes only
+  on each and a filter per server. A worker's app opens with its logs, metrics and deploys.
+  A worker that cannot be read is shown as **node unreachable** and takes only
   its own apps off the list. The API is `GET /api/v1/admin/nodes/apps`, and
   `/api/v1/admin/nodes/<id>` followed by `/apps/<app>`, `/logs/<app>`, `/logs/<app>/stream`,
   `/logs/<app>/build` or `/deploys?app=<app>`. A worker answers these reads on its private
-  address too (surface version 2), still by `GET` and `HEAD` only and with a credential.
+  address too (surface version 2), by `GET` and `HEAD` only and with a credential.
 - **Worker servers can be registered and watched from the dashboard** (#449). The new
   admin page **Nodes** (`/api/v1/admin/nodes`) lists each worker with its health, DROP
   version and app domain, and says what to fix when one cannot be used. The worker's admin

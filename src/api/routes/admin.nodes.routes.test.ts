@@ -106,9 +106,9 @@ describe('/admin/nodes', () => {
       worker = http.createServer((req, res) => {
         if (req.url === '/api/v1/admin/node') {
           const apiCompat = { min: 1, max: 1 };
-          return json(200, { role: 'worker', apiCompat, instanceId: 'b', surfaceVersion: 2 })(req, res);
+          return json(200, { role: 'worker', apiCompat, instanceId: 'b', surfaceVersion: 3 })(req, res);
         }
-        asked.push(req.url ?? '');
+        asked.push(req.method === 'GET' ? (req.url ?? '') : `${req.method} ${req.url}`);
         reply(req, res);
       });
       await new Promise<void>(r => worker.listen(0, '127.0.0.1', r));
@@ -158,6 +158,86 @@ describe('/admin/nodes', () => {
         expect((await call('GET', `/${id}/apps/shop`, admin)).status).toBe(expected);
       }
       expect((await call('GET', '/nope/apps/shop', admin)).status).toBe(404);
+    });
+
+    /** Lists no app, and answers a write with `data`, keeping the body it was sent. */
+    const takes = (data: unknown, status = 200): { body: string } => {
+      const sent = { body: '' };
+      reply = (req, res) => {
+        if (req.method === 'GET') return json(200, [])(req, res);
+        req.on('data', chunk => (sent.body += chunk));
+        req.on('end', () => json(status, data)(req, res));
+      };
+      return sent;
+    };
+
+    it('passes on each action, and answers without the paths of the worker', async () => {
+      takes({ acceptedAt: 'now', follow: '/api/v1/deploys/stream' });
+      for (const action of ['start', 'stop', 'restart', 'redeploy', 'rollback', 'promote']) {
+        const res = await call('POST', `/${id}/apps/shop/${action}`, admin);
+        expect(res.status).toBe(action === 'redeploy' ? 202 : 200);
+        expect(res.body.data).toEqual({ app: 'shop', action, acceptedAt: 'now' });
+        expect(asked.pop()).toBe(`POST /api/v1/apps/shop/${action}`);
+      }
+      await call('DELETE', `/${id}/apps/shop?keepData=true`, admin);
+      expect(asked.pop()).toBe('DELETE /api/v1/apps/shop?keepData=true');
+      await call('DELETE', `/${id}/secrets/shop/API_KEY`, admin);
+      expect(asked.pop()).toBe('DELETE /api/v1/secrets/shop/API_KEY');
+    });
+
+    it('sends a variable on, and never gives its value back', async () => {
+      const sent = takes({});
+      const res = await call('PUT', `/${id}/secrets/shop`, admin, { key: 'TOKEN', value: 'hunter2' });
+      expect(JSON.parse(sent.body)).toEqual({ key: 'TOKEN', value: 'hunter2' });
+      expect(res).toMatchObject({ status: 200, body: { data: { key: 'TOKEN' } } });
+      expect(JSON.stringify(res.body)).not.toContain('hunter2');
+    });
+
+    it('streams an upload larger than the general body limit', async () => {
+      const sent = takes({ app: 'shop', acceptedAt: 'now' }, 200);
+      const archive = 'x'.repeat(3 * 1024 * 1024);
+      const res = await t.hono.request(`/api/v1/admin/nodes/${id}/apps/shop/source`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${admin}`, 'Content-Type': 'application/gzip', 'Content-Length': String(archive.length) },
+        body: archive,
+      });
+      expect(res.status).toBe(202);
+      expect(sent.body).toHaveLength(archive.length);
+    });
+
+    it('reports the refusal of an upload that the worker did not read to the end', async () => {
+      reply = (req, res) => {
+        if (req.method === 'GET') return json(200, [])(req, res);
+        res.writeHead(409, { connection: 'close' }).end(JSON.stringify({ error: { code: 'CONFLICT', message: 'stopped' } }));
+      };
+      const res = await t.hono.request(`/api/v1/admin/nodes/${id}/apps/shop/source`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${admin}` },
+        body: 'x'.repeat(8 * 1024 * 1024),
+      });
+      expect([res.status, ((await res.json()) as { error: { message: string } }).error.message]).toEqual([409, 'n2: stopped']);
+    });
+
+    it('deploys from git by name only, and never with a push webhook', async () => {
+      const sent = takes({ appName: 'shop' });
+      const repoUrl = 'https://github.com/acme/shop';
+      expect((await call('POST', `/${id}/git/deploy`, admin, { repoUrl })).status).toBe(400);
+      const res = await call('POST', `/${id}/git/deploy`, admin, { repoUrl, name: 'shop', autoRedeploy: true, userId: 'x' });
+      expect(res).toMatchObject({ status: 201, body: { data: { appName: 'shop' } } });
+      expect(JSON.parse(sent.body)).toEqual({ repoUrl, name: 'shop', autoRedeploy: false });
+    });
+
+    it('lets nobody but an admin change anything', async () => {
+      const routes = [
+        ['POST', '/apps/shop/start'],
+        ['POST', '/apps/shop/source'],
+        ['DELETE', '/apps/shop'],
+        ['POST', '/git/deploy'],
+        ['PUT', '/secrets/shop'],
+        ['DELETE', '/secrets/shop/KEY'],
+      ];
+      for (const [method, url] of routes) expect((await call(method, `/${id}${url}`, user, {})).status).toBe(403);
+      expect(asked).toEqual([]);
     });
 
     it('is for admins only', async () => {
