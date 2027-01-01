@@ -6,28 +6,10 @@
 
 import { Context, Next } from 'hono';
 import { error, ErrorCodes } from '../types';
+import { APP_NAME_PARAM_RE, PATH_TRAVERSAL_RE } from '../../utils/app-name';
 
 /** Valid app name for CREATION: alphanumeric, hyphens, underscores, 1-64 chars (no dots). */
 const APP_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
-
-/**
- * Valid app name for a :name ROUTE PARAM — deliberately looser than
- * APP_NAME_RE, because folder-drop persists a directory name almost verbatim
- * (path-parser only bars empty/`.`/`..`/leading-dot/known-dirs). It must not
- * 400 an existing app on its own management routes, so the first char allows
- * a leading `_`/`-` (e.g. `_worker`, `-cache`) and dots are allowed mid-name
- * (`my.app`). Leading `.` stays barred (not in the first-char class) and
- * `..`/path separators are still rejected by PATH_TRAVERSAL_RE below.
- *
- * It is INTENTIONALLY stricter than folder-drop in two safe ways: it rejects
- * spaces/other punctuation and caps length at 64. Those are pathological
- * directory names; bounding them on a URL param is defense-in-depth, not a
- * regression of any realistic app.
- */
-const APP_NAME_PARAM_RE = /^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,63}$/;
-
-/** Characters that could enable path traversal */
-const PATH_TRAVERSAL_RE = /\.\.|[/\\]/;
 
 /**
  * Validate a :name route param (defense-in-depth on the management routes).

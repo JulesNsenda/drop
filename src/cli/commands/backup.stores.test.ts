@@ -43,6 +43,11 @@ const DELIBERATELY_NOT_BACKED_UP = [
   // The AWS admin key. Encrypted under encryption.key, which a backup contains:
   // together they would hand an archive-holder the operator's AWS account.
   'object-storage-credential.json',
+  // Each worker's admin API key, for the same reason.
+  'node-credentials.json',
+  // This installation's instance id (multi-node M1). A box restored from another
+  // node's backup must keep its own id, or two nodes would report the same one.
+  'node.json',
 ];
 
 /** `.json` literals in the scanned files that are not drop-svc stores. */
@@ -95,6 +100,11 @@ describe('data/drop-svc file stores vs the backup list', () => {
     expect(DROP_SVC_FILES).toContain('object-storage.json');
     expect(DROP_SVC_FILES).not.toContain('object-storage-credential.json');
     expect(DROP_SVC_FILES).toContain('encryption.key');
+  });
+
+  it('never backs up or restores the instance id of the node, which belongs to the box and not to its data (#448)', () => {
+    expect(discovered.has('node.json')).toBe(true);
+    expect(DROP_SVC_FILES).not.toContain('node.json');
   });
 
   it('finds the stores it is meant to guard (the scan itself is not broken)', () => {

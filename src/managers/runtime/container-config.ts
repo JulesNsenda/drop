@@ -32,6 +32,12 @@ export const HOST_ALIAS = 'drop-host';
 export const DROP_NET_SUBNET = process.env.DROP_NET_SUBNET ?? '10.83.0.0/24';
 export const DROP_NET_GATEWAY = process.env.DROP_NET_GATEWAY ?? '10.83.0.1';
 
+/** Docker's default address pools (docker0 and user networks), reserved whether or not a bridge is up. */
+export const DOCKER_DEFAULT_POOLS: readonly string[] = ['172.16.0.0/12', '192.168.0.0/16'];
+
+/** Every range docker may hand to a container on a DROP host: a worker's tunnel subnet must not overlap one. */
+export const DOCKER_RESERVED_SUBNETS: readonly string[] = [DROP_NET_SUBNET, ...DOCKER_DEFAULT_POOLS];
+
 /**
  * Pinned base images per app type.  Versions are explicit; "latest" is
  * deliberately avoided so image changes are a conscious upgrade decision.

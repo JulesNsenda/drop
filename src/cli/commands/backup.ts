@@ -65,6 +65,9 @@ export const DROP_SVC_FILES = [
   // Admin app suspensions. Without it a restore silently lifts every
   // suspension made before the backup.
   'suspensions.json',
+  // The workers this server manages (multi-node M2). Their API keys are in
+  // node-credentials.json, which is left out for the reason given below.
+  'nodes.json',
   // object-storage-credential.json (the AWS admin key) is deliberately NOT
   // here. It is encrypted under encryption.key, which IS in a backup, so
   // including it would put the operator's AWS key and the key that opens it in

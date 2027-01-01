@@ -74,7 +74,16 @@ const segmentButton = (active: boolean) =>
 const toolButton =
   'flex items-center gap-1 px-2 py-1 text-sm rounded transition-colors dui-btn-ghost';
 
-function LogViewer({ appName, appStatus }: { appName: string; appStatus?: string }) {
+function LogViewer({
+  appName,
+  appStatus,
+  apiPrefix = '',
+}: {
+  appName: string;
+  appStatus?: string;
+  /** Set for an app on a worker; see `nodeApiPrefix`. */
+  apiPrefix?: string;
+}) {
   const { toast } = useToast();
   const [tab, setTab] = useState<LogTab>('runtime');
 
@@ -98,7 +107,7 @@ function LogViewer({ appName, appStatus }: { appName: string; appStatus?: string
     if (tab !== 'runtime' || paused) return;
     const fetchLogs = async () => {
       try {
-        const res = await fetch(`/api/v1/logs/${appName}?lines=${lineCount}`, {
+        const res = await fetch(`/api/v1${apiPrefix}/logs/${appName}?lines=${lineCount}`, {
           headers: getAuthHeaders(),
         });
         const json = await res.json();
@@ -115,13 +124,13 @@ function LogViewer({ appName, appStatus }: { appName: string; appStatus?: string
     fetchLogs();
     const interval = setInterval(fetchLogs, 3000);
     return () => clearInterval(interval);
-  }, [appName, lineCount, paused, tab]);
+  }, [appName, apiPrefix, lineCount, paused, tab]);
 
   useEffect(() => {
     if (tab !== 'build') return;
     const fetchBuild = async () => {
       try {
-        const res = await fetch(`/api/v1/logs/${appName}/build`, { headers: getAuthHeaders() });
+        const res = await fetch(`/api/v1${apiPrefix}/logs/${appName}/build`, { headers: getAuthHeaders() });
         const json = await res.json();
         setBuildLog(json.success && json.data?.log != null ? json.data.log : null);
       } catch {
@@ -134,7 +143,7 @@ function LogViewer({ appName, appStatus }: { appName: string; appStatus?: string
     fetchBuild();
     const interval = setInterval(fetchBuild, 5000);
     return () => clearInterval(interval);
-  }, [appName, tab]);
+  }, [appName, apiPrefix, tab]);
 
   const parsed = useMemo(() => logs.map(parseLine), [logs]);
 
@@ -188,7 +197,7 @@ function LogViewer({ appName, appStatus }: { appName: string; appStatus?: string
 
   const handleDownload = async () => {
     try {
-      const res = await fetch(`/api/v1/logs/${appName}?lines=1000`, { headers: getAuthHeaders() });
+      const res = await fetch(`/api/v1${apiPrefix}/logs/${appName}?lines=1000`, { headers: getAuthHeaders() });
       const json = await res.json();
       if (json.success && json.data?.logs) {
         const content = json.data.logs.join('\n');

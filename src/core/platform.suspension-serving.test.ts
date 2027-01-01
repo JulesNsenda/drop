@@ -24,6 +24,7 @@ jest.mock('../api', () => ({
     initialize: jest.fn().mockResolvedValue(undefined),
     start: jest.fn().mockResolvedValue(undefined),
     stop: jest.fn().mockResolvedValue(undefined),
+    reevaluate: jest.fn().mockResolvedValue(undefined),
   })),
   ApiServer: jest.fn(),
 }));
@@ -537,17 +538,24 @@ describe('app suspension (platform, Item 3: serving)', () => {
       const credentialsPath = path.join(tempDir, 'data', 'drop-svc', 'api-credentials.json');
       const keyNames = (): string[] => authModule.listApiKeys().map((k) => k.name);
       let atListen: string[] | undefined;
+      const revoke = jest.spyOn(authModule, 'deleteApiKeysByName');
       (createApiServer as jest.Mock).mockImplementationOnce(() => ({
         initialize: async () => {
           await authModule.initializeAuth({ credentialsPath, enableJwt: true, enableApiKeys: true });
           await authModule.createApiKey('app:site:provision', 'none', undefined, ['users:create']);
           await authModule.createApiKey('app:ghost:provision', 'none', undefined, ['users:create']);
           await authModule.createApiKey('app:blog:provision', 'none', undefined, ['users:create']);
+          // Both hold a grant, as an app with a key does: the boot also deletes the key of one
+          // that holds none. So `site` loses its key for being suspended, and for nothing else.
+          for (const name of ['site', 'blog']) {
+            await getAppConfigService().updateSystemConfig(name, { grantedApiScopes: ['users:create'] });
+          }
         },
         start: async () => {
           atListen = keyNames();
         },
         stop: async () => undefined,
+        reevaluate: async () => undefined,
       }));
       platform = makePlatform({ enableApi: true });
 
@@ -556,6 +564,8 @@ describe('app suspension (platform, Item 3: serving)', () => {
 
         // Both recorded names (one with no app behind it) are revoked; the unsuspended app keeps its key.
         expect(atListen).toEqual(['app:blog:provision']);
+        // A recorded name with no app is revoked by name, not only by that sweep.
+        expect(revoke).toHaveBeenCalledWith('app:ghost:provision');
       } finally {
         authModule.resetAuth();
       }

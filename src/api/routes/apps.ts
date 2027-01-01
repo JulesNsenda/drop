@@ -12,7 +12,8 @@ import { Readable, Transform } from 'stream';
 import { pipeline } from 'stream/promises';
 import { success, error, ErrorCodes, AppDto, CreateAppDto } from '../types';
 import { NotFoundError, ValidationError } from '../middleware/error';
-import { AuthContext, listUsers, getUserById, deleteApiKeysByName, appProvisionKeyName } from '../middleware/auth';
+import { AuthContext, listUsers, getUserById, owedKeyRevocations } from '../middleware/auth';
+import { revokeAppProvisionKey } from '../middleware/provision-key';
 import { canAccess, interactiveSessionOnly } from '../access';
 import { isValidAppName, validateAppName } from '../middleware/validate';
 import { getAppRuntime } from '../../managers/runtime';
@@ -27,7 +28,7 @@ import {
   type AttachableServiceId,
 } from '../platform-ops';
 import { getSuspensionStore } from '../../managers/suspension';
-import { refusalForApp } from '../../core/suspension-policy';
+import { refusalForApp, hasUnreadableConfig } from '../../core/suspension-policy';
 import { getSecretManager } from '../../managers/secret';
 import { getDeployTracker } from '../../managers/deploy-tracker';
 import { migrateAppRuntime } from '../../managers/runtime/runtime-migrator';
@@ -76,7 +77,7 @@ import { QuotaExceededError } from '../../managers/guardrail/principal-quota';
 import { pruneOwnerDumpsToFit, predeleteMaxBytes } from '../../managers/guardrail/detach-limits';
 import { runUploadPreflight } from '../upload-preflight';
 import type { RedeployRefusal, RedeployRefusalCode } from '../platform-ops';
-import { appSuspendedResponse } from './suspension-response';
+import { appSuspendedResponse, platformRefusalResponse } from './suspension-response';
 import type { RuntimeType } from '../../managers/runtime/app-runtime.types';
 import {
   MAX_ACCESS_ALLOW_ENTRIES,
@@ -182,11 +183,13 @@ function sanitizeRepoUrl(repoUrl: string): string {
  * THAT the app cannot be started (and, for a real record, since when); who and
  * why is for admins. A store that is unreadable or not loaded refuses every app,
  * and only an admin is told that is the cause: anyone else just sees a
- * suspension, and no detail of the platform's own state.
+ * suspension, and no detail of the platform's own state. A config that could not
+ * be loaded is about this app, so everyone is told that.
  */
 function suspendedDto(appName: string, isAdmin: boolean): AppDto['suspended'] {
   const verdict = refusalForApp(appName);
   if (!verdict) return undefined;
+  if (verdict.reason === 'config-unreadable') return { kind: verdict.reason };
   if (verdict.reason !== 'record') return isAdmin ? { kind: verdict.reason } : { kind: 'record' };
   const via = verdict.via !== undefined ? { via: verdict.via } : {};
   const record = getSuspensionStore().get(verdict.via ?? appName);
@@ -200,6 +203,16 @@ function suspendedDto(appName: string, isAdmin: boolean): AppDto['suspended'] {
 function suspensionRefusal(appName: string): AppSuspendedError | null {
   const verdict = refusalForApp(appName);
   return verdict ? new AppSuspendedError(appName, verdict.reason, verdict.via) : null;
+}
+
+/**
+ * The 409 of an app whose config could not be loaded, or null. For the routes that
+ * would otherwise answer as if it had no rule.
+ */
+function unloadedConfigResponse(c: Context, appName: string) {
+  return hasUnreadableConfig(appName)
+    ? appSuspendedResponse(c, new AppSuspendedError(appName, 'config-unreadable'))
+    : null;
 }
 
 // Helper to convert AppState to AppDto (role-aware)
@@ -678,9 +691,8 @@ apps.post('/:name/source', async c => {
     if (err instanceof UploadNotFoundError) {
       return c.json(error(ErrorCodes.NOT_FOUND, err.message), 404);
     }
-    if (err instanceof AppSuspendedError) {
-      return appSuspendedResponse(c, err);
-    }
+    const refused = platformRefusalResponse(c, err);
+    if (refused) return refused;
     if (err instanceof UploadConflictError || err instanceof AppInProgressError) {
       return c.json(error(ErrorCodes.CONFLICT, err.message), 409);
     }
@@ -1054,6 +1066,10 @@ apps.delete('/:name', async c => {
       // Deploy tracker may not be initialised (tests / early failures)
     }
 
+    // The app's key first: a worker's private door may open once the config is gone, and
+    // the key must not work by then. A failure is logged, and never stops a delete.
+    await revokeAppKey(name);
+
     // Remove app config (e.g. appconf/webapps/ezsign.yaml)
     try {
       const configService = getAppConfigService();
@@ -1108,6 +1124,7 @@ apps.delete('/:name', async c => {
             // cascade never went through purgeAppArtifacts, so those details
             // kept live name-keyed log offsets with no retention stamp, which
             // also put them outside the serve-time guard.
+            await revokeAppKey(container.name);
             await getPlatformOps()?.purgeAppArtifacts(container.name, { keepData });
           } catch {
             // Container entry/folder may already be gone
@@ -1158,9 +1175,8 @@ apps.post('/:name/start', async c => {
     });
     return c.json(success({ message: `Application '${name}' started`, status }));
   } catch (err) {
-    if (err instanceof AppSuspendedError) {
-      return appSuspendedResponse(c, err);
-    }
+    const refused = platformRefusalResponse(c, err);
+    if (refused) return refused;
     if (err instanceof AppInProgressError || err instanceof StaleDependenciesError) {
       return c.json(error(ErrorCodes.CONFLICT, err.message), 409);
     }
@@ -1262,9 +1278,8 @@ apps.post('/:name/promote', async c => {
     });
     return c.json(success({ app: name, promoted: true }));
   } catch (err) {
-    if (err instanceof AppSuspendedError) {
-      return appSuspendedResponse(c, err);
-    }
+    const refused = platformRefusalResponse(c, err);
+    if (refused) return refused;
     if (err instanceof StaleDependenciesError) {
       return c.json(error(ErrorCodes.CONFLICT, err.message), 409);
     }
@@ -1307,9 +1322,8 @@ apps.post('/:name/restart', async c => {
     });
     return c.json(success({ message: `Application '${name}' restarted`, status }));
   } catch (err) {
-    if (err instanceof AppSuspendedError) {
-      return appSuspendedResponse(c, err);
-    }
+    const refused = platformRefusalResponse(c, err);
+    if (refused) return refused;
     if (err instanceof AppInProgressError || err instanceof StaleDependenciesError) {
       return c.json(error(ErrorCodes.CONFLICT, err.message), 409);
     }
@@ -1479,9 +1493,8 @@ apps.post('/:name/rollback', async c => {
         409
       );
     }
-    if (err instanceof AppSuspendedError) {
-      return appSuspendedResponse(c, err);
-    }
+    const refused = platformRefusalResponse(c, err);
+    if (refused) return refused;
     if (err instanceof AppInProgressError || err instanceof StaleDependenciesError) {
       return c.json(error(ErrorCodes.CONFLICT, err.message), 409);
     }
@@ -1556,9 +1569,8 @@ apps.post('/:name/services/:id', async c => {
       success({ message: `${serviceId} attached to '${name}'`, envVarNames: result.envVarNames })
     );
   } catch (err) {
-    if (err instanceof AppSuspendedError) {
-      return appSuspendedResponse(c, err);
-    }
+    const refused = platformRefusalResponse(c, err);
+    if (refused) return refused;
     if (err instanceof AppInProgressError || err instanceof StaleDependenciesError) {
       return c.json(error(ErrorCodes.CONFLICT, err.message), 409);
     }
@@ -1700,6 +1712,8 @@ apps.delete('/:name/services/:id', async c => {
     // strips the full path/reason before returning) — safe to return verbatim.
     return c.json(success(result));
   } catch (err) {
+    const refused = platformRefusalResponse(c, err);
+    if (refused) return refused;
     if (err instanceof AppInProgressError) {
       return c.json(error(ErrorCodes.CONFLICT, err.message), 409);
     }
@@ -1725,6 +1739,8 @@ apps.get('/:name/access', async c => {
   if (!app) {
     throw new NotFoundError(`Application '${name}' not found`);
   }
+  const unloaded = unloadedConfigResponse(c, name);
+  if (unloaded) return unloaded;
 
   const ops = getPlatformOps();
   if (!ops) {
@@ -1778,6 +1794,8 @@ apps.put('/:name/access', async c => {
   if (!app) {
     throw new NotFoundError(`Application '${name}' not found`);
   }
+  const unloaded = unloadedConfigResponse(c, name);
+  if (unloaded) return unloaded;
 
   const ops = getPlatformOps();
   if (!ops) {
@@ -1789,6 +1807,12 @@ apps.put('/:name/access', async c => {
   // same synchronous pre-check for the same reason.
   if (ops.isAppInProgress(name)) {
     return c.json(error(ErrorCodes.CONFLICT, `Application '${name}' has an operation in progress`), 409);
+  }
+
+  // On a worker a widening PUT says so, whatever the gate check below would say.
+  const asked = ((await c.req.json().catch(() => null)) as { allow?: unknown } | null)?.allow;
+  if (Array.isArray(asked)) {
+    getAppConfigService().assertWritable(name, { access: { mode: 'drop-users', allow: asked } });
   }
 
   // The enforceability refusal comes BEFORE allow-list validation. Reversed,
@@ -1938,6 +1962,8 @@ apps.delete('/:name/access', async c => {
   if (!app) {
     throw new NotFoundError(`Application '${name}' not found`);
   }
+  const unloaded = unloadedConfigResponse(c, name);
+  if (unloaded) return unloaded;
 
   const ops = getPlatformOps();
   if (!ops) {
@@ -1997,6 +2023,17 @@ apps.route('/', shareRoutes);
  */
 const GRANTABLE_API_SCOPES = ['users:create'] as const;
 
+/** Revoke the app's DROP API key. False means a usable key may remain. */
+async function revokeAppKey(name: string): Promise<boolean> {
+  try {
+    await revokeAppProvisionKey(name);
+    return true;
+  } catch (err) {
+    console.warn(`[apps] could not revoke the API key of ${name}:`, err);
+    return false;
+  }
+}
+
 // PUT /apps/:name/capabilities - Admin: set/clear the capability scopes DROP
 // grants this app's injected DROP_API_KEY (e.g. ['users:create']). Admin-only
 // gating is applied in server.ts (authMiddleware('admin')), not here. Persists
@@ -2033,15 +2070,31 @@ apps.put('/:name/capabilities', async c => {
   // and the only way to take a credential back from a suspended app): the new scopes
   // must be a subset of the stored ones, and nothing is restarted.
   const suspended = suspensionRefusal(name);
-  if (suspended) {
-    const stored = getAppConfigService().getConfig(name)?.grantedApiScopes ?? [];
-    if (scopes.some(s => !stored.includes(s))) return appSuspendedResponse(c, suspended);
-    // The key the app was last started with carries the old, wider scopes, and nothing
-    // restarts to re-mint it: a narrowing revokes it, whatever refused the start, before
-    // anything else can fail. An unchanged PUT keeps a working key.
-    if (stored.some(s => !scopes.includes(s))) {
-      await deleteApiKeysByName(appProvisionKeyName(name));
-    }
+  const stored: unknown = getAppConfigService().getConfig(name)?.grantedApiScopes ?? [];
+  // A hand-edited value that is not a list is not one the new scopes can be compared with.
+  const held = Array.isArray(stored) ? stored : null;
+  if (suspended && scopes.some(s => !held?.includes(s))) return appSuspendedResponse(c, suspended);
+  // Before the key is revoked below: a grant the store would refuse (a worker) changes nothing.
+  getAppConfigService().assertWritable(name, { grantedApiScopes: scopes });
+
+  // The key the app was last started with carries the old, wider scopes, and a restart may
+  // be refused or fail: a narrowing revokes it before anything else can. So does clearing,
+  // whatever is stored, and a request after a failed revocation, by which time the stored
+  // scopes may already be the new ones. Any other unchanged grant keeps its key.
+  const narrowing =
+    scopes.length === 0 ||
+    held === null ||
+    held.some(s => !scopes.includes(s)) ||
+    owedKeyRevocations.has(name);
+  if (narrowing && !(await revokeAppKey(name))) {
+    return c.json(
+      error(
+        ErrorCodes.INTERNAL_ERROR,
+        `The API key of '${name}' is disabled until DROP restarts, but that could not be saved, ` +
+          'and its scopes were not changed. Send the request again.'
+      ),
+      500
+    );
   }
 
   // grantedApiScopes is a SYSTEM_CONFIG_FIELD — updateConfig strips it, so
@@ -2054,8 +2107,34 @@ apps.put('/:name/capabilities', async c => {
     grantedApiScopes: scopes,
   });
   if (!updatedConfig) {
+    // A config that could not be loaded is not "not found": say what it is. The key is revoked by now.
+    const unloaded = unloadedConfigResponse(c, name);
+    if (unloaded) return unloaded;
     // App exists in state but has no persisted config yet — nothing to grant against.
     throw new NotFoundError(`Application '${name}' not found`);
+  }
+
+  // Here and not at the end: the stored grant has changed, whatever happens next.
+  const recorded = logActivityFor(auth, {
+    action: 'grant-capabilities',
+    appName: name,
+    ...(suspended ? { detail: 'Narrowed while the app is suspended; not restarted' } : {}),
+  });
+
+  // Again: a start already under way may have minted a key from the old scopes since.
+  // Before the record is awaited: a later grant's start would mint its key in that
+  // wait, and this revocation would take it.
+  const revoking = narrowing ? revokeAppKey(name) : Promise.resolve(true);
+  const [, revoked] = await Promise.all([recorded, revoking]);
+  if (!revoked) {
+    return c.json(
+      error(
+        ErrorCodes.INTERNAL_ERROR,
+        `The scopes of '${name}' were changed. Its API key is disabled until DROP restarts, ` +
+          'but that could not be saved. Send the request again.'
+      ),
+      500
+    );
   }
 
   const ops = getPlatformOps();
@@ -2067,9 +2146,8 @@ apps.put('/:name/capabilities', async c => {
     try {
       await ops.restartApp(name);
     } catch (err) {
-      if (err instanceof AppSuspendedError) {
-        return appSuspendedResponse(c, err);
-      }
+      const refused = platformRefusalResponse(c, err, `The scopes of '${name}' were changed, but it was not restarted. `);
+      if (refused) return refused;
       if (err instanceof AppInProgressError || err instanceof StaleDependenciesError) {
         return c.json(error(ErrorCodes.CONFLICT, err.message), 409);
       }
@@ -2086,12 +2164,6 @@ apps.put('/:name/capabilities', async c => {
       return c.json(error(ErrorCodes.INTERNAL_ERROR, message), 500);
     }
   }
-
-  await logActivityFor(auth, {
-    action: 'grant-capabilities',
-    appName: name,
-    ...(suspended ? { detail: 'Narrowed while the app is suspended; not restarted' } : {}),
-  });
 
   return c.json(
     success({

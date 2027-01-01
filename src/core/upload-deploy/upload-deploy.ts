@@ -31,6 +31,7 @@ import { getStateManager } from '../../managers/app/state-manager';
 import { getAppConfigService, getAppConfigServiceOrNull } from '../../managers/app/app-config';
 import { getPlatformOps, AppInProgressError, AppSuspendedError } from '../../api/platform-ops';
 import { refusalForApp } from '../suspension-policy';
+import { assertTreeMcpStorable } from '../tree-mcp';
 import { getLogger } from '../../utils/logger';
 import { hasEnoughDisk, getMinFreeDiskMb } from '../../utils/disk';
 import { syncTree, DEFAULT_PRESERVE } from '../../utils/tree-sync';
@@ -238,6 +239,9 @@ export class UploadDeployService {
       if (!disk.ok) {
         throw new InsufficientDiskSpaceError(disk.freeMb, getMinFreeDiskMb());
       }
+
+      // Asked of the staged tree: once landed it is what an in-place app serves.
+      await assertTreeMcpStorable(appName, stagingDir);
 
       const stateManager = getStateManager();
       const destPath = path.join(this.config.appsDirectory, appName);

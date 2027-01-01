@@ -38,6 +38,7 @@ import { getStateManager } from '../../managers/app/state-manager';
 import { getAppConfigService } from '../../managers/app/app-config';
 import { mayUseConnectors, CONNECTORS_DISABLED_REASON } from '../connector-policy';
 import { computeAppUrl } from '../../utils/app-url';
+import { asksForDropGuard } from '../../core/detector/mcp-detect';
 import { canAccess } from '../access';
 import {
   isAuthEnabled,
@@ -87,8 +88,7 @@ function listAppMcpResources(): AppMcpResource[] {
       // exists to label an app in the UI; letting it also mint an audience
       // would enrol any app that merely depends on the MCP SDK — including an
       // MCP *client* or a test harness — without its owner asking for it.
-      if (cfg.mcp?.source !== 'declared') continue;
-      if (cfg.mcp.auth !== 'drop') continue;
+      if (!asksForDropGuard(cfg.mcp)) continue;
       const app = getStateManager().getApp(cfg.name);
       if (!app) continue;
       const base = computeAppUrl(app);

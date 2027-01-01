@@ -814,6 +814,37 @@ describe('DropPlatform.restartApp', () => {
       expect(spec.env!.DATABASE_URL).toBe('postgresql://mock-db/app');
     }, 20000);
 
+    it('a redeploy at the per-user limit keeps the database the app already has, and still refuses a new one', async () => {
+      platform = makePlatform({ maxDbsPerUser: 1 });
+      await platform.start();
+      const db = (platform as any).dbProvisioner;
+      const isProvisioned = db.isProvisioned as jest.Mock;
+      isProvisioned.mockImplementation((name: string) => name === 'site');
+      try {
+        for (const name of ['site', 'fresh']) {
+          await getAppConfigService().upsertSystemConfig(name, { services: { postgres: 'attached' } });
+          await deploy(name, await createStaticApp(name));
+          await getStateManager().updateApp(name, { userId: 'user-1' });
+        }
+        const startSpy = jest.spyOn(fakeRuntime, 'start');
+        const envAfterStart = async (name: string) => {
+          await fakeRuntime.delete(name);
+          await (platform as any).handleStartApp(name, undefined, { closeEpisode: false, callerOwnsTarget: false });
+          return startSpy.mock.calls[startSpy.mock.calls.length - 1][0];
+        };
+
+        const kept = await envAfterStart('site');
+        expect(kept.name).toBe('site');
+        expect(kept.env!.DATABASE_URL).toBe('postgresql://mock-db/app');
+
+        const refused = await envAfterStart('fresh');
+        expect(refused.name).toBe('fresh');
+        expect(refused.env!.DATABASE_URL).toBeUndefined();
+      } finally {
+        isProvisioned.mockReset().mockReturnValue(true);
+      }
+    }, 20000);
+
     it('detach is honoured on deploy — no DATABASE_URL is injected and nothing is provisioned', async () => {
       platform = makePlatform();
       await platform.start();

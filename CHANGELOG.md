@@ -27,6 +27,150 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.0] - 2027-01-01
+
+### Added
+
+- **A DROP server can run as a worker** (#448). `DROP_ROLE=worker` keeps the whole API on
+  `127.0.0.1` and opens a second, private listener on the WireGuard address listed in
+  `DROP_API_HOST` (interface `wg0`, or `DROP_NODE_INTERFACE`). That listener answers only
+  `/api/v1/health` and `/api/v1/admin/node` by `GET` and `HEAD`, and the app routes of the two entries below, and
+  only to the tunnel's subnet. It opens while every worker check passes: docker isolation, authentication on,
+  signup off, a tunnel address with its mesh prefix, and no app using a feature a worker
+  does not support. A failed check never stops DROP or an app: the listener stays closed,
+  the log says why, and DROP keeps trying. Unset, nothing changes.
+- **Apps on a worker can be deployed and managed from the main dashboard** (#451). The
+  **Deploy** page has a server to choose, for uploads and for git. A worker's app has
+  buttons to start, stop, restart, redeploy, roll back and delete it, and a tab for its
+  environment variables. The worker applies its own checks, and its reason is shown when it
+  refuses. A new app on a worker needs a name that is free on every server. The API repeats the local paths
+  under `/api/v1/admin/nodes/<id>`, for admins: `/apps/<app>` and
+  `/apps/<app>/{source,start,stop,restart,redeploy,rollback,promote}`, `/git/deploy`,
+  `/git/tokens` and `/secrets/<app>`. A worker takes these changes on its private address
+  (surface version 3), each by its one method and with a credential; an older worker stays
+  read-only. Databases, services, domains and storage buckets are still managed on the worker.
+- **One dashboard shows the apps of every server** (#450). For an admin, **Applications**
+  lists the apps of each registered worker beside this server's own, with the server's name
+  on each and a filter per server. A worker's app opens with its logs, metrics and deploys.
+  A worker that cannot be read is shown as **node unreachable** and takes only
+  its own apps off the list. The API is `GET /api/v1/admin/nodes/apps`, and
+  `/api/v1/admin/nodes/<id>` followed by `/apps/<app>`, `/logs/<app>`, `/logs/<app>/stream`,
+  `/logs/<app>/build` or `/deploys?app=<app>`. A worker answers these reads on its private
+  address too (surface version 2), by `GET` and `HEAD` only and with a credential.
+- **Worker servers can be registered and watched from the dashboard** (#449). The new
+  admin page **Nodes** (`/api/v1/admin/nodes`) lists each worker with its health, DROP
+  version and app domain, and says what to fix when one cannot be used. The worker's admin
+  API key is stored encrypted, is never returned by any route, and is sent only to an
+  address on a tunnel of this server; moving a node to another address needs the key again.
+  A node is tied to the installation that first answered, so another server at its address
+  is reported as the wrong one. Adding, changing and removing a node needs a signed-in
+  admin, not an API key. The keys are not part of a backup: enter them again after a
+  restore.
+- On a node started with `DROP_ROLE=worker`, setting or widening an access rule,
+  sharing an app, inviting a guest and granting API scopes are refused with 409
+  `NOT_SUPPORTED_ON_WORKER`, and a deploy whose `drop.yaml` asks for
+  `mcp.auth: drop`, where none is stored, is refused: an upload or git deploy before
+  anything is written to the app's folder, any other before anything is built.
+  Narrowing, clearing and revoking still work.
+- **A worker answers a request Caddy forwarded with its health and nothing else** (#448).
+  On a node started with `DROP_ROLE=worker`, a request that reaches the API's loopback
+  listener and is not plainly local gets `GET` and `HEAD` on `/api/v1/health`, and a 404
+  for everything else. That is less than a server on the private network gets:
+  `/api/v1/admin/node` is not answered through Caddy. A request is local only when all
+  three hold: it comes from the server itself, it carries none of `X-Forwarded-For`,
+  `X-Forwarded-Host` and `Forwarded` (Caddy adds the first two to everything it proxies,
+  whatever the client sent), and its `Host` is `localhost`, `127.0.0.1` or `[::1]`, on any
+  port. So a Caddy host file that points at the API, the installer's apex route included,
+  no longer publishes a worker's dashboard, login, webhooks, OAuth, MCP or app-access
+  endpoints, also when the file strips the forwarding headers: Caddy still passes the
+  public host name on. Local callers (the `drop` CLI, a health probe on `localhost`, an
+  `ssh -L` tunnel opened as `localhost`) reach the whole API as before. A local caller
+  that names the server otherwise, or sends no `Host`, gets the 404 too. A standalone node
+  is unchanged. Refusals are counted and reported by the node as `refused.loopback`, and
+  logged at a limited rate with the address the request was forwarded for.
+- **`GET /api/v1/admin/node`: what this node is (#448).** A read-only, admin-only
+  route that reports the node's role (`standalone` or `worker`, and whether
+  `DROP_ROLE` was recognised), its DROP version, isolation mode and domain suffix,
+  the multi-node API versions it speaks (`apiCompat`), the version of the route set
+  its private listener offers (`surfaceVersion`), its clock, and an `instanceId`.
+  On a worker, `privateListener` says whether the private listener is open, which
+  addresses it was given and which are listening, why it may not open right now
+  (`violations`, checked for each read: reading it changes nothing), what its last
+  check acted on, and which addresses could not be bound. On a standalone node its
+  state is `n/a`. `refused` holds how many requests and connections each
+  restricted listener turned away (`private`, `loopback`). The body holds no
+  secret. An admin API key can read it, and it is one of the few routes a
+  worker answers on its private address.
+
+  The `instanceId` is a UUID minted at the first start and kept in
+  `data/drop-svc/node.json` (mode `0600`). It tells one installation from another
+  and proves nothing about a caller. It is deliberately not part of a backup, so a
+  box restored from another node's backup keeps its own id. If the file cannot be
+  read or does not hold an id, the node reports `null`, logs one warning and leaves
+  the file as it is: restore it, or remove it and restart to get a new id.
+- **A runbook for setting up a worker server** (#448). `docs/MULTI-NODE.md` takes an
+  administrator through running a DROP as a worker (`DROP_ROLE=worker`) step by step: the
+  WireGuard tunnel, the systemd ordering, the apex host file, `DROP_API_HOST`, the two
+  firewall rules, and how to read `GET /api/v1/admin/node`. Each step says how to check it
+  and how to undo it. It also covers registering
+  the worker on the main server.
+
+### Changed
+
+- **Admins have no per-user limit on databases, Redis or object storage.** This goes
+  by who owns the app, so it includes apps deployed with an admin's API key or agent
+  token. The dashboard no longer shows a limit for an app an admin owns.
+- A redeploy applies changes to `mcp`. A restart, a rollback and a promotion take
+  the setting of the version they start. An app whose `drop.yaml` changed `mcp`
+  since its first deploy gets that setting at its next restart or redeploy.
+- An app that asks for `mcp.auth: drop` is not started until Caddy has taken the
+  guard on every route of the app.
+
+### Fixed
+
+- **A redeploy no longer takes away an app's database when its owner is at the limit.**
+  With `DROP_MAX_DBS_PER_USER` reached, an app that already had a database was
+  started without its `DATABASE_URL`, and could crash. The limit now applies only
+  to new databases.
+- **A failed write of a state file no longer leaves its temp file behind** (#448). DROP
+  writes its JSON stores to a hidden temp file beside the target and renames it. The temp
+  file was removed only when the rename failed, so a write that failed earlier, as on a full
+  disk, left a `.<name>.<pid>.<random>.tmp` file each time. It is now removed whichever step
+  fails, and the target is left as it was.
+- **An app's own DROP API key ends with its scopes or its app** (#448). Narrowing an app's API
+  scopes, or deleting the app, now revokes its key before anything else can fail, and a
+  key left behind by an app that holds no grant is removed at the next start.
+
+### Security
+
+- **An app's database role can no longer connect to databases that are not its own.**
+  PostgreSQL lets every role connect to every database by default. DROP already closed
+  this on each app database, but not on `postgres`, `template1` or its own
+  `drop_internal`. It now revokes public `CONNECT` on every database it creates,
+  and on all others each time it starts, so existing installs are fixed on their
+  next restart. An app that opens the `postgres` database at boot, or a role you
+  added yourself, may have relied on the default: run
+  `GRANT CONNECT ON DATABASE postgres TO "<role>"` for it. A grant to `PUBLIC`
+  is removed again at the next start.
+- **An app whose config file cannot be loaded is no longer served without its rules** (#448).
+  A damaged `data/appconf/webapps/<app>.yaml` was set aside at start and the app was then
+  onboarded again with a fresh config, so an access rule it had was gone. Such an app is now
+  not deployed, started or routed until an operator, with DROP stopped, repairs the file and
+  gives it back its name `<app>.yaml`, or removes it (the app then starts with a fresh
+  config). Whatever was still running of it is stopped. It reads as `errored`, and deploying,
+  starting or restarting it is refused, saying its saved settings could not be loaded
+  (`APP_SUSPENDED` in the API); `drop deploy --git` still clones into a free folder, which
+  the platform then does not deploy. Removing the file discards the app's access rule, API
+  scopes and domains. Access and sharing requests for the app are refused the same way, and
+  `drop restore` names any set-aside file it leaves behind.
+  Unsuspending does not lift this, and deleting the app removes the set-aside file. Other
+  apps keep running, including the rest of its monorepo group, but **while any app's config
+  cannot be loaded no app gets a new custom domain**: not from `drop.yaml` `domains`, and
+  none is newly verified. Each keeps the domains it already has, and a redeploy after the
+  repair picks a new one up. A monorepo owned by a non-admin is also not expanded while a
+  held app of another owner is in its group. A file already set aside and left beside a
+  newer `<app>.yaml` holds the app too: check it and remove it.
+
 ## [1.8.4] - 2026-12-18
 
 ### Fixed

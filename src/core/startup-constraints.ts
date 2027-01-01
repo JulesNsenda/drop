@@ -7,12 +7,17 @@
  */
 
 import { spawn } from 'child_process';
-import { isIP } from 'net';
+import { canonicalHost, isV4MappedV6, isWildcardHost } from '../utils/ip-address';
 
 export type IsolationMode = 'none' | 'docker';
 
 /** What the API binds when `DROP_API_HOST` is unset: every interface (see server.ts for why). */
 export const DEFAULT_API_HOSTS: readonly string[] = ['0.0.0.0'];
+
+/** Whether `DROP_API_HOST` is left at its default: unset, or set to nothing but blanks. */
+export function isApiHostUnset(raw: string | undefined): boolean {
+  return raw === undefined || raw.trim() === '';
+}
 
 /**
  * Parse `DROP_API_HOST` into the list of addresses the API listens on.
@@ -26,31 +31,13 @@ export const DEFAULT_API_HOSTS: readonly string[] = ['0.0.0.0'];
  * name it.
  */
 export function parseApiHosts(raw: string | undefined): string[] {
-  if (raw === undefined || raw.trim() === '') return [...DEFAULT_API_HOSTS];
-  return raw
+  const value = raw ?? '';
+  if (isApiHostUnset(value)) return [...DEFAULT_API_HOSTS];
+  return value
     .split(',')
     .map(h => h.trim())
     .filter(h => h.length > 0);
 }
-
-/**
- * One spelling per address, or null when the entry is not a plain IP literal.
- * `::0`, `0:0:0:0:0:0:0:0` and `::` are the same wildcard, and a set
- * comparison on the raw strings would miss it.
- */
-function canonicalHost(host: string): string | null {
-  const family = isIP(host);
-  if (family === 4) return host;
-  if (family !== 6) return null;
-  try {
-    // WHATWG URL serialises IPv6 canonically (RFC 5952); it throws on a zone id.
-    return new URL(`http://[${host}]`).hostname.slice(1, -1);
-  } catch {
-    return null;
-  }
-}
-
-const WILDCARD_HOSTS = new Set(['0.0.0.0', '::']);
 
 /**
  * Refuse an API host list that would not bind exactly what it says.
@@ -78,7 +65,7 @@ export function assertApiHosts(hosts: readonly string[]): void {
   const canonical: string[] = [];
   for (const host of hosts) {
     const c = canonicalHost(host);
-    if (c === null || c.startsWith('::ffff:')) {
+    if (c === null || isV4MappedV6(c)) {
       throw new StartupConstraintError(
         `DROP_API_HOST entry '${host}' is not a plain IP address. ` +
           `Use IP literals separated by commas (e.g. 127.0.0.1,10.99.0.2).`
@@ -89,7 +76,7 @@ export function assertApiHosts(hosts: readonly string[]): void {
     }
     canonical.push(c);
   }
-  const wildcard = canonical.find(h => WILDCARD_HOSTS.has(h));
+  const wildcard = canonical.find(isWildcardHost);
   if (wildcard) {
     if (canonical.length > 1) {
       throw new StartupConstraintError(

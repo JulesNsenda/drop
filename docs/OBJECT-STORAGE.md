@@ -62,7 +62,8 @@ Attach is refused when:
 - the owner already holds `DROP_MAX_OBJECT_STORAGE_PER_USER` buckets (default
   3; `0` means unlimited). Live buckets, buckets still being deleted and
   buckets kept by a `keepData` delete all count, since all of them bill you.
-  Apps deployed by the operator (with no owning user) are not counted.
+  Apps deployed by the operator (with no owning user) are not counted, and
+  apps owned by an admin have no limit.
 
 **Detaching destroys the data.** `DELETE
 /api/v1/apps/<app>/services/object-storage?confirm=<app>` records the intent,

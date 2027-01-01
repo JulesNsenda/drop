@@ -8,7 +8,8 @@
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as yaml from 'yaml';
-import { writeFileAtomic } from '../../utils/atomic-write';
+import { withRetry, writeFileAtomic } from '../../utils/atomic-write';
+import { printableName } from '../../utils/printable-name';
 import type { RuntimeType } from '../runtime/app-runtime.types';
 
 /**
@@ -618,16 +619,55 @@ export function configTierOverlap(): string[] {
   );
 }
 
+/** A config file that could not be loaded, as `setAside` renames it. */
+const SET_ASIDE_FILE = /\.yaml\.unreadable-\d+$/i;
+
+export const isSetAsideFile = (file: string): boolean => SET_ASIDE_FILE.test(file);
+
+/** What an operator does about an app whose config could not be loaded, for every text that says so. */
+export function unreadableRemedy(appName: string): string {
+  return (
+    `repair the file and rename it back to '${appName}.yaml', or remove it (which discards the app's ` +
+    'access rule, API scopes and domains), with DROP stopped'
+  );
+}
+
+/**
+ * The app a listed file stands for: `<app>.yaml` in any case, or
+ * `<app>.yaml.unreadable-<ms>`. Undefined for any other name. The one place a
+ * file name is read as an app name.
+ */
+export function appNameOfListedFile(file: string): string | undefined {
+  return /^(.+)\.yaml(\.unreadable-\d+)?$/i.exec(file)?.[1];
+}
+
+/** I/O failures that may pass: a file held open for a moment, or no free handle. */
+const PASSING_ERRORS: ReadonlySet<string> = new Set(['EBUSY', 'EACCES', 'EPERM', 'EMFILE', 'EIO']);
+const mayPass = (error: unknown): boolean => PASSING_ERRORS.has((error as NodeJS.ErrnoException).code ?? '');
+
 export interface AppConfigServiceOptions {
   configDir: string; // e.g., /var/drop/data/appconf/webapps
   webappsDir: string; // e.g., /var/drop/data/webapps
+  /**
+   * Told after a save or a delete changed what `getAllConfigs()` answers. Never
+   * awaited: a hook that is slow, throws or rejects has no effect on the write.
+   */
+  onChange?: () => unknown;
+  /**
+   * Why a write is refused, or undefined to let it through. `after` is the whole
+   * config as it would be saved. Not asked about deletes.
+   */
+  refuseWrite?: (before: AppConfig | undefined, after: AppConfig) => Error | undefined;
 }
 
 export class AppConfigService {
   private readonly configDir: string;
   private readonly webappsDir: string;
+  private readonly onChange: AppConfigServiceOptions['onChange'];
+  private readonly refuseWrite: AppConfigServiceOptions['refuseWrite'];
   private configs: Map<string, AppConfig> = new Map();
   private initialized = false;
+  private readonly unreadableFiles: string[] = [];
   /**
    * Per-app write chain. Concurrent upsert/update/delete for the same app run
    * one after another so a call can't read a stale in-memory snapshot and then
@@ -639,6 +679,34 @@ export class AppConfigService {
   constructor(options: AppConfigServiceOptions) {
     this.configDir = options.configDir;
     this.webappsDir = options.webappsDir;
+    this.onChange = options.onChange;
+    this.refuseWrite = options.refuseWrite;
+  }
+
+  /**
+   * Throws what a write of `changes` to the app would be refused with. For a
+   * caller that would have something to undo by the time it wrote.
+   */
+  assertWritable(appName: string, changes: Partial<AppConfig>): void {
+    this.assertNotHeld(appName);
+    const existing = this.configs.get(appName);
+    const refused = this.refuseWrite?.(existing, { ...existing, ...changes } as AppConfig);
+    if (refused) throw refused;
+  }
+
+  /**
+   * Throws when a listed file names this app and no config of it loaded: that file is
+   * the only copy of its settings, so no fresh one is written beside or over it.
+   * Ignoring case, as the hold does.
+   */
+  private assertNotHeld(appName: string): void {
+    const name = appName.toLowerCase();
+    if (this.configs.has(appName) || !this.getUnreadableApps().some(app => app.toLowerCase() === name)) return;
+    const shown = printableName(appName);
+    throw new Error(
+      `The config of '${shown}' is not saved: its file in data/appconf/webapps could not be loaded. ` +
+        `To fix it, ${unreadableRemedy(shown)}.`
+    );
   }
 
   /**
@@ -659,45 +727,136 @@ export class AppConfigService {
     this.initialized = true;
   }
 
+  /** True once `initialize()` has loaded what is on disk; before that an empty list means nothing. */
+  isInitialized(): boolean {
+    return this.initialized;
+  }
+
   /**
-   * Load all app configs from the config directory
+   * The names of the config files that could not be loaded, as they are on disk
+   * now: those found by this load, and those an earlier one set aside.
+   */
+  getUnreadableFiles(): string[] {
+    return [...this.unreadableFiles];
+  }
+
+  /**
+   * The apps those files stand for, spelled as the files spell them. Such an app
+   * must not be served (see suspension-policy), whether or not a config for it
+   * loaded too: a file left beside it may be the one that holds its rules.
+   */
+  getUnreadableApps(): string[] {
+    const names = this.unreadableFiles.map(appNameOfListedFile);
+    return [...new Set(names.filter((name): name is string => name !== undefined))];
+  }
+
+  /**
+   * Delete the listed files of a deleted app. Its exact name only: on a
+   * case-sensitive disk `Shop` is another app. A file that cannot be removed
+   * stays listed.
+   */
+  async deleteUnreadableFiles(appName: string): Promise<void> {
+    return this.enqueueWrite(appName, async () => {
+      for (const file of this.unreadableFiles.filter(f => appNameOfListedFile(f) === appName)) {
+        try {
+          await fs.rm(path.join(this.configDir, file), { force: true });
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          console.error(`[app-config] could not delete ${printableName(file)} (${code})`);
+          continue;
+        }
+        this.unreadableFiles.splice(this.unreadableFiles.indexOf(file), 1);
+        this.notifyChange();
+      }
+    });
+  }
+
+  /**
+   * Load all app configs from the config directory. A file that cannot be loaded
+   * is never just skipped: it is listed by `getUnreadableFiles()`.
    */
   private async loadAllConfigs(): Promise<void> {
+    let files: string[];
     try {
-      const files = await fs.readdir(this.configDir);
-      const yamlFiles = files.filter(f => f.endsWith('.yaml') || f.endsWith('.yml'));
-
-      for (const file of yamlFiles) {
-        const appName = path.basename(file, path.extname(file));
-        const config = await this.loadConfig(appName);
-        if (config) {
-          this.configs.set(appName, config);
-        }
-      }
+      files = await fs.readdir(this.configDir);
     } catch (error) {
       // Directory might not exist yet - that's fine
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-        throw error;
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw error;
+    }
+
+    for (const file of files) {
+      const shown = printableName(file);
+      if (SET_ASIDE_FILE.test(file)) {
+        const app = printableName(appNameOfListedFile(file) ?? '');
+        console.error(`[app-config] ${shown} is still set aside: ${unreadableRemedy(app)}`);
+        this.unreadableFiles.push(file);
+      } else if (file === '.yaml') {
+        // It would be an app with no name.
+        console.error(`[app-config] ${shown} names no app: rename or remove it`);
+        this.unreadableFiles.push(file);
+      } else if (file.endsWith('.yaml')) {
+        const appName = path.basename(file, '.yaml');
+        const config = await this.loadConfig(file, appName);
+        if (config) this.configs.set(appName, config);
+      } else if (/\.yaml$/i.test(file)) {
+        // Meant as a config, under a name DROP does not use. Set aside: on a disk that
+        // ignores case, a save under the usual name would write over it.
+        console.error(`[app-config] ${shown} is not used under this name: a config file ends .yaml in lower case`);
+        await this.setAside(file, { code: 'NOT_LOWER_CASE' });
+      } else if (/\.yml$/i.test(file)) {
+        console.warn(`[app-config] ${shown} is not read: DROP reads app configs from .yaml files only`);
       }
     }
   }
 
   /**
-   * Load a single app config from file
+   * Load one listed config file. The app's name is the file's, whatever the
+   * content says, as `write()` has it.
    */
-  private async loadConfig(appName: string): Promise<AppConfig | null> {
-    const configPath = this.getConfigPath(appName);
+  private async loadConfig(file: string, appName: string): Promise<AppConfig | null> {
     try {
-      const content = await fs.readFile(configPath, 'utf-8');
-      const config = yaml.parse(content) as AppConfig;
+      const content = await withRetry(() => fs.readFile(path.join(this.configDir, file), 'utf-8'), mayPass);
+      const parsed: unknown = yaml.parse(content);
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+        throw Object.assign(new Error('not a set of fields'), { code: 'NOT_A_MAPPING' });
+      }
+      const config = parsed as AppConfig;
+      config.name = appName;
       // v1 config files predate the runtime field
-      if (config && !config.runtime) {
+      if (!config.runtime) {
         config.runtime = 'pm2';
       }
       return config;
-    } catch {
+    } catch (error) {
+      await this.setAside(file, error);
       return null;
     }
+  }
+
+  /** Keep a file that could not be loaded from being written over, and remember it. */
+  private async setAside(file: string, reason: unknown): Promise<void> {
+    const filePath = path.join(this.configDir, file);
+    let kept = file;
+    try {
+      // A directory, say, stays where it is: no write can replace it. So does a file
+      // that only could not be read just now: it is probably sound, and renamed it
+      // would stay out of use after the next start.
+      if (!mayPass(reason) && (await fs.stat(filePath)).isFile()) {
+        const aside = `${file}.unreadable-${Date.now()}`;
+        await withRetry(() => fs.rename(filePath, path.join(this.configDir, aside)), mayPass);
+        kept = aside;
+      }
+    } catch {
+      // Still listed, under its own name.
+    }
+    this.unreadableFiles.push(kept);
+    // A code only: a parse error's message quotes the file, which can hold env values.
+    const code = (reason as NodeJS.ErrnoException).code ?? (reason as Error).name;
+    const outcome = kept === file ? 'left in place' : `kept as ${printableName(kept)}`;
+    const app = appNameOfListedFile(file);
+    const remedy = app === undefined ? '' : `: ${unreadableRemedy(printableName(app))}`;
+    console.error(`[app-config] could not load ${printableName(file)} (${code}), ${outcome}${remedy}`);
   }
 
   /**
@@ -752,6 +911,7 @@ export class AppConfigService {
    * incident in this repo started.
    */
   private async saveConfig(config: AppConfig): Promise<void> {
+    this.assertNotHeld(config.name);
     const configPath = this.getConfigPath(config.name);
     const content = yaml.stringify(config, { indent: 2 });
     // M1 review item 5 (round-2 diff pass): 0600, matching secrets.json — a
@@ -762,6 +922,14 @@ export class AppConfigService {
     // progressive permission tightening.
     await writeFileAtomic(configPath, content, { mode: 0o600 });
     this.configs.set(config.name, config);
+    this.notifyChange();
+  }
+
+  /** Run `onChange` off the write chain, so it cannot fail or hold up the write that caused it. */
+  private notifyChange(): void {
+    void Promise.resolve()
+      .then(() => this.onChange?.())
+      .catch(error => console.warn('[app-config] change hook failed', error));
   }
 
   /**
@@ -934,6 +1102,8 @@ export class AppConfigService {
           : {}),
       } as AppConfig;
 
+      const refused = this.refuseWrite?.(existing, config);
+      if (refused) throw refused;
       await this.saveConfig(config);
       return config;
     });
@@ -1238,18 +1408,20 @@ export class AppConfigService {
   }
 
   /**
-   * Delete an app config
+   * Delete an app config. One whose file is already gone counts as deleted.
    */
   async deleteConfig(appName: string): Promise<boolean> {
     return this.enqueueWrite(appName, async () => {
-      const configPath = this.getConfigPath(appName);
       try {
-        await fs.unlink(configPath);
-        this.configs.delete(appName);
-        return true;
-      } catch {
+        // `force` ignores a file that is not there, and nothing else.
+        await fs.rm(this.getConfigPath(appName), { force: true });
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        console.error(`[app-config] could not delete the config of '${printableName(appName)}' (${code})`);
         return false;
       }
+      if (this.configs.delete(appName)) this.notifyChange();
+      return true;
     });
   }
 

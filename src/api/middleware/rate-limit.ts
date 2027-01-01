@@ -210,6 +210,15 @@ export function rateLimitMiddleware(config?: Partial<RateLimitConfig>) {
   return createRateLimiter('general', { ...DEFAULT_CONFIG, ...config });
 }
 
+/**
+ * For a mesh peer at a worker's private door, in place of the general limiter.
+ * That peer is a control plane: one address that asks on behalf of every
+ * administrator's open dashboard, several times a minute per page.
+ */
+export function meshRateLimitMiddleware(config?: Partial<RateLimitConfig>) {
+  return createRateLimiter('mesh', { maxRequests: 1000, windowMs: 60_000, ...config });
+}
+
 /** Strict rate limiter for auth endpoints (login, token refresh) */
 export function authRateLimitMiddleware(config?: Partial<RateLimitConfig>) {
   return createRateLimiter('auth', { ...AUTH_CONFIG, ...config });

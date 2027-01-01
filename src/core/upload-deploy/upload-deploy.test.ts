@@ -24,6 +24,7 @@ import {
   getAppConfigService,
   resetAppConfigService,
 } from '../../managers/app/app-config';
+import { workerWriteRefusal } from '../worker-state';
 import * as diskUtils from '../../utils/disk';
 import { eventBus } from '../event-bus';
 import {
@@ -1021,6 +1022,60 @@ describe('UploadDeployService', () => {
       expect((err as AppSuspendedError).reason).toBe('store-unreadable');
       expect(admit).not.toHaveBeenCalled();
       expect(fssync.readFileSync(path.join(appsDir, 'frozen', 'index.js'), 'utf8')).toBe('v1');
+    });
+  });
+
+  describe('deploy - a tree a worker refuses (mcp.auth: drop)', () => {
+    const GUARDED = { 'index.html': 'v2', 'drop.yaml': 'name: guarded\nmcp:\n  path: /mcp\n  auth: drop\n' };
+
+    beforeEach(async () => {
+      resetAppConfigService();
+      await getAppConfigService({
+        configDir: path.join(tempDir, 'appconf'),
+        webappsDir: appsDir,
+        refuseWrite: workerWriteRefusal,
+      }).initialize();
+    });
+
+    it('leaves the served folder of an existing app as it was, and publishes nothing', async () => {
+      await service.deploy({ appName: 'guarded', archivePath: await buildArchive('g1', { 'index.html': 'v1' }) });
+      const snapshot = jest.spyOn(rollbackModule, 'captureBeforeRedeploy');
+      const updates: AppUpdatePayload[] = [];
+      const unsub = eventBus.subscribe('app:update', p => void updates.push(p));
+
+      await expect(
+        service.deploy({ appName: 'guarded', archivePath: await buildArchive('g2', GUARDED) })
+      ).rejects.toMatchObject({ code: 'NOT_SUPPORTED_ON_WORKER', feature: 'mcp-auth-drop' });
+      unsub();
+
+      expect(await fs.readFile(path.join(appsDir, 'guarded', 'index.html'), 'utf-8')).toBe('v1');
+      expect(fssync.existsSync(path.join(appsDir, 'guarded', 'drop.yaml'))).toBe(false);
+      expect(updates).toEqual([]);
+      expect(snapshot).not.toHaveBeenCalled();
+      expect(service.isUploading('guarded')).toBe(false);
+    });
+
+    it('registers and writes nothing for a new app', async () => {
+      await expect(
+        service.deploy({ appName: 'guarded', archivePath: await buildArchive('g3', GUARDED) })
+      ).rejects.toMatchObject({ code: 'NOT_SUPPORTED_ON_WORKER' });
+
+      expect(getStateManager().getApp('guarded')).toBeUndefined();
+      expect(await fs.readdir(appsDir)).toEqual([]);
+      expect(isReserved('guarded')).toBe(false);
+    });
+
+    it('lands a tree that asks for no more than is stored', async () => {
+      await service.deploy({ appName: 'guarded', archivePath: await buildArchive('g4', { 'index.html': 'v1' }) });
+      // Stored before the server became a worker.
+      (getAppConfigService() as unknown as { configs: Map<string, unknown> }).configs.set('guarded', {
+        name: 'guarded',
+        mcp: { path: '/mcp', auth: 'drop', source: 'declared' },
+      });
+
+      await service.deploy({ appName: 'guarded', archivePath: await buildArchive('g5', GUARDED) });
+
+      expect(await fs.readFile(path.join(appsDir, 'guarded', 'index.html'), 'utf-8')).toBe('v2');
     });
   });
 

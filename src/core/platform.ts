@@ -30,12 +30,15 @@ import {
   DetectionResult,
   DropYamlConfig,
   AppType,
-  detectMcp,
-  readMcpInputs,
 } from './detector';
 import { getProcfileWebCommand } from './detector/procfile';
 import { BuilderService, getBuilder, resetBuilder } from './builder';
-import { RouterService, RouteConflictError, getRouterService, resetRouterService } from './router';
+import { RouterService, RouteConflictError, getRouterService, resetRouterService, type CaddyReloadOutcome } from './router';
+import type { McpAuthConfig } from './router/router.types';
+import { NotSupportedOnWorkerError, workerWriteRefusal } from './worker-state';
+import { assertTreeMcpStorable, readTreeMcp } from './tree-mcp';
+import { asksForDropGuard } from './detector/mcp-detect';
+import { isDeepStrictEqual } from 'util';
 import { AppRuntime, AppProcessInfo, AppStartSpec, getAppRuntime, resetAppRuntime } from '../managers/runtime';
 import {
   instanceName,
@@ -51,7 +54,13 @@ import {
   resetStateManager,
 } from '../managers/app/state-manager';
 import { SettingsManager, getSettingsManager, resetSettingsManager } from '../managers/settings/settings-manager';
-import { AppConfig, AppConfigService, getAppConfigService, resetAppConfigService } from '../managers/app/app-config';
+import {
+  AppConfig,
+  AppConfigService,
+  getAppConfigService,
+  resetAppConfigService,
+  unreadableRemedy,
+} from '../managers/app/app-config';
 import type {
   AppRelease,
   RestrictedConfigField,
@@ -161,6 +170,7 @@ import {
   AppManifestInvalidError,
   AppNeedsConfigError,
   AppSuspendedError,
+  type AppSuspendedReason,
   needsConfigAction,
   StaleDependenciesError,
   setPlatformOps,
@@ -186,7 +196,16 @@ import {
   validateDomainFormat,
   isLocalhostDomain,
 } from '../utils/domain-validator';
-import { appProvisionKeyName, createApiKey, deleteApiKeysByName, isAdminPrincipalId } from '../api/middleware/auth';
+import {
+  appProvisionKeyName,
+  createApiKey,
+  deleteApiKeysByName,
+  deleteUngrantedProvisionKeys,
+  isAdminPrincipalId,
+  owedKeyRevocations,
+} from '../api/middleware/auth';
+import { revokeAppProvisionKey } from '../api/middleware/provision-key';
+import { printableName } from '../utils/printable-name';
 import { caseVariantsOf, isNameTaken } from './app-names';
 import { isReservedName } from '../managers/runtime/platform-containers';
 import { resetDeployReservations } from './deploy-reservations';
@@ -200,6 +219,10 @@ import {
   parseApiHosts,
   reportDaemonHardening,
 } from './startup-constraints';
+import { WorkerNode } from './worker-node';
+import { describeNode } from './node-description';
+import { loadNodeInstanceId } from './node-instance';
+import { configureNodeRegistry, resetNodeRegistry } from '../managers/node';
 import {
   createContainerExecCommand,
   hasBuildContainer,
@@ -233,10 +256,12 @@ import {
 import { hasEnoughDisk, getMinFreeDiskMb } from '../utils/disk';
 import { getAccessLog, resetAccessLog } from '../managers/access-log/access-log';
 import { getAppGuestManager, resetAppGuests } from '../managers/app-guest';
-import { getSuspensionStore, resetSuspensionStore, type SuspensionRefusal } from '../managers/suspension';
+import { getSuspensionStore, resetSuspensionStore } from '../managers/suspension';
 import {
   refusalForApp,
   refusalForExpansion,
+  holdsApp,
+  hasUnreadableConfig,
   hostClaims,
   childrenOf,
   enforcementTargets,
@@ -910,7 +935,16 @@ type UpdateRefusal =
  */
 type UpdateRefused =
   | { refused: Exclude<UpdateRefusal, 'suspended'>; retryAfterSeconds?: number; suspension?: undefined }
-  | { refused: 'suspended'; suspension: SuspensionRefusal; via?: string; retryAfterSeconds?: undefined };
+  | { refused: 'suspended'; suspension: AppSuspendedReason; via?: string; retryAfterSeconds?: undefined };
+
+/**
+ * The API scopes an app's config grants. The file can be edited by hand: anything
+ * but a list of strings grants nothing.
+ */
+function grantedScopesOf(config: AppConfig | undefined): string[] {
+  const stored: unknown = config?.grantedApiScopes;
+  return Array.isArray(stored) ? stored.filter((scope): scope is string => typeof scope === 'string') : [];
+}
 
 /**
  * The refusal a suspended app's update or redeploy meets, or null. FIRST at
@@ -1024,6 +1058,11 @@ interface UpdateProgress {
   replaced?: boolean;
 }
 
+/** The path Caddy guards for this stored `mcp`, or undefined when it asks for no guard. */
+function mcpGuardPath(mcp: AppConfig['mcp']): string | undefined {
+  return asksForDropGuard(mcp) ? mcp.path : undefined;
+}
+
 /**
  * Whether a parsed drop.yaml makes its folder a monorepo CONTAINER: a group
  * descriptor with at least one `services:` entry, never itself a buildable app.
@@ -1070,6 +1109,8 @@ export class DropPlatform {
   private suspensionAgain = false;
   /** Boot only: the credentials are not loaded yet, so the pass leaves key revocation to `revokeSuspendedKeys`. */
   private keyRevokeDeferred = false;
+  /** Apps whose revocation was asked for while it was deferred: made when the deferral ends. */
+  private readonly deferredRevocations = new Set<string>();
   /** A sweep was requested while one was running: go round once more, it may have missed the new work. */
   private storageSweepAgain = false;
   /** Set when `stop()` begins: the object-storage sweep starts nothing new and winds down. */
@@ -1080,6 +1121,10 @@ export class DropPlatform {
   private gitDeployService: GitDeployService | null = null;
   private uploadDeployService: UploadDeployService | null = null;
   private apiServer: ApiServer | null = null;
+  /** What this node is (`DROP_ROLE`), and everything that follows from it. */
+  private readonly node: WorkerNode;
+  /** This node's id (see node-instance.ts). Null until `start()` has read it, and when its file cannot be used. */
+  private nodeInstanceId: string | null = null;
   private buildLogService: BuildLogService | null = null;
   private logRetention: LogRetentionService | null = null;
   /** Periodic per-app disk accounting (Step 8c). */
@@ -1260,6 +1305,12 @@ export class DropPlatform {
       // the env-resolved list and silently fall back to every interface.
       apiHosts: config?.apiHosts ?? parseApiHosts(process.env.DROP_API_HOST),
     };
+    this.node = new WorkerNode(this.config, config ?? {}, process.env, () => {
+      const service = this.appConfigService;
+      return service?.isInitialized()
+        ? { configs: service.getAllConfigs(), unreadableFiles: service.getUnreadableFiles() }
+        : null;
+    });
     this.eventBus = eventBus;
 
     // Initialize logger (console only initially, file logging enabled after dirs created)
@@ -1281,16 +1332,22 @@ export class DropPlatform {
     this.logger.platformEvent('starting');
     this.logger.info(`Drop root: ${this.config.dropRoot}`, 'CONFIG');
     this.logger.info(`Apps directory: ${this.config.appsDirectory}`, 'CONFIG');
+    for (const { level, message } of this.node.bootNotices(this.config.enableApi)) {
+      this.logger[level](message, 'CONFIG');
+    }
 
     this.eventBus.publish('platform:starting', { config: this.config as unknown as Record<string, unknown> });
 
     try {
-      // Fail-closed startup constraints: docker reachability, signup gate
+      // Fail-closed startup constraints: docker reachability, signup gate. A worker
+      // never refuses to boot over a private address: only the loopback entries are
+      // checked here, and the rest become violations that keep its private listener
+      // closed (see `WorkerNode`).
       await assertStartupConstraints({
         isolation: this.config.isolation,
         allowSignup: this.config.allowSignup,
         enableApiAuth: this.config.enableApiAuth,
-        apiHosts: this.config.enableApi ? this.config.apiHosts : undefined,
+        apiHosts: this.config.enableApi ? this.node.hosts.fatal : undefined,
       });
 
       // Say plainly which Tier B controls the DAEMON is providing. Everything
@@ -1314,6 +1371,7 @@ export class DropPlatform {
       // Enable file logging now that directories exist
       const logDir = path.join(this.config.dropRoot, 'data', 'logs', 'drop-svc');
       this.logger.enableFileLogging(logDir);
+      await this.loadNodeInstance();
 
       // Prune old logs so a long-lived box can't fill its disk (per-app, Caddy,
       // build and platform logs all live under data/logs). Sweeps now + daily.
@@ -1439,6 +1497,7 @@ export class DropPlatform {
       // the environment itself: object storage holds the operator's AWS admin
       // key, so it is available only under container isolation and with API
       // auth on (read live, so a config reload cannot leave it stale).
+      configureNodeRegistry(this.config.dropRoot, { ownInstanceId: () => this.nodeInstanceId });
       this.objectStorage = configureObjectStorage(this.config.dropRoot, () => ({
         isolation: this.config.isolation === 'docker' ? 'docker' : 'none',
         authEnabled: this.config.enableApiAuth,
@@ -1696,6 +1755,7 @@ export class DropPlatform {
     }
     resetObjectStorageProvisioner();
     resetStorageCredentialStore();
+    resetNodeRegistry();
     this.objectStorage = null;
 
     // Stop Caddy server
@@ -2174,6 +2234,13 @@ export class DropPlatform {
     await this.ensureFiles(dataDir);
   }
 
+  /** Reads this node's id, minting it on the first boot. Never fails the boot: an unusable file is a warning. */
+  private async loadNodeInstance(): Promise<void> {
+    this.nodeInstanceId = await loadNodeInstanceId(this.config.dropRoot, (message) =>
+      this.logger.warn(message, 'CONFIG')
+    );
+  }
+
   private async ensureFiles(dataDir: string): Promise<void> {
     // 1. Create encryption.key if it doesn't exist
     const encryptionKeyPath = path.join(dataDir, 'drop-svc', 'encryption.key');
@@ -2433,13 +2500,7 @@ backup:
     this.logger.info('Settings manager initialized', 'CONFIG');
 
     // Initialize app config service for per-app config files
-    const appConfigDir = path.join(this.config.dropRoot, 'data', 'appconf', 'webapps');
-    this.appConfigService = getAppConfigService({
-      configDir: appConfigDir,
-      webappsDir: this.config.appsDirectory,
-    });
-    await this.appConfigService.initialize();
-    this.logger.info(`App config service initialized (${this.appConfigService.getAllConfigs().length} configs loaded)`, 'CONFIG');
+    const appConfigService = await this.openAppConfigService();
 
     // Initialize secret manager for encrypted app secrets
     const secretStorePath = path.join(this.config.dropRoot, 'data', 'drop-svc', 'secrets.json');
@@ -2551,7 +2612,7 @@ backup:
     // app to slot `a`; only an app whose current release records slot `b` —
     // after a zero-downtime cutover — needs telling, and must be told before
     // anything below asks the runtime about it by name.
-    for (const cfg of this.appConfigService.getAllConfigs()) {
+    for (const cfg of appConfigService.getAllConfigs()) {
       const slot = cfg.runtimeSlot ?? cfg.currentRelease?.instance;
       if (slot === 'b') this.runtime.setLiveInstance(cfg.name, 'b');
     }
@@ -2599,6 +2660,7 @@ backup:
     // a suspended app goes BEFORE Caddy starts (it serves the on-disk Caddyfile from
     // its first moment). Needs the runtime, the reconciled state and the router; the
     // Caddyfile itself is not touched (see enforceSuspensionsAtBoot).
+    await this.clearLiftedConfigHolds();
     await this.enforceSuspensionsAtBoot();
 
     // Initialize Caddy server (for hostname-based routing)
@@ -2649,6 +2711,28 @@ backup:
   }
 
   /**
+   * Sets `appConfigService` before loading (`stop()` releases the singleton only when
+   * it is set), and hands it back loaded.
+   */
+  private async openAppConfigService(): Promise<AppConfigService> {
+    // An instance left by a load that threw, on a platform that was never stopped,
+    // would otherwise be handed back here, with its own folder and its own hook.
+    resetAppConfigService();
+    this.appConfigService = getAppConfigService({
+      configDir: path.join(this.config.dropRoot, 'data', 'appconf', 'webapps'),
+      webappsDir: this.config.appsDirectory,
+      // A worker's private door depends on what the apps use, so a write re-runs its
+      // gate. Before the API server exists there is no door to move.
+      onChange: this.node.isWorker ? () => this.apiServer?.reevaluate() : undefined,
+      // And it takes no write that asks for more of what it does not support.
+      refuseWrite: this.node.isWorker ? workerWriteRefusal : undefined,
+    });
+    await this.appConfigService.initialize();
+    this.logger.info(`App config service initialized (${this.appConfigService.getAllConfigs().length} configs loaded)`, 'CONFIG');
+    return this.appConfigService;
+  }
+
+  /**
    * Start the REST API server
    */
   private async startApiServer(): Promise<void> {
@@ -2660,7 +2744,7 @@ backup:
 
     this.apiServer = createApiServer({
       port: this.config.apiPort,
-      hosts: this.config.apiHosts,
+      listen: this.node.listenConfig((level, message) => this.logger[level](message, 'API')),
       credentialsPath,
       enableAuth: this.config.enableApiAuth,
       allowSignup: this.config.allowSignup,
@@ -2692,6 +2776,7 @@ backup:
     // The credentials are loaded and nothing is listening yet: the one window in which a
     // suspended app's minted key can be revoked before any request can use it.
     await this.revokeSuspendedKeys();
+    await this.revokeUngrantedKeys();
     await this.apiServer.start();
 
     // Expose restart/start orchestration to the API routes via the
@@ -2720,9 +2805,23 @@ backup:
       quiesce: (ms) => this.quiesce(ms),
       resumeFromQuiesce: () => this.resumeFromQuiesce(),
       isQuiesced: () => this.isQuiesced(),
+      nodeStatus: () =>
+        describeNode(
+          this.node.status(this.apiServer?.getPrivateListenerStatus(), this.apiServer?.getRefusalCounts()),
+          {
+            isolation: this.config.isolation,
+            domainSuffix: this.config.domainSuffix || 'localhost',
+            instanceId: this.nodeInstanceId,
+          }
+        ),
     });
 
-    this.logger.info(`API server running on ${this.config.apiHosts.join(', ')} port ${this.config.apiPort}`, 'API');
+    // Loopback is up and the ops are wired: a worker may now try its private
+    // door. Never rejects, and a refusal there is not a failed boot.
+    await this.apiServer.reevaluate();
+
+    // A worker's private addresses are not necessarily listening: the private listener logs its own state.
+    this.logger.info(`API server running on ${this.node.hosts.fatal.join(', ')} port ${this.config.apiPort}`, 'API');
     if (this.config.enableApiAuth) {
       this.logger.info('API authentication: ENABLED', 'API');
       await this.writeLocalCliKey();
@@ -4240,7 +4339,7 @@ backup:
 
     // Per-user quota (mirrors the Postgres DB quota).
     const ownerUserId = this.stateManager?.getApp(appName)?.userId;
-    const redisQuota = this.checkRedisQuota(ownerUserId);
+    const redisQuota = await this.checkRedisQuota(ownerUserId);
     if (!redisQuota.allowed) {
       this.logger.warn(
         `Redis quota reached for user ${ownerUserId} (${redisQuota.used}/${redisQuota.limit}), ` +
@@ -4261,11 +4360,23 @@ backup:
   }
 
   /**
+   * Whether an app's owner is an admin, whom no per-user service quota limits.
+   * The path covers a boot-time start, before the API has loaded the store.
+   */
+  private isAdminOwner(ownerUserId: string): Promise<boolean> {
+    return isAdminPrincipalId(ownerUserId, this.credentialsStorePath());
+  }
+
+  /**
    * Postgres per-user database quota. Extracted from what used to be an
    * inline branch in handleStartApp so a future attach route (DROP-151 Phase
    * 2) can refuse explicitly instead of the deploy path's own silent
    * warn-and-skip. Never throws; handleStartApp's behaviour on `allowed:
    * false` is unchanged — it still just skips provisioning and logs.
+   *
+   * The limit is on NEW databases: an app that already has one always passes,
+   * or a redeploy by an owner at the limit would start it without the
+   * `DATABASE_URL` of the database it is using.
    *
    * Deliberately a TRUTHY test on `ownerUserId`, not `!== undefined` — an
    * ownerless app (a `DROP_API_KEY`/`cli-local` deploy) skips this quota
@@ -4275,12 +4386,15 @@ backup:
    * Neither is a decision this change makes — see the extension-catalog
    * plan's open question 1. Preserve this divergence; do not normalise it.
    */
-  private checkDbQuota(
-    ownerUserId: string | undefined
-  ): { allowed: true } | { allowed: false; used: number; limit: number } {
+  private async checkDbQuota(
+    ownerUserId: string | undefined,
+    appName: string
+  ): Promise<{ allowed: true } | { allowed: false; used: number; limit: number }> {
     if (!ownerUserId || this.config.maxDbsPerUser <= 0 || !this.dbProvisioner) {
       return { allowed: true };
     }
+    if (this.dbProvisioner.isProvisioned(appName)) return { allowed: true };
+    if (await this.isAdminOwner(ownerUserId)) return { allowed: true };
     const used = (this.stateManager?.getAllApps() ?? []).filter(
       (a) => a.userId === ownerUserId && this.dbProvisioner!.isProvisioned(a.name)
     ).length;
@@ -4298,12 +4412,13 @@ backup:
    * quota (shared across every ownerless app on the box). Do not normalise
    * the two checks to agree.
    */
-  private checkRedisQuota(
+  private async checkRedisQuota(
     ownerUserId: string | undefined
-  ): { allowed: true } | { allowed: false; used: number; limit: number } {
+  ): Promise<{ allowed: true } | { allowed: false; used: number; limit: number }> {
     if (ownerUserId === undefined || this.config.maxRedisPerUser <= 0 || !this.redisProvisioner) {
       return { allowed: true };
     }
+    if (await this.isAdminOwner(ownerUserId)) return { allowed: true };
     const used = (this.stateManager?.getAllApps() ?? []).filter(
       (a) => a.userId === ownerUserId && this.redisProvisioner!.isProvisioned(a.name)
     ).length;
@@ -4327,6 +4442,7 @@ backup:
     if (!ownerUserId || this.config.maxObjectStoragePerUser <= 0 || !this.objectStorage) {
       return { allowed: true };
     }
+    if (await this.isAdminOwner(ownerUserId)) return { allowed: true };
     // The provisioner's own count, shared with the dashboard's display: it
     // includes buckets kept by a keepData delete, which no longer have an app
     // to be counted through but still bill the operator.
@@ -4904,7 +5020,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     actor?: DeployActorInfo,
     /** True only for the watcher's ready scan at boot; see bootCurrentChildren. */
     incidentalFirstSight = false
-  ): Promise<void | { suspended: SuspensionRefusal; via?: string }> {
+  ): Promise<void | { suspended: AppSuspendedReason; via?: string }> {
     // A suspended `repoName` is a plain app whose tree now looks like a
     // container, and a suspended MEMBER of its group freezes the group (see
     // suspension-policy): expanding either would create, build and start
@@ -4914,7 +5030,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     // record the expansion as a success. Checked again at each point below
     // where an await has passed, because a suspension can land mid-expansion.
     let heldGroup: { group: string; trusted: boolean } | null = null;
-    const containerStopped = (): { suspended: SuspensionRefusal; via?: string } | null => {
+    const containerStopped = (): { suspended: AppSuspendedReason; via?: string } | null => {
       // Own record first, then (once the group is known) its members and a record
       // that is the group's very NAME. Asked by group because a folder-dropped
       // container is never in state, so the container-keyed rules cannot see it.
@@ -4923,9 +5039,14 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
         (heldGroup ? refusalForExpansion(repoName, heldGroup.group, heldGroup.trusted).verdict : null);
       return verdict ? { suspended: verdict.reason, ...(verdict.via !== undefined ? { via: verdict.via } : {}) } : null;
     };
+    // Why, for the log: a hold for a config that could not be loaded is not a suspension.
+    const why = (stopped: { suspended: AppSuspendedReason; via?: string }, suspension: string): string =>
+      stopped.suspended === 'config-unreadable'
+        ? `the config of '${stopped.via ?? repoName}' could not be loaded`
+        : suspension;
     const stoppedAtEntry = containerStopped();
     if (stoppedAtEntry) {
-      this.logger.info(`Not expanding '${repoName}': app is suspended`, 'MONOREPO');
+      this.logger.info(`Not expanding '${repoName}': ${why(stoppedAtEntry, 'app is suspended')}`, 'MONOREPO');
       return stoppedAtEntry;
     }
     const group = (config.group || config.name || repoName).trim();
@@ -5099,13 +5220,28 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
       // would break every folder-dropped group.
       return a.userId !== undefined;
     });
-    if (groupClaimant && groupClaimant.userId !== containerOwner) {
+    // For an untrusted container a member that is not its owner's, and whose config (which
+    // would say who made it) could not be loaded, is a rival too. Asked apart: the find
+    // above stops at the first claimant.
+    const unloadedRival = containerTrusted
+      ? undefined
+      : this.stateManager
+          ?.getAllApps()
+          .find(
+            (a) =>
+              a.name !== repoName &&
+              sameName(a.group, group) &&
+              a.userId !== containerOwner &&
+              hasUnreadableConfig(a.name)
+          );
+    const rivalClaim = groupClaimant && groupClaimant.userId !== containerOwner ? groupClaimant : unloadedRival;
+    if (rivalClaim) {
       this.logger.error(
         `Refusing monorepo group '${group}' for '${repoName}': the name is already held by ` +
-          `'${groupClaimant.name}', which belongs to a different owner.`,
+          `'${rivalClaim.name}', which belongs to a different owner.`,
         'MONOREPO'
       );
-      this.warnIfOperatorRefused(repoName, group, groupClaimant.name);
+      this.warnIfOperatorRefused(repoName, group, rivalClaim.name);
       throw new Error(
         `Monorepo group '${group}' is already in use by another account. ` +
           'Choose a different `group:` in drop.yaml.'
@@ -5131,7 +5267,9 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     const newGroupConflict = expansion.hasMembers
       ? undefined
       : expansion.verdict
-        ? `the name is a suspension record (${expansion.verdict.via})`
+        ? expansion.verdict.reason === 'config-unreadable'
+          ? `the app of that name ('${expansion.verdict.via}') has a config that could not be loaded`
+          : `the name is a suspension record (${expansion.verdict.via})`
         : expansion.hostOwner !== undefined
           ? `its host is already held by '${expansion.hostOwner}'`
           : undefined;
@@ -5146,10 +5284,8 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     heldGroup = { group, trusted: containerTrusted };
     const stoppedByGroup = containerStopped();
     if (stoppedByGroup) {
-      this.logger.info(
-        `Not expanding '${repoName}': group '${group}' is held by the suspension of '${stoppedByGroup.via ?? repoName}'`,
-        'MONOREPO'
-      );
+      const held = why(stoppedByGroup, `the suspension of '${stoppedByGroup.via ?? repoName}'`);
+      this.logger.info(`Not expanding '${repoName}': group '${group}' is held: ${held}`, 'MONOREPO');
       return stoppedByGroup;
     }
 
@@ -5169,7 +5305,8 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     }
     const stoppedBeforeTag = containerStopped();
     if (stoppedBeforeTag) {
-      this.logger.info(`Not expanding '${repoName}': app was suspended during the expansion`, 'MONOREPO');
+      const reason = why(stoppedBeforeTag, 'app was suspended during the expansion');
+      this.logger.info(`Not expanding '${repoName}': ${reason}`, 'MONOREPO');
       return stoppedBeforeTag;
     }
     if (this.stateManager?.hasApp(repoName)) {
@@ -5247,8 +5384,11 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
         // fire once the watcher is running.
         if (!existing && (await this.entryExists(childPath))) {
           this.logger.warn(
-            `Skipping service '${svcName}': '${childPath}' already exists on disk with no app ` +
-              `config to vouch for it; refusing to delete it. Remove it manually if it is stale.`,
+            refusalForApp(childName)?.reason === 'config-unreadable'
+              ? `Skipping service '${svcName}': the config of '${childName}' could not be loaded ` +
+                  `(data/appconf/webapps); ${unreadableRemedy(childName)}. Keep the folder.`
+              : `Skipping service '${svcName}': '${childPath}' already exists on disk with no app ` +
+                  `config to vouch for it; refusing to delete it. Remove it manually if it is stale.`,
             'MONOREPO'
           );
           continue;
@@ -5357,11 +5497,16 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
         // suspension does not leave new, unbuilt source behind.
         const stoppedBeforeCopy = containerStopped();
         if (stoppedBeforeCopy) {
-          this.logger.info(`Not expanding '${repoName}': app was suspended during the expansion`, 'MONOREPO');
+          const reason = why(stoppedBeforeCopy, 'app was suspended during the expansion');
+          this.logger.info(`Not expanding '${repoName}': ${reason}`, 'MONOREPO');
           return stoppedBeforeCopy;
         }
-        if (suspendedUpdateRefusal(childName)) {
-          this.logger.info(`Skipping service '${svcName}': '${childName}' is suspended`, 'MONOREPO');
+        const childRefused = suspendedUpdateRefusal(childName);
+        if (childRefused) {
+          this.logger.info(
+            `Skipping service '${svcName}': '${childName}' is refused (${childRefused.suspension})`,
+            'MONOREPO'
+          );
           continue;
         }
 
@@ -5749,6 +5894,25 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
       return;
     }
 
+    // An app whose config could not be loaded is not onboarded: that would give it
+    // a fresh config and serve it without its rules. It is registered only if
+    // nothing lists it yet, so that it can be seen and deleted. Ahead of the
+    // drop.yaml read, so a container is not expanded either.
+    if (hasUnreadableConfig(payload.name)) {
+      this.watcher?.markAppKnown(payload.name);
+      this.logger.warn(
+        `Not deploying '${payload.name}': its config could not be loaded (data/appconf/webapps). ` +
+          `To fix it, ${unreadableRemedy(payload.name)}.`,
+        'CONFIG'
+      );
+      if (this.stateManager && !this.stateManager.getApp(payload.name)) {
+        const type = (payload.type || 'unknown') as AppConfig['type'];
+        await this.stateManager.registerApp(payload.name, payload.path, type);
+      }
+      await this.markConfigUnreadable(payload.name);
+      return;
+    }
+
     // Decided BEFORE the drop.yaml is read, so a container-shaped tree under a
     // suspended name is not intercepted and expanded into children either.
     const suspendedHere = suspendedUpdateRefusal(payload.name) !== null;
@@ -6003,6 +6167,8 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
       // must not escape and leave the app wedged in appsInProgress — the catch
       // below releases the guard. (The success path intentionally keeps the
       // guard and hands off to handleStartApp, which owns the final release.)
+      // On a worker, before anything is written or built (#448).
+      await this.assertMcpStorable(appName, appPath);
       if (this.stateManager) {
         await this.stateManager.setAppStatus(appName, 'building');
       }
@@ -6022,25 +6188,10 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
         | 'static'
         | 'docker'
         | 'unknown';
-      // MCP endpoint (Step 11). Resolved on every build so removing the
-      // dependency or the `mcp:` block clears it — hence the explicit
-      // `undefined`, which is how pendingPromotion is cleared too.
-      //
-      // ROUTING READS THIS. `handleConfigureRoute` emits a Caddy forward_auth
-      // guard when `source === 'declared' && auth === 'drop'`, and `mcp.path`
-      // is rendered into the generated Caddyfile — so it must stay
-      // MCP_PATH_REGEX-validated at the parser, and any future writer of this
-      // field (an API setter, an MCP tool) inherits that requirement.
-      const mcpEndpoint = detectMcp(
-        await readMcpInputs(appPath, (await parseDropYaml(appPath)).config?.mcp)
-      );
+      // `mcp` is not stored here but just before the start (applyMcp), so that a
+      // failed build changes neither it nor the guard of a version still serving.
       if (this.appConfigService) {
-        await this.appConfigService.updateConfig(appName, {
-          type: detectedType,
-          mcp: mcpEndpoint
-            ? { path: mcpEndpoint.path, auth: mcpEndpoint.auth, source: mcpEndpoint.source }
-            : undefined,
-        });
+        await this.appConfigService.updateConfig(appName, { type: detectedType });
       }
       if (this.stateManager) {
         await this.stateManager.updateApp(appName, { type: detectedType });
@@ -6561,7 +6712,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
 
         const appState = this.stateManager?.getApp(appName);
         const ownerUserId = appState?.userId;
-        const dbQuota = this.checkDbQuota(ownerUserId);
+        const dbQuota = await this.checkDbQuota(ownerUserId, appName);
         if (!dbQuota.allowed) {
           this.logger.warn(
             `DB quota reached for user ${ownerUserId} (${dbQuota.used}/${dbQuota.limit}), ` +
@@ -6590,6 +6741,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
         redisEnvVars,
         buildOutputDir
       );
+      await (await this.applyMcp(appName, appPath, port))();
       await this.noteRuntimeLogStart(appName);
       const status = await this.startInstance(spec);
 
@@ -6761,14 +6913,73 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
   }
 
   /**
-   * The add gate: whether a RECORD holds the app, read as the start gate reads it
-   * (a case variant counts; an unreadable store does not, so it keeps adding).
+   * The add gate: whether a RECORD or an unloadable config holds the app, read as
+   * the start gate reads it (a case variant counts; an unreadable store does not,
+   * so it keeps adding).
    * Synchronous, so it can sit directly in front of the write.
    */
   private isRouteWithheld(appName: string): boolean {
-    if (refusalForApp(appName)?.reason !== 'record') return false;
-    this.logger.info(`Not routing ${appName}: it is suspended`, 'ROUTER');
+    const reason = refusalForApp(appName)?.reason;
+    if (!holdsApp(reason)) return false;
+    this.logger.info(`Not routing ${appName}: it is held (${reason})`, 'ROUTER');
     return true;
+  }
+
+  /**
+   * The guard Caddy is to put on the app's MCP endpoint, as this stored `mcp` asks
+   * for it. `mcp.path` is rendered into the generated Caddyfile, so it must stay
+   * MCP_PATH_REGEX-validated at the parser, and any future writer of the field (an
+   * API setter, an MCP tool) inherits that requirement.
+   */
+  private mcpGuardFor(appName: string, mcpConfig: AppConfig['mcp']): McpAuthConfig | undefined {
+    // DROP-guarded MCP endpoint (Step 11, PR 2b). `source: 'declared'` AND
+    // `auth: 'drop'` — the same pair the verify endpoint requires, so the
+    // Caddy guard and the gateway can never disagree about which apps are
+    // protected. Inference is deliberately excluded: enrolling an app into a
+    // login gate because it depends on the MCP SDK is a decision its owner
+    // never made.
+    const apiPortUsable = Number.isInteger(this.config.apiPort) && this.config.apiPort > 0;
+    if (asksForDropGuard(mcpConfig) && !apiPortUsable) {
+      // `apiPort` comes from parseInt(env), and `??` does not catch NaN. A
+      // `forward_auth localhost:NaN` fails to parse the WHOLE Caddyfile, not
+      // just this block — every site on the box loses its config. Refuse the
+      // guard instead, and say so: an app that asked to be protected and is
+      // not must never be silent.
+      this.logger.error(
+        `App '${appName}' declares mcp.auth: drop but the API port is not usable ` +
+          `(${String(this.config.apiPort)}); refusing to emit the auth guard. ` +
+          'Its MCP endpoint is NOT protected.',
+        'ROUTER'
+      );
+    }
+    const mcpGuard =
+      asksForDropGuard(mcpConfig) && apiPortUsable
+        ? {
+            path: mcpConfig.path,
+            appName,
+            // 127.0.0.1, not `localhost`: on an IPv6-preferring resolver
+            // `localhost` is ::1, which a Node listener bound to 0.0.0.0 does
+            // not serve. Go's dialer usually falls back, but this removes the
+            // dependency on that.
+            verifyUpstream: `127.0.0.1:${this.config.apiPort}`,
+          }
+        : undefined;
+
+    if (mcpGuard && this.config.isolation !== 'docker') {
+      // The guard lives only in Caddy. Outside docker isolation an app binds
+      // its own port on the host, so the endpoint stays reachable directly on
+      // that port with no OAuth at all. Under docker, containers publish to
+      // 127.0.0.1 only and inter-container traffic is disabled, which closes
+      // it. Emit the guard either way — an edge control beats none — but do
+      // not let an operator believe it is complete.
+      this.logger.warn(
+        `App '${appName}' has a DROP-guarded MCP endpoint, but this platform is not in ` +
+          'docker isolation: the app port is reachable directly, bypassing the guard.',
+        'ROUTER'
+      );
+    }
+
+    return mcpGuard;
   }
 
   /**
@@ -6893,6 +7104,15 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
       let acceptedCustomDomains: string[] = [];
       const refusedHostnames: string[] = [];
       if (hasCustomDomains && this.appConfigService) {
+        // While ANY app config is unreadable a domain may be that app's, and its file can
+        // no longer say so: an app gets only the ones its own config already holds.
+        const frozen = this.appConfigService.getUnreadableFiles().length > 0;
+        const held = new Set(
+          [defaultHostname, ...(appConfig?.domains ?? []), appConfig?.customDomainVerified?.domain ?? ''].map((d) =>
+            d.toLowerCase()
+          )
+        );
+        const withheld: string[] = [];
         acceptedCustomDomains = domains.filter((d) => {
           // The platform's OWN host is not in `owners` — it is not an app — so
           // it read as unclaimed, and unclaimed means available. A tenant
@@ -6921,8 +7141,19 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
             refusedHostnames.push(d);
             return false;
           }
+          if (frozen && !held.has(d.toLowerCase())) {
+            withheld.push(d);
+            return false;
+          }
           return true;
         });
+        if (withheld.length > 0) {
+          this.logger.warn(
+            `Not giving ${appName} the new domain(s) ${withheld.join(', ')}: an app config could not be loaded ` +
+              "(data/appconf/webapps), so they may be another app's. Repair or remove that file, then redeploy.",
+            'ROUTER'
+          );
+        }
         domains = acceptedCustomDomains.length > 0 ? acceptedCustomDomains : [defaultHostname];
         // A refused name that was routed before this rule must stop being served.
         for (const hostname of refusedHostnames) await this.pruneRoute(appName, hostname);
@@ -6998,53 +7229,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
             }
           : undefined;
 
-      // DROP-guarded MCP endpoint (Step 11, PR 2b). `source: 'declared'` AND
-      // `auth: 'drop'` — the same pair the verify endpoint requires, so the
-      // Caddy guard and the gateway can never disagree about which apps are
-      // protected. Inference is deliberately excluded: enrolling an app into a
-      // login gate because it depends on the MCP SDK is a decision its owner
-      // never made.
-      const mcpConfig = this.appConfigService?.getConfig(appName)?.mcp;
-      const apiPortUsable = Number.isInteger(this.config.apiPort) && this.config.apiPort > 0;
-      if (mcpConfig?.source === 'declared' && mcpConfig.auth === 'drop' && !apiPortUsable) {
-        // `apiPort` comes from parseInt(env), and `??` does not catch NaN. A
-        // `forward_auth localhost:NaN` fails to parse the WHOLE Caddyfile, not
-        // just this block — every site on the box loses its config. Refuse the
-        // guard instead, and say so: an app that asked to be protected and is
-        // not must never be silent.
-        this.logger.error(
-          `App '${appName}' declares mcp.auth: drop but the API port is not usable ` +
-            `(${String(this.config.apiPort)}); refusing to emit the auth guard. ` +
-            'Its MCP endpoint is NOT protected.',
-          'ROUTER'
-        );
-      }
-      const mcpGuard =
-        mcpConfig?.source === 'declared' && mcpConfig.auth === 'drop' && apiPortUsable
-          ? {
-              path: mcpConfig.path,
-              appName,
-              // 127.0.0.1, not `localhost`: on an IPv6-preferring resolver
-              // `localhost` is ::1, which a Node listener bound to 0.0.0.0 does
-              // not serve. Go's dialer usually falls back, but this removes the
-              // dependency on that.
-              verifyUpstream: `127.0.0.1:${this.config.apiPort}`,
-            }
-          : undefined;
-
-      if (mcpGuard && this.config.isolation !== 'docker') {
-        // The guard lives only in Caddy. Outside docker isolation an app binds
-        // its own port on the host, so the endpoint stays reachable directly on
-        // that port with no OAuth at all. Under docker, containers publish to
-        // 127.0.0.1 only and inter-container traffic is disabled, which closes
-        // it. Emit the guard either way — an edge control beats none — but do
-        // not let an operator believe it is complete.
-        this.logger.warn(
-          `App '${appName}' has a DROP-guarded MCP endpoint, but this platform is not in ` +
-            'docker isolation: the app port is reachable directly, bypassing the guard.',
-          'ROUTER'
-        );
-      }
+      const mcpGuard = this.mcpGuardFor(appName, this.appConfigService?.getConfig(appName)?.mcp);
 
       // Reserved-hostname guard on the FINAL domain list, whatever produced
       // it. The custom-domain branch above already runs requested `domains`
@@ -7467,7 +7652,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     // add gate keeps that deploy from writing one). The exact attribution.
     if (isStillEnforced(appName)) {
       await this.router?.removeRoutesForApp(appName);
-      this.logger.info(`Withdrew the routes of ${appName}: it is suspended`, 'ROUTER');
+      this.logger.info(`Withdrew the routes of ${appName}: it is held (${refusalForApp(appName)?.reason})`, 'ROUTER');
       return;
     }
     // Not isBusy: an upload writes the folder, never a route, and refusing here
@@ -8756,6 +8941,15 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     }
 
     const isContainer = (await this.groupClassOf(appState, appPath)) === 'container';
+    // A hold on the container's GROUP stops its expansion, which would accept the
+    // redeploy and then drop it.
+    if (isContainer) {
+      const held = refusalForExpansion(appName, appState.group ?? appName, appState.groupTrusted === true);
+      if (held.verdict && held.hasMembers) {
+        const { reason, via } = held.verdict;
+        return redeployRefusalOf(appName, { refused: 'suspended', suspension: reason, via });
+      }
+    }
     const kind = appState.gitSource ? 'git' : isContainer ? 'container' : 'files';
     if (kind === 'git') {
       if (!this.gitDeployService?.isAvailable()) {
@@ -9063,6 +9257,9 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
       // M5.1 deploy transaction: keep old version serving while the new build
       // runs. Only stop the old process after a successful build — on failure,
       // restore the `running` status so the old version stays live.
+      // On a worker, before anything is written or built (#448): the catch below
+      // leaves a running app serving.
+      await this.assertMcpStorable(appName, appPath);
       await this.stateManager!.setAppStatus(appName, 'building');
 
       // Re-detect and rebuild the app
@@ -9201,6 +9398,8 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
       // version still serves: a failed pull must fail the deploy BEFORE the
       // replace, not leave the app with no instance at all (#420).
       await this.runtime!.prepareStart?.(detection.type);
+      // The MCP guard goes on while the old version still serves (see applyMcp).
+      const finishMcp = await this.applyMcp(appName, buildPath);
       this.logger.info(`Replacing ${appName}'s process (if any) with the new build...`, 'UPDATE');
       // The last refusal that leaves the old version SERVING: a suspension that
       // landed during the build is caught here, with nothing awaited between
@@ -9229,6 +9428,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
         detection,
         buildResult.outputPath ?? undefined
       );
+      await finishMcp();
       await this.noteRuntimeLogStart(appName);
       const status = await this.startInstance(spec);
 
@@ -9559,7 +9759,31 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     let started = false;
     let persisted = false;
     const previousOutput = this.appConfigService?.getConfig(appName)?.outputDirectory;
+    // The MCP guard moves with the traffic, in the same Caddy load. The stored
+    // value is never weaker than what may be serving: a guard is stored before
+    // the switch, its removal only after it.
+    const previousMcp = this.appConfigService?.getConfig(appName)?.mcp;
+    let nextMcp: { mcp: AppConfig['mcp'] } | undefined; // set only when it changes
+    let storesFirst = false;
+    let guardMoves = false;
+    // A guard the new version asks for goes with every switch, changed or not.
+    const guardPatch = (mcp: AppConfig['mcp']): [] | [{ mcpAuth: McpAuthConfig | null }] => {
+      const guard = this.mcpGuardFor(appName, mcp);
+      if (guard) return [{ mcpAuth: guard }];
+      return guardMoves ? [{ mcpAuth: null }] : [];
+    };
     try {
+      const read = await readTreeMcp(targetPath);
+      const asked = read ? read.mcp : previousMcp;
+      if (mcpGuardPath(asked) !== undefined && !this.mcpGuardFor(appName, asked)) {
+        throw new CutoverError('The MCP endpoint cannot be guarded: the API port is not usable', false);
+      }
+      if (read && this.appConfigService?.getConfig(appName) && !isDeepStrictEqual(previousMcp, read.mcp)) {
+        this.appConfigService.assertWritable(appName, { mcp: read.mcp });
+        nextMcp = read;
+        storesFirst = mcpGuardPath(read.mcp) !== undefined;
+        guardMoves = mcpGuardPath(previousMcp) !== mcpGuardPath(read.mcp);
+      }
       spec = (await this.buildFreshStartSpec(appName, targetPath, detection, outputPath, newPort)).spec;
       spec.instance = newInstance;
       // A leftover of the idle slot (an earlier cutover that died) must go.
@@ -9582,13 +9806,14 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
       await this.appConfigService?.updateConfig(appName, {
         port: newPort,
         ...(outputPath ? { outputDirectory: outputPath } : {}),
+        ...(storesFirst ? { mcp: nextMcp!.mcp } : {}),
       });
       persisted = true;
 
       // Again: the writes above are awaits. Throwing here rolls the config back
       // below; traffic has not moved.
       this.gateBeforeSwap(appName, ctx);
-      const switched = await this.router?.setUpstream(appName, `localhost:${newPort}`);
+      const switched = await this.router?.setUpstream(appName, `localhost:${newPort}`, ...guardPatch(nextMcp ? nextMcp.mcp : previousMcp));
       if (switched?.outcome === 'rejected') {
         throw new CutoverError('Caddy rejected the config that switched traffic to the new version', false);
       }
@@ -9601,18 +9826,29 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
         await this.appConfigService
           ?.updateConfig(appName, { port: oldPort, outputDirectory: previousOutput })
           .catch(() => undefined);
+        // Its own write: a worker refuses to restore a guard, and that must not lose the port.
+        if (storesFirst) {
+          await this.appConfigService?.updateConfig(appName, { mcp: previousMcp }).catch(() => undefined);
+        }
       }
       if (started) await runtime.delete(newRef).catch(() => undefined);
       if (this.usedPorts.get(newPort) === appName) this.usedPorts.delete(newPort);
       // A suspension is not a failed cutover: the caller settles it, rather than
       // failCutover writing 'errored' and putting 'running' and the prober back.
-      if (refusalCauseOf(error)) throw error;
+      // A worker's refusal reaches the caller as itself.
+      if (refusalCauseOf(error) || error instanceof NotSupportedOnWorkerError) throw error;
       return { ok: false, error, healthCheckPath: spec?.healthCheckPath };
     }
 
     // Traffic is on the new instance. Let in-flight requests to the old one
     // finish, then remove it.
     this.cutovers.delete(appName);
+    if (nextMcp) this.logGuardChange(appName, mcpGuardPath(previousMcp), mcpGuardPath(nextMcp.mcp));
+    if (nextMcp && !storesFirst) {
+      await this.appConfigService
+        ?.updateConfig(appName, { mcp: nextMcp.mcp })
+        .catch((err) => this.logger.warn(`Could not store the mcp setting of ${appName}`, 'CUTOVER', err));
+    }
     await new Promise((resolve) => setTimeout(resolve, this.cutoverDrainMs()));
     // Not replaceLiveProcess: that is app-addressed and fails on survival; this
     // is slot-addressed and best-effort, traffic having already switched.
@@ -10040,6 +10276,8 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
       if (toolchainId && (await store.snapshotIsStale(appName, toolchainId))) {
         throw new StaleDependenciesError(appName);
       }
+      // And so would an `mcp` this node refuses (see assertMcpStorable).
+      await store.inSnapshot(appName, (tree) => this.assertMcpStorable(appName, tree));
 
       // Before restoreInto too: a failed pull refuses the rollback rather than
       // leaving the restored tree under the old, still-running instance (#423).
@@ -10113,6 +10351,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     }
     // Before either branch: the one that cannot cut over rotates the releases first.
     await this.assertDependenciesCurrent(appName, release.path);
+    await this.assertMcpStorable(appName, release.path);
     const meta = await this.releaseRollbackMeta(appName, release);
 
     const oldPort = await this.cutoverEligibility(appName, release.path);
@@ -10179,6 +10418,116 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     if (!this.detector || !this.runtime?.prepareStart) return;
     const detection = await this.detector.detect(appPath, { silent: true });
     await this.runtime.prepareStart(detection.type);
+  }
+
+  /**
+   * Throws, before anything is built, taken down or recorded, when the store would
+   * refuse the tree's `mcp`: a worker takes no more than is stored.
+   */
+  private async assertMcpStorable(appName: string, treePath: string): Promise<void> {
+    await assertTreeMcpStorable(appName, treePath, this.appConfigService);
+  }
+
+  /**
+   * The `mcp` step of every in-place start, after the build. Call it while the old
+   * version is still up, and run what it returns once that is down.
+   *
+   * A tree that asks for a DROP guard does not start until every route of the app
+   * carries it and Caddy has them, whatever is stored. A new or unchanged guard goes
+   * on at once, so a refusal costs no downtime; a changed path or a removal waits for
+   * the old version to be gone. A removal never fails a start. A cutover does its own
+   * (see cutoverTo).
+   */
+  private async applyMcp(appName: string, treePath: string, port?: number): Promise<() => Promise<void>> {
+    const read = await readTreeMcp(treePath);
+    const config = this.appConfigService?.getConfig(appName);
+    const previous = config?.mcp;
+    const next = read ? read.mcp : previous; // an unparseable drop.yaml keeps the stored one
+    const was = mcpGuardPath(previous);
+    const asks = mcpGuardPath(next);
+    if (asks !== undefined && (was === undefined || was === asks)) {
+      await this.guardRoutes(appName, treePath, next, port);
+      this.logGuardChange(appName, was, asks);
+      return async () => undefined;
+    }
+    return async () => {
+      // Already down on a restart or a redeploy; not on every other start.
+      if (was !== undefined) await this.replaceLiveProcess(appName);
+      if (asks !== undefined) {
+        await this.guardRoutes(appName, treePath, next, port);
+      } else if (config && !isDeepStrictEqual(previous, next)) {
+        await this.appConfigService!.updateConfig(appName, { mcp: next });
+        if (was !== undefined) {
+          await this.setRouteGuard(appName, null).catch((err) =>
+            this.logger.warn(`Could not take the MCP guard of ${appName} off its routes`, 'ROUTER', err)
+          );
+        }
+      }
+      this.logGuardChange(appName, was, asks);
+    };
+  }
+
+  /**
+   * Store `mcp`, put the guard it asks for on every route of the app, and wait for
+   * Caddy to take it. Throws, with the stored value and the routes as they were,
+   * when it cannot.
+   */
+  private async guardRoutes(appName: string, treePath: string, mcp: AppConfig['mcp'], port?: number): Promise<void> {
+    const config = this.appConfigService?.getConfig(appName);
+    const guard = this.mcpGuardFor(appName, mcp);
+    // Without a config, `app:started` would emit the routes without the guard.
+    if (!config || !guard) {
+      throw new Error(`The MCP endpoint of ${appName} cannot be guarded, so it is not started`);
+    }
+    const previous = config.mcp;
+    // No route here may still mean one in Caddy (a boot, a stop): emit them first.
+    const emit = !!this.router && !this.router.getRoutes().some((r) => r.owner === appName);
+    if (emit) {
+      const declared = (await parseDropYaml(treePath))?.config?.port;
+      await this.handleConfigureRoute(appName, port ?? this.allocatePort(appName, declared), {
+        routeOnly: true,
+        skipCaddyReload: true,
+      });
+    }
+    try {
+      if (!isDeepStrictEqual(previous, mcp)) await this.appConfigService!.updateConfig(appName, { mcp });
+      if (!this.router) return;
+      const put = await this.setRouteGuard(appName, guard);
+      let outcome = put.outcome;
+      // Nothing to route: Caddy must still drop whatever it holds for the app.
+      if (put.routes === 0) {
+        await this.router.reload();
+        outcome = await this.router.reloadNow();
+      }
+      // A Caddy that is not running has nothing to wait for.
+      if (outcome === 'rejected' || (outcome === 'unavailable' && this.caddyServer?.getStatus() === 'running')) {
+        throw new Error(`Caddy did not take the config that guards the MCP endpoint of ${appName}`);
+      }
+    } catch (error) {
+      if (!isDeepStrictEqual(previous, mcp)) {
+        await this.appConfigService!.updateConfig(appName, { mcp: previous }).catch(() => undefined);
+      }
+      if (emit) await this.router!.removeRoutesForApp(appName).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  /** Put the guard on (null: take it off) the app's routes; their upstreams stay. */
+  private async setRouteGuard(
+    appName: string,
+    mcpAuth: McpAuthConfig | null
+  ): Promise<{ routes: number; outcome: CaddyReloadOutcome }> {
+    if (!this.router) return { routes: 0, outcome: 'disabled' };
+    const mustLoad = this.caddyServer?.getStatus() === 'running';
+    this.assertStartable(appName);
+    return this.router.setUpstream(appName, undefined, { mcpAuth }, mustLoad);
+  }
+
+  private logGuardChange(appName: string, was: string | undefined, asks: string | undefined): void {
+    if (was === asks) return;
+    const change =
+      was === undefined ? `added on ${asks}` : asks === undefined ? `removed from ${was}` : `moved from ${was} to ${asks}`;
+    this.logger.info(`MCP guard of ${appName}: ${change}`, 'ROUTER');
   }
 
   /**
@@ -10542,7 +10891,9 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     const lifted = await getSuspensionStore().unsuspend(appName);
     if (lifted) {
       for (const name of settleSetFor(appName)) {
-        if (refusalForApp(name) === null) await this.settleUnsuspended(name);
+        // One still refused for its config is settled too: the suspension's own text must go.
+        const reason = refusalForApp(name)?.reason;
+        if (reason === undefined || reason === 'config-unreadable') await this.settleUnsuspended(name);
       }
     }
     return { unsuspended: lifted };
@@ -10631,14 +10982,17 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
 
     // Before the delete below: a refused restart leaves a running app running.
     await this.assertDependenciesCurrent(appName, appPath);
+    await this.assertMcpStorable(appName, appPath);
 
     // Fetch what the new start needs (Docker: its runtime image) while the old
     // version still serves, as buildAndSwap does: the delete below is what
     // takes it away, and a failed pull after that left nothing serving (#423).
     let detection: DetectionResult;
+    let finishMcp: () => Promise<void>;
     try {
       detection = await this.detector.detect(appPath, { silent: true });
       await this.runtime.prepareStart?.(detection.type);
+      finishMcp = await this.applyMcp(appName, appPath);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to restart';
       this.logger.appEvent('error', appName, message);
@@ -10657,6 +11011,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
       await this.replaceLiveProcess(appName);
 
       const { spec, port } = await this.buildFreshStartSpec(appName, appPath, detection);
+      await finishMcp();
       // Also here, even though a plain restart opens no deploy episode and
       // the store will discard it — so that a start site is never the one
       // that was forgotten if restarts later become addressable.
@@ -10878,6 +11233,9 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
         });
       }
 
+      // Before provisioning too: a worker refuses the restart a tree asking more would get.
+      await this.assertMcpStorable(appName, this.servingPathOf(appName, config, state));
+
       // Object storage only. detachService refuses every group app (guard
       // 3), so a bucket attached to one could only ever be removed by
       // deleting the app — and unlike a database, it bills the operator for
@@ -10932,9 +11290,9 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
       const ownerUserId = state?.userId;
       let quota: { allowed: true } | { allowed: false; used: number; limit: number };
       if (serviceId === 'postgres') {
-        quota = this.checkDbQuota(ownerUserId);
+        quota = await this.checkDbQuota(ownerUserId, appName);
       } else if (serviceId === 'redis') {
-        quota = this.checkRedisQuota(ownerUserId);
+        quota = await this.checkRedisQuota(ownerUserId);
       } else if (serviceId === 'object-storage') {
         quota = await this.checkObjectStorageQuota(ownerUserId);
       } else {
@@ -11281,6 +11639,10 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
           detail: `'${appName}' is part of a monorepo group. Group children never consult the container's own config, so a group-level detach could report a service removed that was never actually attached to this app — detach the individual app's own database/Redis outside the group tooling, or contact an operator.`,
         });
       }
+
+      // Before anything is stopped or destroyed: a worker would refuse the restart.
+      // Refused for a stopped app too.
+      await this.assertMcpStorable(appName, this.servingPathOf(appName, config, state));
 
       // Object storage has no manifest key, no dump and no in-memory
       // registry — its own method, same guard order from here on.
@@ -11819,6 +12181,15 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     // one a caller still wants to ask about. Hard-purging here would also run
     // BEFORE purgeAppArtifacts, so retention would find nothing left to copy.
 
+    // The app's key first: a worker's private door may open once the config is gone, and
+    // the key must not work by then. Not gated on `keepData`: a credential is not the
+    // owner's data.
+    try {
+      await this.revokeProvisionKey(name);
+    } catch (error) {
+      this.logger.warn(`Failed to revoke the API key of deleted app '${name}'`, 'CLEANUP', error);
+    }
+
     try {
       await this.appConfigService?.deleteConfig(name);
     } catch {
@@ -11960,6 +12331,14 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
       } catch (error) {
         this.logger.warn(`Failed to remove ${dir}`, 'CLEANUP', error);
       }
+    }
+
+    // Its config files that could not be loaded go with it, or they would hold
+    // whoever takes the name next.
+    try {
+      await this.appConfigService?.deleteUnreadableFiles(name);
+    } catch (error) {
+      this.logger.warn(`Failed to remove the unreadable config files of ${name}`, 'CLEANUP', error);
     }
 
     // A node_modules a crashed build left in the aside dir is the previous
@@ -12565,6 +12944,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
       ? pending.releasePath
       : this.servingPathOf(appName, config, this.stateManager?.getApp(appName));
     await this.assertDependenciesCurrent(appName, heldPath);
+    await this.assertMcpStorable(appName, heldPath);
     // Also before the hold is cleared: a failed pull keeps the build held, rather
     // than discarding it while the old version still serves (#423).
     await this.prepareStartAt(heldPath);
@@ -12778,7 +13158,8 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     const state = this.stateManager;
     if (!this.runtime || !state) return;
     // A store that cannot answer fails OPEN for serving (starts are refused, but no route
-    // is withdrawn and nothing is taken down): say so every pass, not once.
+    // is withdrawn and nothing is taken down): say so every pass, not once. The pass goes
+    // on: an app whose config could not be loaded is held without the store.
     const unavailable = suspensionStoreUnavailable();
     if (unavailable) {
       this.logger.error(
@@ -12786,7 +13167,6 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
           '(no route withdrawn, no instance taken down); repair or delete suspensions.json and restart',
         'SUSPEND'
       );
-      return;
     }
     let targets: Map<string, string>;
     try {
@@ -12815,11 +13195,17 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
         try {
           if (!isStillEnforced(name)) continue;
           const current = state.getApp(name);
-          const wasLive = live.has(name) || (current !== undefined && current.status !== 'stopped');
+          const unloaded = refusalForApp(name)?.reason === 'config-unreadable';
+          // 'errored' is where an app held for its config rests.
+          const resting = current?.status === 'stopped' || (unloaded && current?.status === 'errored');
+          const wasLive = live.has(name) || (current !== undefined && !resting);
           const errors = await this.takeSuspendedDown(name);
           if (wasLive || errors.length > 0) {
+            const why = record === name ? 'its own record' : `via '${record}'`;
             this.logger.warn(
-              `Suspended app '${name}' (${record === name ? 'its own record' : `via '${record}'`}) ` +
+              (unloaded
+                ? `App '${name}' (its config could not be loaded) `
+                : `Suspended app '${name}' (${why}) `) +
                 (wasLive ? 'was still up: taken down' : 'was checked') +
                 (errors.length > 0 ? `; NOT fully down: ${errors.join('; ')}` : ''),
               'SUSPEND'
@@ -12834,6 +13220,22 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
           'SUSPEND'
         );
       }
+    }
+  }
+
+  /**
+   * At boot: an app no longer held for its config drops the text that said it was, and
+   * the 'errored' that only that put there, so it is deployed again. For one still held
+   * the enforcement pass, next, leaves both.
+   */
+  private async clearLiftedConfigHolds(): Promise<void> {
+    const state = this.stateManager;
+    if (!state) return;
+    for (const app of state.getAllApps()) {
+      if (app.error !== new AppSuspendedError(app.name, 'config-unreadable').tenantMessage) continue;
+      if (hasUnreadableConfig(app.name)) continue;
+      if (app.status === 'errored') await state.setAppStatus(app.name, 'pending', { error: undefined });
+      else await state.updateApp(app.name, { error: undefined });
     }
   }
 
@@ -12866,33 +13268,57 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
   }
 
   /**
-   * Revoke an app's minted key. Throws when it could not be (the credentials are
-   * not loaded) unless no key can exist, or the boot has deferred revocation to
-   * `revokeSuspendedKeys`; the callers report the throw.
+   * Revoke an app's minted key. Throws when a usable key may remain (see
+   * `revokeAppProvisionKey`); the callers report the throw. While the boot defers
+   * revocation, the name is kept for `revokeSuspendedKeys`.
    */
   private async revokeProvisionKey(appName: string): Promise<void> {
-    if (this.keyRevokeDeferred) return;
-    const done = await deleteApiKeysByName(appProvisionKeyName(appName));
-    if (!done && this.keysCanExist()) throw new Error('revoke deferred (credentials not loaded)');
+    if (this.keyRevokeDeferred) {
+      this.deferredRevocations.add(appName);
+      return;
+    }
+    await revokeAppProvisionKey(appName, this.keysCanExist());
   }
 
   /**
    * Revoke the minted key of EVERY recorded name (record names, what runs under
-   * them, and names with no app behind them), after the API has loaded the
-   * credentials and before it listens. Needs no reservation and skips nobody for
+   * them, and names with no app behind them), and of every name deferred during boot,
+   * after the API has loaded the credentials and before it listens. Needs no
+   * reservation and skips nobody for
    * being busy: a revoke touches only the credential store. Best-effort per name.
    */
   private async revokeSuspendedKeys(): Promise<void> {
     this.keyRevokeDeferred = false;
-    for (const name of recordedNames()) {
+    const names = new Set([...recordedNames(), ...this.deferredRevocations]);
+    this.deferredRevocations.clear();
+    for (const name of names) {
       try {
         await this.revokeProvisionKey(name);
       } catch (err) {
         this.logger.warn(
-          `Could not revoke the key of suspended app '${name}': ${err instanceof Error ? err.message : String(err)}`,
+          `Could not revoke the key of app '${name}': ${err instanceof Error ? err.message : String(err)}`,
           'SUSPEND'
         );
       }
+    }
+  }
+
+  /**
+   * At boot, delete the minted key of every app that holds no grant: one whose scopes
+   * were cleared, or whose config went away, while the key could not be revoked. Never
+   * throws: a key that cannot be deleted must not stop the boot.
+   */
+  private async revokeUngrantedKeys(): Promise<void> {
+    const configs = this.appConfigService;
+    // Without the configs every app would read as holding no grant.
+    if (!configs) return;
+    try {
+      const apps = await deleteUngrantedProvisionKeys((name) => grantedScopesOf(configs.getConfig(name)).length > 0);
+      if (apps.length > 0) {
+        this.logger.info(`Revoked the API key of apps that hold no grant: ${apps.map(printableName).join(', ')}`, 'SECURITY');
+      }
+    } catch (err) {
+      this.logger.warn('Could not revoke the API keys of apps that hold no grant', 'SECURITY', err);
     }
   }
 
@@ -12923,7 +13349,8 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
         // Re-asked on the line before it acts, as the pass does.
         if (!isSuspendedOrphan(app)) continue;
         this.logger.warn(
-          `Deleting the runtime instances of suspended app '${app}': a record names it and nothing else of ours does`,
+          `Deleting the runtime instances of held app '${app}' (${refusalForApp(app)?.reason}): ` +
+            'a suspension record or an unloadable config names it and nothing else of ours does',
           'SUSPEND'
         );
         const errors = await this.deleteInstances(app);
@@ -12937,23 +13364,37 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
   }
 
   /**
-   * The ONE take-down of a suspended app: `takeAppDown` (idempotent, so it
-   * always runs, revoke and route removal included) and the 'stopped' status
-   * the suspension leaves, written only when it is not already so (a converged
-   * pass writes nothing). Returns what did not work; shared by `suspendApp`
-   * and the enforcement pass.
+   * The ONE take-down of a held app: `takeAppDown` (idempotent, so it always
+   * runs, revoke and route removal included) and the status it leaves ('stopped'
+   * for a suspension, else see `markConfigUnreadable`), written only when it is
+   * not already so (a converged pass writes nothing). Returns what did not work;
+   * shared by `suspendApp` and the enforcement pass.
    */
   private async takeSuspendedDown(name: string): Promise<string[]> {
     const errors = await this.takeAppDown(name, { revokeKey: true });
     const app = this.stateManager?.getApp(name);
-    if (app && (app.status !== 'stopped' || app.error !== 'Suspended by admin')) {
-      try {
+    try {
+      if (refusalForApp(name)?.reason === 'config-unreadable') {
+        await this.markConfigUnreadable(name);
+      } else if (app && (app.status !== 'stopped' || app.error !== 'Suspended by admin')) {
         await this.stateManager!.setAppStatus(name, 'stopped', { error: 'Suspended by admin' });
-      } catch (err) {
-        errors.push(`status: ${err instanceof Error ? err.message : 'write failed'}`);
       }
+    } catch (err) {
+      errors.push(`status: ${err instanceof Error ? err.message : 'write failed'}`);
     }
     return errors;
+  }
+
+  /**
+   * What an app whose config could not be loaded reads as: 'errored' with why,
+   * not 'stopped', which would outlive the repair and keep it from being
+   * deployed again. An app already 'stopped' is left so. Writes only what differs.
+   */
+  private async markConfigUnreadable(name: string): Promise<void> {
+    const app = this.stateManager?.getApp(name);
+    const error = new AppSuspendedError(name, 'config-unreadable').tenantMessage;
+    if (!app || app.status === 'stopped' || (app.status === 'errored' && app.error === error)) return;
+    await this.stateManager!.setAppStatus(name, 'errored', { error });
   }
 
   /**
@@ -13448,7 +13889,7 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     // key minted and rotated on every start. Ungranted apps get no
     // DROP_API_KEY at all. Minting is best-effort: if auth isn't initialized
     // (e.g. DROP_DISABLE_AUTH), skip rather than fail the deploy.
-    const grantedScopes = this.appConfigService?.getConfig(appName)?.grantedApiScopes ?? [];
+    const grantedScopes = grantedScopesOf(this.appConfigService?.getConfig(appName));
     // M1 review item 8 (round-2 diff pass): delete the previous key
     // UNCONDITIONALLY, before the grant check — not just when re-minting.
     // Revoking a capability (PUT .../capabilities with an empty scope list)
@@ -13457,7 +13898,8 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     // branch at all, so the previous key stayed valid indefinitely — and the
     // app is skip-eligible on top of that (grantedApiScopesCount is now 0).
     try {
-      await deleteApiKeysByName(appProvisionKeyName(appName));
+      // A revocation that failed earlier is made good once this removal is saved.
+      if (await deleteApiKeysByName(appProvisionKeyName(appName))) owedKeyRevocations.delete(appName);
     } catch (err) {
       this.logger.warn(`Could not delete previous provisioning key for ${appName}`, 'SECURITY', err);
     }
@@ -13465,7 +13907,10 @@ window.DROP_CONFIG = ${JSON.stringify(envVars, null, 2)};
     if (grantedScopes.length > 0) {
       try {
         const { key } = await createApiKey(appProvisionKeyName(appName), 'none', undefined, grantedScopes);
-        dropApiKey = key;
+        // A narrowing may have been written while the key was being minted: it must not keep it.
+        const current = grantedScopesOf(this.appConfigService?.getConfig(appName));
+        if (grantedScopes.every((scope) => current.includes(scope))) dropApiKey = key;
+        else await this.revokeProvisionKey(appName);
       } catch (err) {
         this.logger.warn(`Could not mint provisioning key for ${appName}`, 'SECURITY', err);
       }

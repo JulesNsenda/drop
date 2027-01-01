@@ -25,6 +25,7 @@
  * path today.
  */
 
+import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
 import { DropPlatform, createPlatform } from './platform';
@@ -70,87 +71,87 @@ describe('checkDbQuota / checkRedisQuota', () => {
   });
 
   describe('checkDbQuota — TRUTHY test on ownerUserId (deliberately not !== undefined)', () => {
-    it('allows an ownerless app (userId undefined) regardless of how many ownerless DBs already exist', () => {
+    it('allows an ownerless app (userId undefined) regardless of how many ownerless DBs already exist', async () => {
       withApps(
         [fakeApp('a', undefined), fakeApp('b', undefined), fakeApp('c', undefined)],
         ['a', 'b', 'c']
       );
-      expect((platform as any).checkDbQuota(undefined)).toEqual({ allowed: true });
+      await expect((platform as any).checkDbQuota(undefined, 'new-app')).resolves.toEqual({ allowed: true });
     });
 
-    it("allows an app under its owner's limit", () => {
+    it("allows an app under its owner's limit", async () => {
       withApps([fakeApp('a', 'user-1')], ['a']);
-      expect((platform as any).checkDbQuota('user-1')).toEqual({ allowed: true });
+      await expect((platform as any).checkDbQuota('user-1', 'new-app')).resolves.toEqual({ allowed: true });
     });
 
-    it('refuses, with used/limit, once the owner is at the configured limit', () => {
+    it('refuses, with used/limit, once the owner is at the configured limit', async () => {
       withApps([fakeApp('a', 'user-1'), fakeApp('b', 'user-1')], ['a', 'b']);
-      expect((platform as any).checkDbQuota('user-1')).toEqual({
+      await expect((platform as any).checkDbQuota('user-1', 'new-app')).resolves.toEqual({
         allowed: false,
         used: 2,
         limit: 2,
       });
     });
 
-    it("counts only the owner's own provisioned databases, not other users'", () => {
+    it("counts only the owner's own provisioned databases, not other users'", async () => {
       withApps(
         [fakeApp('a', 'user-1'), fakeApp('b', 'user-2'), fakeApp('c', 'user-2')],
         ['a', 'b', 'c']
       );
-      expect((platform as any).checkDbQuota('user-1')).toEqual({ allowed: true });
+      await expect((platform as any).checkDbQuota('user-1', 'new-app')).resolves.toEqual({ allowed: true });
     });
 
-    it('allows unconditionally when maxDbsPerUser is 0 (disabled)', () => {
+    it('allows unconditionally when maxDbsPerUser is 0 (disabled)', async () => {
       (platform as any).config.maxDbsPerUser = 0;
       withApps([fakeApp('a', 'user-1'), fakeApp('b', 'user-1')], ['a', 'b']);
-      expect((platform as any).checkDbQuota('user-1')).toEqual({ allowed: true });
+      await expect((platform as any).checkDbQuota('user-1', 'new-app')).resolves.toEqual({ allowed: true });
     });
 
     // The empty string is the one falsy, non-undefined value userId's type
     // admits — see the file header. Truthy(''): false, so this bypasses the
     // count exactly like undefined does.
-    it("also bypasses the count for a falsy-but-defined userId ('')", () => {
+    it("also bypasses the count for a falsy-but-defined userId ('')", async () => {
       withApps([fakeApp('a', ''), fakeApp('b', '')], ['a', 'b']);
-      expect((platform as any).checkDbQuota('')).toEqual({ allowed: true });
+      await expect((platform as any).checkDbQuota('', 'new-app')).resolves.toEqual({ allowed: true });
     });
   });
 
   describe('checkRedisQuota — !== undefined test on ownerUserId (deliberately not truthy)', () => {
-    it('allows an ownerless app (userId undefined) regardless of how many ownerless allocations already exist — same as Postgres for this value', () => {
+    it('allows an ownerless app (userId undefined) regardless of how many ownerless allocations already exist — same as Postgres for this value', async () => {
       withApps(
         [fakeApp('a', undefined), fakeApp('b', undefined), fakeApp('c', undefined)],
         ['a', 'b', 'c']
       );
-      expect((platform as any).checkRedisQuota(undefined)).toEqual({ allowed: true });
+      await expect((platform as any).checkRedisQuota(undefined)).resolves.toEqual({ allowed: true });
     });
 
-    it("allows an owned app under its owner's limit", () => {
+    it("allows an owned app under its owner's limit", async () => {
       withApps([fakeApp('a', 'user-1')], ['a']);
-      expect((platform as any).checkRedisQuota('user-1')).toEqual({ allowed: true });
+      await expect((platform as any).checkRedisQuota('user-1')).resolves.toEqual({ allowed: true });
     });
 
-    it('refuses, with used/limit, once the owner is at the configured limit', () => {
+    it('refuses, with used/limit, once the owner is at the configured limit', async () => {
       withApps([fakeApp('a', 'user-1'), fakeApp('b', 'user-1')], ['a', 'b']);
-      expect((platform as any).checkRedisQuota('user-1')).toEqual({
+      await expect((platform as any).checkRedisQuota('user-1')).resolves.toEqual({
         allowed: false,
         used: 2,
         limit: 2,
       });
     });
 
-    it('allows unconditionally when maxRedisPerUser is 0 (disabled)', () => {
+    it('allows unconditionally when maxRedisPerUser is 0 (disabled)', async () => {
       (platform as any).config.maxRedisPerUser = 0;
       withApps([fakeApp('a', 'user-1'), fakeApp('b', 'user-1')], ['a', 'b']);
-      expect((platform as any).checkRedisQuota('user-1')).toEqual({ allowed: true });
+      await expect((platform as any).checkRedisQuota('user-1')).resolves.toEqual({ allowed: true });
     });
 
     // Unlike Postgres: `'' !== undefined` is true, so Redis does NOT bypass
     // here — it enforces the count for a falsy-but-defined userId. This is
     // the one value where the two guards actually disagree; see the file
     // header for why undefined itself is not that value.
-    it("DOES enforce the count for a falsy-but-defined userId ('') — the actual divergence from Postgres", () => {
+    it("DOES enforce the count for a falsy-but-defined userId ('') — the actual divergence from Postgres", async () => {
       withApps([fakeApp('a', ''), fakeApp('b', '')], ['a', 'b']);
-      expect((platform as any).checkRedisQuota('')).toEqual({
+      await expect((platform as any).checkRedisQuota('')).resolves.toEqual({
         allowed: false,
         used: 2,
         limit: 2,
@@ -158,14 +159,63 @@ describe('checkDbQuota / checkRedisQuota', () => {
     });
   });
 
-  it("the two checks agree for the realistic ownerless case (userId undefined) but disagree for '' — pinning exactly where the divergence is and is not", () => {
+  it('always lets an app that already has a database keep it, at or over the limit', async () => {
+    withApps([fakeApp('a', 'user-1'), fakeApp('b', 'user-1')], ['a', 'b']);
+    await expect((platform as any).checkDbQuota('user-1', 'a')).resolves.toEqual({ allowed: true });
+    // The same owner's next NEW app is still refused.
+    await expect((platform as any).checkDbQuota('user-1', 'c')).resolves.toMatchObject({ allowed: false });
+  });
+
+  describe('admin owners (read from the credentials file, as at boot before the API has loaded it)', () => {
+    const atLimit = (owner: string) => {
+      withApps([fakeApp('a', owner), fakeApp('b', owner)], ['a', 'b']);
+      (platform as any).objectStorage = { countForOwner: jest.fn().mockResolvedValue(2) };
+      (platform as any).config.maxObjectStoragePerUser = 2;
+    };
+    const verdicts = async (owner: string) => [
+      (await (platform as any).checkDbQuota(owner, 'new-app')).allowed,
+      (await (platform as any).checkRedisQuota(owner)).allowed,
+      (await (platform as any).checkObjectStorageQuota(owner)).allowed,
+    ];
+
+    beforeEach(async () => {
+      const dir = path.join(tempDir, 'data', 'drop-svc');
+      await fs.mkdir(dir, { recursive: true });
+      await fs.writeFile(
+        path.join(dir, 'api-credentials.json'),
+        JSON.stringify({
+          jwtSecret: 'test-secret',
+          apiKeys: [],
+          users: [
+            { id: 'boss', username: 'boss', role: 'admin', enabled: true },
+            { id: 'ex-boss', username: 'ex-boss', role: 'admin', enabled: false },
+            { id: 'user-1', username: 'user-1', role: 'user', enabled: true },
+          ],
+        })
+      );
+    });
+
+    afterEach(() => fs.rm(tempDir, { recursive: true, force: true }));
+
+    it('have no limit on any service', async () => {
+      atLimit('boss');
+      await expect(verdicts('boss')).resolves.toEqual([true, true, true]);
+    });
+
+    it.each(['user-1', 'ex-boss', 'nobody'])('leaves %s limited', async (owner) => {
+      atLimit(owner);
+      await expect(verdicts(owner)).resolves.toEqual([false, false, false]);
+    });
+  });
+
+  it("the two checks agree for the realistic ownerless case (userId undefined) but disagree for '' — pinning exactly where the divergence is and is not", async () => {
     withApps([fakeApp('a', undefined), fakeApp('b', undefined)], ['a', 'b']);
-    expect((platform as any).checkDbQuota(undefined)).toEqual({ allowed: true });
-    expect((platform as any).checkRedisQuota(undefined)).toEqual({ allowed: true });
+    await expect((platform as any).checkDbQuota(undefined, 'new-app')).resolves.toEqual({ allowed: true });
+    await expect((platform as any).checkRedisQuota(undefined)).resolves.toEqual({ allowed: true });
 
     withApps([fakeApp('a', ''), fakeApp('b', '')], ['a', 'b']);
-    expect((platform as any).checkDbQuota('')).toEqual({ allowed: true });
-    expect((platform as any).checkRedisQuota('')).toEqual({
+    await expect((platform as any).checkDbQuota('', 'new-app')).resolves.toEqual({ allowed: true });
+    await expect((platform as any).checkRedisQuota('')).resolves.toEqual({
       allowed: false,
       used: 2,
       limit: 2,

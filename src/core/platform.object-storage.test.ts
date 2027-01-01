@@ -564,6 +564,7 @@ describe('DropPlatform object storage (#301)', () => {
     it('warns for an app whose intent is attached but which has no allocation, and for nobody else', async () => {
       stubStorage({ allocated: ['has-bucket'] });
       (platform as any).appConfigService = {
+        assertWritable: jest.fn(),
         getAllConfigs: jest.fn().mockReturnValue([
           baseConfigFixture('has-bucket', { services: { 'object-storage': 'attached' } }),
           baseConfigFixture('lost-bucket', { services: { 'object-storage': 'attached' } }),
@@ -582,7 +583,7 @@ describe('DropPlatform object storage (#301)', () => {
     it('never fails boot when the allocation store is unreadable', async () => {
       const storage = stubStorage();
       storage.listAllocations.mockRejectedValueOnce(new Error('corrupt'));
-      (platform as any).appConfigService = { getAllConfigs: jest.fn().mockReturnValue([]) };
+      (platform as any).appConfigService = { assertWritable: jest.fn(), getAllConfigs: jest.fn().mockReturnValue([]) };
       jest.spyOn((platform as any).logger, 'warn').mockImplementation(() => undefined);
 
       await expect((platform as any).warnOnMissingObjectStorage()).resolves.toBeUndefined();
@@ -725,6 +726,7 @@ describe('DropPlatform object storage (#301)', () => {
       };
       (platform as any).runtime = { getStatus: jest.fn().mockResolvedValue({ status: 'running' }) };
       (platform as any).appConfigService = {
+        assertWritable: jest.fn(),
         getConfig: jest.fn((name: string) =>
           name === appName
             ? baseConfig({ agentCreated: true, services: { 'object-storage': 'attached' } })

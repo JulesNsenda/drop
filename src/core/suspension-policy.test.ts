@@ -62,7 +62,7 @@ describe('suspension policy: refusalForApp', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  function depsOf(apps: FakeApp[]): SuspensionPolicyDeps {
+  function depsOf(apps: FakeApp[], unreadable: string[] = []): SuspensionPolicyDeps {
     const inState = apps.filter((a) => !a.configOnly);
     return {
       store,
@@ -76,6 +76,7 @@ describe('suspension policy: refusalForApp', () => {
           return a ? { name: a.name, group: a.cfgGroup ?? a.group, groupContainer: a.groupContainer } : undefined;
         },
         getDomainOwners: () => new Map<string, string>(),
+        getUnreadableApps: () => unreadable,
         getAllConfigs: () =>
           apps.map((a) => ({ name: a.name, group: a.cfgGroup ?? a.group, groupContainer: a.groupContainer })),
       } as unknown as SuspensionPolicyDeps['configs'],
@@ -87,6 +88,79 @@ describe('suspension policy: refusalForApp', () => {
     group: name,
     isGroupContainer: true,
     ...extra,
+  });
+
+  describe('an app whose config could not be loaded', () => {
+    const held = { reason: 'config-unreadable' };
+
+    it('is refused ignoring case, and only it', () => {
+      const deps = depsOf([{ name: 'site' }, { name: 'blog' }], ['Site']);
+
+      expect(refusalForApp('site', deps)).toEqual(held);
+      expect(refusalForApp('blog', deps)).toBeNull();
+    });
+
+    it('answers after its own record and ahead of a store that cannot answer', async () => {
+      await store.suspend('site', 'admin');
+      expect(refusalForApp('site', depsOf([], ['site']))).toEqual({ reason: 'record' });
+
+      const unloaded = new SuspensionStore(path.join(dir, 'unloaded.json'));
+      const deps = { ...depsOf([{ name: 'site' }], ['site']), store: unloaded };
+      expect(refusalForApp('site', deps)).toEqual(held);
+      expect(refusalForApp('blog', deps)).toEqual({ reason: 'not-loaded' });
+      expect(isStillEnforced('site', deps)).toBe(true);
+    });
+
+    it('holds neither its container nor its children, whatever the store holds', async () => {
+      await store.suspend('elsewhere', 'admin');
+      const apps = [container('mono'), { name: 'mono-api', group: 'mono' }];
+
+      expect(refusalForApp('mono', depsOf(apps, ['mono-api']))).toBeNull();
+      expect(refusalForApp('mono-api', depsOf(apps, ['mono']))).toBeNull();
+      expect([...enforcementTargets(depsOf(apps, ['mono'])).keys()]).toEqual(['mono']);
+    });
+
+    it('is enforced under the name state or config spells, when its file spells it otherwise', () => {
+      const deps = depsOf([{ name: 'board' }], ['Board']);
+
+      expect([...enforcementTargets(deps).keys()]).toEqual(['board']);
+      expect(isStillEnforced('board', deps)).toBe(true);
+    });
+
+    it('keeps its dashboard domain from others, and takes it from nobody', () => {
+      const getDomainOwners = () => new Map([['taken.example.com', 'blog']]);
+      const claimsFor = (customDomain: string) => {
+        const deps = depsOf([{ name: 'blog' }], ['site']);
+        const state = { ...deps.state!, getApp: () => ({ customDomain }) as never };
+        return hostClaims('localhost', { ...deps, state, configs: { ...deps.configs!, getDomainOwners } });
+      };
+
+      expect(claimedAgainst(claimsFor('Shop.Example.com'), 'shop.example.com', 'blog')).toBe(true);
+      expect(claimedAgainst(claimsFor('taken.example.com'), 'taken.example.com', 'blog')).toBe(false);
+    });
+
+    it('is enforced under its own name, and as an orphan when nothing of ours knows it', () => {
+      const deps = depsOf([{ name: 'site' }], ['site', 'ghost']);
+
+      expect([...enforcementTargets(deps).keys()]).toEqual(['site']);
+      expect([...suspendedOrphans(['ghost', 'site', 'blog'], deps)]).toEqual(['ghost']);
+      expect(isSuspendedOrphan('ghost', deps)).toBe(true);
+    });
+
+    it("leaves a group's host to the group when the damaged app is its container", () => {
+      const apps = [container('mono'), { name: 'mono-api', group: 'mono' }];
+      const claims = hostClaims('localhost', depsOf(apps, ['mono']));
+
+      expect(claimedAgainst(claims, 'mono.localhost', 'mono-api')).toBe(false);
+      expect(claimedAgainst(claims, 'mono.localhost', 'intruder')).toBe(true);
+    });
+
+    it("keeps a new group off its name, and so off its host", () => {
+      expect(refusalForExpansion('repo', 'Shop', true, depsOf([], ['shop']))).toEqual({
+        verdict: { reason: 'config-unreadable', via: 'shop' },
+        hasMembers: false,
+      });
+    });
   });
 
   describe("an app's own record", () => {
@@ -934,7 +1008,8 @@ describe('suspension policy: pins', () => {
     expect(between).not.toMatch(/\bawait\b/);
     // The check is the record gate, read synchronously.
     const gate = text.slice(text.indexOf('private isRouteWithheld('), text.indexOf('private async handleConfigureRoute('));
-    expect(gate).toContain("refusalForApp(appName)?.reason !== 'record'");
+    expect(gate).toContain('const reason = refusalForApp(appName)?.reason;');
+    expect(gate).toContain('if (!holdsApp(reason)) return false;');
     expect(gate).not.toMatch(/\bawait\b/);
   });
 
@@ -945,9 +1020,14 @@ describe('suspension policy: pins', () => {
   });
 
   it('traffic is switched in ONE place: router.setUpstream is named only in cutoverTo, straight after its gate', () => {
-    expect(routerWriteSites('setUpstream')).toEqual(['core/platform.ts#cutoverTo']);
+    // The other naming changes a route's MCP guard and leaves its upstream alone.
+    expect(routerWriteSites('setUpstream')).toEqual(['core/platform.ts#cutoverTo', 'core/platform.ts#setRouteGuard']);
     const text = fs.readFileSync(path.join(srcRoot, 'core/platform.ts'), 'latin1');
-    const call = text.indexOf('.setUpstream(');
+    const guardWrite = text.slice(text.indexOf('private async setRouteGuard('), text.indexOf('private logGuardChange('));
+    expect(guardWrite).toMatch(
+      /this\.assertStartable\(appName\);\s+return this\.router\.setUpstream\(appName, undefined, \{ mcpAuth \}, mustLoad\);/
+    );
+    const call = text.indexOf('.setUpstream(', text.indexOf('private async cutoverTo('));
     const gate = text.lastIndexOf('this.gateBeforeSwap(appName, ctx);', call);
     expect(gate).toBeGreaterThan(-1);
     // Between the last gate and the switch: nothing awaited but the switch itself.

@@ -269,6 +269,7 @@ export class PostgresServer {
       this.status = 'running';
       await this.initializePool();
       await this.secureSuperuser();
+      await this.restrictPublicConnect();
       await this.reportServerVersion();
       return;
     }
@@ -285,6 +286,7 @@ export class PostgresServer {
       await this.resolveActiveSocketDir();
       await this.initializePool();
       await this.secureSuperuser();
+      await this.restrictPublicConnect();
       this.status = 'running';
       this.log(`PostgreSQL started on port ${this.port}`);
       await this.reportServerVersion();
@@ -377,6 +379,52 @@ export class PostgresServer {
   }
 
   /**
+   * Take CONNECT away from PUBLIC on every database in this cluster, so an app's
+   * role can open only the databases it was granted. PostgreSQL gives PUBLIC that
+   * right by default. `createDatabase` closes each database DROP makes; this
+   * covers the rest: `postgres`, `template1`, and any database made before that
+   * or by hand.
+   *
+   * Runs on every start. Superusers and roles with their own grant are
+   * unaffected. Never throws: a failure leaves PostgreSQL's default in place,
+   * which is no reason to keep every app down.
+   */
+  private async restrictPublicConnect(): Promise<void> {
+    if (!this.pool) return;
+    const closed: string[] = [];
+    try {
+      const res = await this.pool.query<{ name: string }>(
+        `SELECT d.datname AS name
+           FROM pg_database d
+          WHERE d.datallowconn
+            AND EXISTS (
+              SELECT 1 FROM aclexplode(COALESCE(d.datacl, acldefault('d', d.datdba))) a
+               WHERE a.grantee = 0 AND a.privilege_type = 'CONNECT')
+          ORDER BY d.datname`
+      );
+      for (const { name } of res.rows) {
+        try {
+          await this.pool.query(`REVOKE CONNECT ON DATABASE ${escapeIdentifier(name)} FROM PUBLIC`);
+          closed.push(name);
+        } catch (err) {
+          this.notice(
+            'warn',
+            `Could not revoke public CONNECT on database "${name}": ${err instanceof Error ? err.message : err}`
+          );
+        }
+      }
+    } catch (err) {
+      this.notice('warn', `Could not check public CONNECT on databases: ${err instanceof Error ? err.message : err}`);
+    }
+    if (closed.length > 0) {
+      this.notice(
+        'info',
+        `Revoked public CONNECT on: ${closed.join(', ')}. A role that needs one of these must be granted CONNECT by name.`
+      );
+    }
+  }
+
+  /**
    * Stop the PostgreSQL server
    */
   async stop(): Promise<void> {
@@ -449,13 +497,16 @@ export class PostgresServer {
   }
 
   /**
-   * Create a database
+   * Create a database that only its owner, superusers and roles granted access
+   * by name can connect to. The revoke has to be per database: CREATE DATABASE
+   * does not copy `template1`'s privileges.
    */
   async createDatabase(name: string): Promise<void> {
     // Can't use parameterized query for database names
     const safeName = name.replace(/[^a-zA-Z0-9_]/g, '_');
     const pool = await this.getPool();
     await pool.query(`CREATE DATABASE "${safeName}"`);
+    await pool.query(`REVOKE CONNECT ON DATABASE "${safeName}" FROM PUBLIC`);
     this.log(`Created database: ${safeName}`);
   }
 

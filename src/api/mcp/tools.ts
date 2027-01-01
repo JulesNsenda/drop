@@ -33,8 +33,9 @@ import { isValidAppName } from '../middleware/validate';
 import { getStateManager } from '../../managers/app/state-manager';
 import { getAppConfigService } from '../../managers/app/app-config';
 import { getAppRuntime } from '../../managers/runtime';
+import { NotSupportedOnWorkerError } from '../../core/worker-state';
 import { getPlatformOps, AppInProgressError, AppSuspendedError, StaleDependenciesError } from '../platform-ops';
-import { refusalForApp } from '../../core/suspension-policy';
+import { refusalForApp, holdsApp } from '../../core/suspension-policy';
 import {
   getUploadDeployService,
   ArchiveRejectedError,
@@ -316,18 +317,20 @@ function awaitingPromotionResult(appName: string): CallToolResult {
 const STALE_FOR_AGENTS =
   'An agent cannot rebuild this app: a person has to start or redeploy it from the dashboard.';
 
-/** A suspension is an administrator's act: no agent action lifts it, and retrying cannot help. */
+/** Neither a suspension nor an unloadable config is lifted by an agent action, and retrying cannot help. */
 const SUSPENDED_FOR_AGENTS = (err: AppSuspendedError): string =>
   err.reason === 'record'
     ? (err.via !== undefined && err.via !== err.appName
         ? `Application '${err.appName}' is suspended because '${err.via}' is suspended by an administrator, and cannot be started. `
         : `Application '${err.appName}' is suspended by an administrator and cannot be started. `) +
       'Only an administrator can lift the suspension; do not retry.'
-    : err.reason === 'not-loaded'
+    : err.reason === 'config-unreadable'
+      ? `${err.message}. Do not retry.`
+      : err.reason === 'not-loaded'
       ? `The suspension store is not loaded yet, so '${err.appName}' cannot be started; retry shortly.`
       : `The suspension store is unreadable, so '${err.appName}' cannot be started until an operator repairs it; do not retry.`;
 
-/** The store's own state (unreadable, not loaded) is for admins; anyone else gets the generic refusal. */
+/** The admin text names files and the store's state; anyone else gets the tenant-safe refusal. */
 const suspendedFor = (err: AppSuspendedError, isAdmin: boolean): string =>
   err.reason !== 'record' && !isAdmin ? err.tenantMessage : SUSPENDED_FOR_AGENTS(err);
 
@@ -627,6 +630,7 @@ export async function handleDeployFiles(
       err instanceof UploadNotFoundError ||
       err instanceof UploadConflictError ||
       err instanceof AppInProgressError ||
+      err instanceof NotSupportedOnWorkerError ||
       err instanceof InsufficientDiskSpaceError
     ) {
       return toolError(err.message);
@@ -799,13 +803,14 @@ function mcpEndpointFor(appName: string): { path: string; auth: 'none' | 'drop' 
 /**
  * How an app's suspension reads in a status tool, or undefined when it has none:
  * `record` (or `record (via <app>)` for one suspended through its monorepo
- * group), from the same resolver every other surface asks. The store's own
- * state (unreadable, not loaded) is for admins; anyone else sees a plain record.
+ * group), or `config-unreadable`, from the same resolver every other surface
+ * asks. The store's own state (unreadable, not loaded) is for admins; anyone
+ * else sees a plain record.
  */
 function suspensionLabel(appName: string, auth: AuthContext | undefined): string | undefined {
   const verdict = refusalForApp(appName);
   if (!verdict) return undefined;
-  const kind = verdict.reason === 'record' || auth?.role !== 'admin' ? 'record' : verdict.reason;
+  const kind = holdsApp(verdict.reason) || auth?.role === 'admin' ? verdict.reason : 'record';
   return verdict.via !== undefined ? `${kind} (via ${verdict.via})` : kind;
 }
 

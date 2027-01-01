@@ -4,13 +4,19 @@
  * Hono-based REST API server for DROP platform.
  */
 
-import { Hono } from 'hono';
+import { Hono, type MiddlewareHandler } from 'hono';
 import { cors } from 'hono/cors';
 import { logger } from 'hono/logger';
 import { serve } from '@hono/node-server';
 import * as path from 'path';
-import type { AddressInfo } from 'net';
+import type { AddressInfo, Socket } from 'net';
 import { DEFAULT_API_HOSTS } from '../core/startup-constraints';
+import { NotSupportedOnWorkerError } from '../core/worker-state';
+import { platformRefusalResponse } from './routes/suspension-response';
+import { isLoopbackHost, stripV4Mapped } from '../utils/ip-address';
+import { PrivateListener, type PrivateListenerOptions, type PrivateListenerStatus } from './private-listener';
+import { createPrivateFetch, createWorkerLoopbackFetch, peerOf, RefusalLog, type ListenerLog } from './private-surface';
+import type { NodeDoor, NodeDoorRefusals } from './node-wire.types';
 import * as fs from 'fs';
 import * as fsp from 'fs/promises';
 import { errorHandler, HttpError } from './middleware/error';
@@ -23,6 +29,7 @@ import {
   setSignupEnabled,
 } from './middleware/auth';
 import {
+  meshRateLimitMiddleware,
   rateLimitMiddleware,
   authRateLimitMiddleware,
   uploadRateLimitMiddleware,
@@ -67,7 +74,8 @@ import appAccessRoutes from './routes/app-access';
 import { handleMcpRequest, methodNotAllowed } from './mcp/transport';
 
 /** Matches POST /api/v1/apps/:name/source — the upload-deploy endpoint (PRD-039). */
-const UPLOAD_SOURCE_PATH_RE = /^\/api\/v1\/apps\/[A-Za-z0-9_-]+\/source$/;
+/** The same for an app on a worker, which the body is streamed on to. */
+const UPLOAD_SOURCE_PATH_RE = /^\/api\/v1\/(?:admin\/nodes\/[A-Za-z0-9-]+\/)?apps\/[A-Za-z0-9_-]+\/source$/;
 /** Matches the access gate's verify hop, which is exempt from the general limiter. */
 const ACCESS_VERIFY_PATH_RE = /^\/api\/v1\/app-access\/[A-Za-z0-9_-]+\/verify$/;
 /** Matches /api/v1/mcp — the hosted MCP endpoint (PRD-040). */
@@ -75,13 +83,42 @@ const MCP_PATH_RE = /^\/api\/v1\/mcp$/;
 /** deploy_files allows up to 1.5 MB of summed file content — comfortably over the global 1 MB body cap. */
 const MCP_MAX_BODY_BYTES = 2 * 1024 * 1024;
 
+/**
+ * What a listener serves, fixed when it binds: the whole app; on a worker's
+ * loopback, the whole app to local callers and the forwarded surface to the
+ * rest; or only the private surface, behind its connection guard.
+ */
+type ListenOptions =
+  | { kind: 'full' }
+  | { kind: 'worker-loopback'; refusals: RefusalLog }
+  | { kind: 'private'; refusals: RefusalLog; onConnection: (socket: Socket) => void };
+
+/** The private listener's options as the caller gives them; the server supplies how to bind and counts what is refused. */
+export type ApiPrivateListenerConfig = Omit<PrivateListenerOptions, 'bind' | 'onRefused'>;
+
+/**
+ * How the server listens, and what that makes of a bind failure.
+ *
+ * - `standalone`: one listener per address (`PlatformConfig.apiHosts`, from
+ *   `DROP_API_HOST`), all fatal: a failure rejects `start()`.
+ * - `worker`: only the loopback addresses are fatal, and they give a request
+ *   that is not plainly local (one Caddy forwarded) the node's health alone.
+ *   The private (WireGuard) addresses belong to a `PrivateListener`: gated,
+ *   answering a tiny surface, retried when they cannot bind, and never able to
+ *   fail `start()`.
+ */
+export type ApiListenConfig =
+  | { role: 'standalone'; hosts: string[] }
+  | { role: 'worker'; loopbackHosts: string[]; privateListener: ApiPrivateListenerConfig };
+
 export interface ApiServerConfig {
   port: number;
   /**
-   * Addresses to listen on, one listener each (`PlatformConfig.apiHosts`,
-   * from `DROP_API_HOST`). Validated by `assertApiHosts` at platform start.
+   * Where and how to listen. Unset is `standalone` on `DEFAULT_API_HOSTS`. The
+   * platform always passes it, from `DROP_API_HOST` and `DROP_ROLE`; the
+   * addresses are validated by `assertApiHosts` at platform start.
    */
-  hosts?: string[];
+  listen?: ApiListenConfig;
   corsOrigins?: string[];
   /** Path to store auth credentials */
   credentialsPath?: string;
@@ -139,31 +176,38 @@ export class ApiServer {
   private readonly app: Hono;
   private readonly config: ApiServerConfig;
   private servers: ReturnType<typeof serve>[] = [];
+  private readonly listenConfig: ApiListenConfig;
+  /** Null on a standalone node. */
+  private readonly privateListener: PrivateListener | null;
+  /** What a fatal listener serves: the whole app, or a worker's loopback door. */
+  private readonly fatalListenOptions: ListenOptions;
+  /** One refusal log per restricted door; empty on a standalone node. */
+  private readonly refusalLogs: Partial<Record<NodeDoor, RefusalLog>> = {};
 
   constructor(config: ApiServerConfig) {
     this.config = {
-      // `0.0.0.0` because under docker isolation an app holding control-plane
-      // capabilities reaches the API at `drop-host:<apiPort>`, which resolves
-      // to drop-net's gateway — a host interface, not loopback. That is the
-      // SEC-3 tension: a bind is all-or-nothing per interface, so binding
-      // loopback closes the bridge for the capability app too.
-      //
-      // `DROP_API_HOST=127.0.0.1` is the stronger setting and the right one for
-      // any operator with no capability-holding apps: nothing else needs the
-      // bridge, because Caddy and the CLI are both on the host. Operators who
-      // cannot take it get `containerOriginGate()` (see container-origin.ts),
-      // which is defence in depth, not a substitute for the bind.
-      //
-      // The platform resolves `DROP_API_HOST` once (`PlatformConfig.apiHosts`)
-      // and always passes `hosts`; this default only governs direct/test
-      // construction, and deliberately does not read the env a second time.
-      hosts: [...DEFAULT_API_HOSTS],
       // Auth is on by default (fail-safe). Disable explicitly with
       // DROP_DISABLE_AUTH=true. Callers (the platform) pass enableAuth
       // explicitly; this default only governs direct/test construction.
       enableAuth: process.env.DROP_DISABLE_AUTH !== 'true',
       ...config,
     };
+    // `0.0.0.0` because under docker isolation an app holding control-plane
+    // capabilities reaches the API at `drop-host:<apiPort>`, which resolves
+    // to drop-net's gateway — a host interface, not loopback. That is the
+    // SEC-3 tension: a bind is all-or-nothing per interface, so binding
+    // loopback closes the bridge for the capability app too.
+    //
+    // `DROP_API_HOST=127.0.0.1` is the stronger setting and the right one for
+    // any operator with no capability-holding apps: nothing else needs the
+    // bridge, because Caddy and the CLI are both on the host. Operators who
+    // cannot take it get `containerOriginGate()` (see container-origin.ts),
+    // which is defence in depth, not a substitute for the bind.
+    //
+    // The platform resolves `DROP_API_HOST` once (`PlatformConfig.apiHosts`)
+    // and always passes `listen`; the default below only governs direct/test
+    // construction, and deliberately does not read the env a second time.
+    this.listenConfig = config.listen ?? { role: 'standalone', hosts: [...DEFAULT_API_HOSTS] };
     // Default CORS to same-origin only unless explicitly configured. A
     // multi-tenant API must not reflect arbitrary origins by default.
     if (!this.config.corsOrigins) {
@@ -197,6 +241,28 @@ export class ApiServer {
     });
 
     this.app = new Hono();
+
+    const priv = this.listenConfig.role === 'worker' ? this.listenConfig.privateListener : null;
+    const log: ListenerLog = priv?.log ?? ((level, message) => console[level === 'info' ? 'log' : level](message));
+    this.privateListener = priv ? this.createPrivateListener(priv, log) : null;
+    this.fatalListenOptions = priv ? this.workerLoopbackOptions(log) : { kind: 'full' };
+  }
+
+  private workerLoopbackOptions(log: ListenerLog): ListenOptions {
+    const refusals = new RefusalLog('Worker loopback', log);
+    this.refusalLogs.loopback = refusals;
+    return { kind: 'worker-loopback', refusals };
+  }
+
+  private createPrivateListener(config: ApiPrivateListenerConfig, log: ListenerLog): PrivateListener {
+    const refusals = new RefusalLog('Private API', log);
+    this.refusalLogs.private = refusals;
+    return new PrivateListener({
+      ...config,
+      log,
+      bind: (host, onConnection) => this.listen(host, { kind: 'private', refusals, onConnection }),
+      onRefused: remote => refusals.connection(remote),
+    });
   }
 
   async initialize(): Promise<void> {
@@ -271,19 +337,26 @@ export class ApiServer {
     // gated page), and it has its own much larger bucket registered below.
     // Stacking the two would defeat that one.
     const generalLimiter = rateLimitMiddleware();
+    const meshLimiter = meshRateLimitMiddleware();
+    // A worker listens on loopback and on its private addresses only, so a peer
+    // that is not this host came through the private door.
+    const isMeshPeer = (env: unknown): boolean => {
+      const remote = peerOf(env);
+      return this.listenConfig.role === 'worker' && remote !== undefined && !isLoopbackHost(stripV4Mapped(remote));
+    };
     this.app.use('/api/*', async (c, next) => {
       if (ACCESS_VERIFY_PATH_RE.test(new URL(c.req.url).pathname)) return next();
-      return generalLimiter(c, next as never);
+      return (isMeshPeer(c.env) ? meshLimiter : generalLimiter)(c, next as never);
     });
 
     // SEC-3 (Tier B): what a tenant container may reach on the control plane.
     //
-    // Registered BEFORE the request logger and the audit log so a refused
-    // container request is still logged as the 404 it becomes, and before
-    // `setupRoutes` so it covers the discovery routes and the dashboard as well
-    // as `/api/*`. Docker-only: under `none` isolation there is no drop-net,
-    // and every address the check could match would be an operator's own
-    // network. See container-origin.ts for why this is a denylist and what
+    // Registered BEFORE the request logger and the audit log, so a request it
+    // refuses reaches neither: the 404 is not logged or audited anywhere. And
+    // before `setupRoutes`, so it covers the discovery routes and the dashboard
+    // as well as `/api/*`. Docker-only: under `none` isolation there is no
+    // drop-net, and every address the check could match would be an operator's
+    // own network. See container-origin.ts for why this is a denylist and what
     // `DROP_API_HOST=127.0.0.1` does instead.
     if (this.config.isolation === 'docker') {
       this.app.use('*', containerOriginGate());
@@ -353,6 +426,7 @@ export class ApiServer {
     // registered unconditionally like the auth-login limiter above — an
     // auth-disabled (single-operator) box still gets flood protection.
     v1.use('/apps/*/source', uploadRateLimitMiddleware());
+    v1.use('/admin/nodes/:id/apps/:name/source', uploadRateLimitMiddleware());
 
     // An explicit redeploy waits for a builder slot and runs a full install
     // and build, so it gets its own bucket too, registered unconditionally. One
@@ -637,6 +711,18 @@ export class ApiServer {
       v1.use('/admin/*', authMiddleware('admin'));
     }
 
+    // A worker takes no new share or guest invite (#448): refused before a quota
+    // is charged, a guest created or a mail sent. Revoking and disabling stay open.
+    if (this.listenConfig.role === 'worker') {
+      const noSharing: MiddlewareHandler = async (c, next) => {
+        if (c.req.method === 'POST') throw new NotSupportedOnWorkerError('access');
+        await next();
+      };
+      v1.use('/apps/:name/share', noSharing);
+      v1.use('/apps/:name/share/:userId', noSharing);
+      v1.use('/apps/:name/share/guests/:guestId', noSharing);
+    }
+
     // Mount all routes (auth middleware applied above when enabled)
     v1.route('/apps', appsRoutes);
     v1.route('/usage', usageRoutes);
@@ -861,6 +947,10 @@ export class ApiServer {
         );
       }
 
+      // Thrown by the config store and the platform, so not an HttpError.
+      const refused = platformRefusalResponse(c, err);
+      if (refused) return refused;
+
       // Unexpected error: the real message/stack is logged above. Return a
       // generic message so internal details (filesystem paths, DB/driver
       // errors, stack text) never leak to API clients.
@@ -880,23 +970,37 @@ export class ApiServer {
       await this.initialize();
     }
 
-    const hosts = this.config.hosts ?? [];
+    const hosts = this.listenConfig.role === 'worker' ? this.listenConfig.loopbackHosts : this.listenConfig.hosts;
     if (hosts.length === 0) {
       // Never widen to a default here: the constructor already supplied one,
       // so an empty list is a caller bug, and every-interface is the unsafe guess.
       throw new Error('API server has no address to listen on');
+    }
+    // A worker's fatal list must stay loopback-only: an address that slipped in
+    // here would be bound outside the private listener, with no gate, no peer
+    // check and no retry. That is a programming error, not an operator setting.
+    const strays = this.listenConfig.role === 'worker' ? hosts.filter(h => !isLoopbackHost(h)) : [];
+    if (strays.length > 0) {
+      throw new Error(`A worker's loopbackHosts must be loopback addresses, got: ${strays.join(', ')}`);
     }
     // One listener per address, opened in order. A bind failure (the port is
     // taken, the address is not on this host) rejects start() and closes the
     // listeners already open, so the platform never runs on part of the list.
     try {
       for (const host of hosts) {
-        this.servers.push(await this.listen(host));
+        this.servers.push(await this.listen(host, this.fatalListenOptions));
       }
     } catch (err) {
+      // A failed start is final for the private door: once stopped it stays shut,
+      // even if start() is called again and succeeds.
+      this.privateListener?.stop();
       this.closeListeners();
       throw err;
     }
+    // Loopback is up, so the private door may now be evaluated. It is not
+    // evaluated here: the platform calls `reevaluate()` once its ops are wired,
+    // so the door cannot open before the routes behind it can answer.
+    this.privateListener?.arm();
     if (this.config.enableAuth) {
       console.log('Authentication: ENABLED');
     } else {
@@ -904,11 +1008,18 @@ export class ApiServer {
     }
   }
 
-  private listen(host: string): Promise<ReturnType<typeof serve>> {
+  /**
+   * Open one listener. A `full` one serves the whole app. A `worker-loopback`
+   * one does too, but only to a local caller. A `private` one answers
+   * only the private surface (the rest never reaches the app), whatever else
+   * is configured; `onConnection` sees each accepted socket before a byte is read
+   * from it.
+   */
+  private listen(host: string, options: ListenOptions): Promise<ReturnType<typeof serve>> {
     return new Promise((resolve, reject) => {
       const server = serve(
         {
-          fetch: this.app.fetch,
+          fetch: this.fetchFor(options),
           port: this.config.port,
           hostname: host,
         },
@@ -918,15 +1029,23 @@ export class ApiServer {
           resolve(server);
         }
       );
+      if (options.kind === 'private') server.on('connection', options.onConnection);
       const onError = (err: Error): void => {
         server.close();
-        reject(new Error(`API server could not listen on ${host}:${this.config.port}: ${err.message}`));
+        reject(new Error(`API server could not listen on ${host}:${this.config.port}: ${err.message}`, { cause: err }));
       };
       server.once('error', onError);
     });
   }
 
-  /** The address of every open listener, in the order of `hosts`. */
+  /** The app's fetch behind the door of this kind of listener. */
+  private fetchFor(options: ListenOptions): Hono['fetch'] {
+    if (options.kind === 'private') return createPrivateFetch(this.app.fetch, options.refusals);
+    if (options.kind === 'worker-loopback') return createWorkerLoopbackFetch(this.app.fetch, options.refusals);
+    return this.app.fetch;
+  }
+
+  /** The address of every open fatal listener (all of a standalone node's, a worker's loopback ones), in listing order. */
   listenAddresses(): AddressInfo[] {
     return this.servers.map(s => s.address()).filter((a): a is AddressInfo => a !== null && typeof a === 'object');
   }
@@ -938,8 +1057,28 @@ export class ApiServer {
     this.servers = [];
   }
 
+  /**
+   * Re-run the worker gate and open or close the private listener to match.
+   * A no-op on a standalone node, and until `start()` has bound loopback.
+   * Never rejects.
+   */
+  async reevaluate(): Promise<void> {
+    await this.privateListener?.reevaluate();
+  }
+
+  /** The private listener's state; null on a standalone node, which has none. */
+  getPrivateListenerStatus(): PrivateListenerStatus | null {
+    return this.privateListener?.status() ?? null;
+  }
+
+  /** What each restricted door has turned away since boot, keyed by door; empty on a standalone node. */
+  getRefusalCounts(): Partial<Record<NodeDoor, NodeDoorRefusals>> {
+    return Object.fromEntries(Object.entries(this.refusalLogs).map(([door, log]) => [door, log.counts()]));
+  }
+
   async stop(): Promise<void> {
     closeAuditLog();
+    this.privateListener?.stop();
     this.closeListeners();
   }
 
