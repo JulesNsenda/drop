@@ -143,8 +143,7 @@ that server do not answer for a short time.
 ## Step 1: upgrade, and change nothing else
 
 Upgrade the worker to a release that has the worker role, the way you normally
-upgrade. It is newer than 1.8.4, and `CHANGELOG.md` names it. Do not touch
-`drop.env` yet.
+upgrade. 1.9.0 is the first one. Do not touch `drop.env` yet.
 
 Check:
 
@@ -155,7 +154,12 @@ drop list --all                                                      # every app
 
 If the first command prints nothing, the release is too old. Stop here. Run
 `drop` as the `drop` user; if it is not on your `PATH`, use
-`node /opt/drop/dist/index.js` in its place.
+`node /opt/drop/dist/cli/index.js` in its place.
+
+**Never run `/opt/drop/dist/index.js` by hand.** That file is the server, not the
+CLI: whatever arguments you give it, it starts a second DROP, which stops the
+running one's Caddy and PostgreSQL when it exits. Every site on the server is
+then down until you run `sudo systemctl restart drop-platform`.
 
 Undo: none needed. The worker role is off until you set `DROP_ROLE`.
 
