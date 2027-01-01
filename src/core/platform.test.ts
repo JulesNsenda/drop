@@ -18,7 +18,7 @@ import { resetDeployBreaker, getDeployBreaker } from '../managers/guardrail/depl
 import * as detectorModule from './detector';
 import { getDetector, parseDropYaml, DetectionResult } from './detector';
 import * as diskUtils from '../utils/disk';
-import { createApiKey, deleteApiKeysByName } from '../api/middleware/auth';
+import { createApiKey, deleteApiKeysByName, owedKeyRevocations } from '../api/middleware/auth';
 import { setPublicUrl } from '../api/runtime-config';
 import { getMailQuota, resetMailQuota } from '../managers/guardrail/principal-quota';
 import { getAppGuestManager, resetAppGuests } from '../managers/app-guest';
@@ -1889,6 +1889,96 @@ describe('buildStartSpec — DROP_API_KEY provisioning grant (PR2)', () => {
       undefined,
       ['users:create']
     );
+  });
+
+  it.each<[string, unknown]>([
+    ['cleared', []],
+    ['replaced by text', 'users:create'],
+  ])('drops a key whose grant was %s while it was being minted', async (_label, after) => {
+    platform = createPlatform({
+      dropRoot: tempDir,
+      logLevel: 'error',
+      apiPort: 4116,
+      isolation: 'none',
+    });
+    await platform.start();
+    let scopes: unknown = ['users:create'];
+    (platform as any).appConfigService = {
+      getConfig: jest.fn(() => ({ grantedApiScopes: scopes })),
+    };
+    (createApiKey as jest.Mock).mockImplementationOnce(async () => {
+      scopes = after;
+      return { key: 'drop_stalekey' };
+    });
+
+    const spec = await (platform as any).buildStartSpec(
+      'app-narrowed',
+      path.join(tempDir, 'app-narrowed'),
+      detection,
+      3010,
+      path.join(tempDir, 'data'),
+      {}
+    );
+
+    expect(createApiKey).toHaveBeenCalled();
+    expect(spec.env.DROP_API_KEY).toBeUndefined();
+    // Once to rotate out the previous key, once to revoke the one just minted.
+    expect(deleteApiKeysByName).toHaveBeenCalledTimes(2);
+  });
+
+  it('mints nothing, and does not throw, for a grant that is not a list', async () => {
+    platform = createPlatform({
+      dropRoot: tempDir,
+      logLevel: 'error',
+      apiPort: 4117,
+      isolation: 'none',
+    });
+    await platform.start();
+    (platform as any).appConfigService = {
+      getConfig: jest.fn(() => ({ grantedApiScopes: 'users:create' })),
+    };
+    (createApiKey as jest.Mock).mockClear();
+
+    const spec = await (platform as any).buildStartSpec(
+      'app-edited',
+      path.join(tempDir, 'app-edited'),
+      detection,
+      3011,
+      path.join(tempDir, 'data'),
+      {}
+    );
+
+    expect(createApiKey).not.toHaveBeenCalled();
+    expect(spec.env.DROP_API_KEY).toBeUndefined();
+  });
+
+  it.each<[string, () => void, boolean]>([
+    ['removes the old key', () => (deleteApiKeysByName as jest.Mock).mockResolvedValueOnce(true), false],
+    ['finds no credential store', () => (deleteApiKeysByName as jest.Mock).mockResolvedValueOnce(false), true],
+    ['cannot save the removal', () => (deleteApiKeysByName as jest.Mock).mockRejectedValueOnce(new Error('disk')), true],
+  ])('an owed revocation when a start %s: still owed is %s', async (_label, arrange, stillOwed) => {
+    platform = createPlatform({
+      dropRoot: tempDir,
+      logLevel: 'error',
+      apiPort: 4118,
+      isolation: 'none',
+    });
+    await platform.start();
+    (platform as any).appConfigService = { getConfig: jest.fn().mockReturnValue(undefined) };
+    owedKeyRevocations.add('app-owed');
+    arrange();
+
+    await (platform as any).buildStartSpec(
+      'app-owed',
+      path.join(tempDir, 'app-owed'),
+      detection,
+      3012,
+      path.join(tempDir, 'data'),
+      {}
+    );
+
+    expect(owedKeyRevocations.has('app-owed')).toBe(stillOwed);
+    owedKeyRevocations.delete('app-owed');
   });
 
   it('omits DROP_API_KEY entirely when the app has no granted scopes', async () => {

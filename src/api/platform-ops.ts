@@ -22,6 +22,7 @@ import type { SuspensionRefusal } from '../managers/suspension/suspension-store'
 import type { AttachableServiceId, AttachServiceResult, DetachServiceResult } from './services-wire.types';
 import type { AccessGateVerdict } from '../managers/guardrail/access-gate';
 import type { DeployActorInfo } from '../managers/guardrail/deploy-breaker';
+import type { NodeStatus } from './node-wire.types';
 import type { TokenCaller } from '../core/git-deploy/git-deploy.types';
 
 /**
@@ -249,6 +250,8 @@ export type SuspendAppResult =
 
 /** What `unsuspendApp` did: whether a record was lifted, or the same case-collision refusal. */
 export type UnsuspendAppResult = { unsuspended: boolean } | { refused: 'case-collision'; names: string[] };
+
+export type { NodeStatus };
 
 export interface PlatformOps {
   /**
@@ -501,6 +504,9 @@ export interface PlatformOps {
 
   /** Whether the pipeline is currently held. */
   isQuiesced(): boolean;
+
+  /** The node's role and private-listener state. */
+  nodeStatus(): NodeStatus;
 }
 
 let platformOps: PlatformOps | null = null;

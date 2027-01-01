@@ -26,6 +26,7 @@ import { getAppMcpResourceUrl } from '../oauth/app-resources';
 import { canAccess } from '../access';
 import { verifyAppMcpAccessToken } from '../middleware/auth';
 import { computeAppUrl } from '../../utils/app-url';
+import { asksForDropGuard } from '../../core/detector/mcp-detect';
 
 const mcpGateway = new Hono();
 
@@ -60,7 +61,7 @@ mcpGateway.get('/verify', async (c) => {
     // `source: 'declared'` AND `auth: 'drop'`: DROP only vouches for an
     // endpoint whose owner asked it to. An inferred label must never put a
     // login gate in front of someone's app.
-    if (config?.mcp?.source !== 'declared' || config.mcp.auth !== 'drop') return deny(c);
+    if (!asksForDropGuard(config?.mcp)) return deny(c);
 
     const app = getStateManager().getApp(appName);
     if (!app) return deny(c);

@@ -4,7 +4,7 @@
  * Exports all API components.
  */
 
-export { ApiServer, createApiServer, type ApiServerConfig } from './server';
+export { ApiServer, createApiServer, type ApiServerConfig, type ApiListenConfig } from './server';
 export * from './types';
 export { HttpError, NotFoundError, ValidationError, ConflictError } from './middleware/error';
 export {

@@ -233,6 +233,7 @@ export const ErrorCodes = {
   VALIDATION_ERROR: 'VALIDATION_ERROR',
   INTERNAL_ERROR: 'INTERNAL_ERROR',
   CONFLICT: 'CONFLICT',
+  NOT_SUPPORTED_ON_WORKER: 'NOT_SUPPORTED_ON_WORKER',
   BAD_REQUEST: 'BAD_REQUEST',
   // There is deliberately no FORBIDDEN code. The convention across the API is
   // UNAUTHORIZED paired with an explicit 403 status for a

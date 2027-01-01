@@ -52,6 +52,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `GRANT CONNECT ON DATABASE postgres TO "<role>"` for it. A grant to `PUBLIC`
   is removed again at the next start.
 
+### Added
+
+- On a node started with `DROP_ROLE=worker`, setting or widening an access rule,
+  sharing an app, inviting a guest and granting API scopes are refused with 409
+  `NOT_SUPPORTED_ON_WORKER`, and a deploy whose `drop.yaml` asks for
+  `mcp.auth: drop`, where none is stored, fails before anything is built.
+  Narrowing, clearing and revoking still work.
+
+### Changed
+
+- A redeploy applies changes to `mcp`. A restart, a rollback and a promotion take
+  the setting of the version they start. An app whose `drop.yaml` changed `mcp`
+  since its first deploy gets that setting at its next restart or redeploy.
+- An app that asks for `mcp.auth: drop` is not started until Caddy has taken the
+  guard on every route of the app.
+
 ## [1.8.4] - 2026-12-18
 
 ### Fixed

@@ -336,6 +336,7 @@ describe('app suspension routes', () => {
       const updateSystemConfig = jest.fn().mockResolvedValue({});
       jest.spyOn(appConfigModule, 'getAppConfigService').mockReturnValue({
         updateSystemConfig,
+        assertWritable: jest.fn(),
         getConfig: jest.fn().mockReturnValue({ grantedApiScopes: scopes }),
       } as never);
       return updateSystemConfig;

@@ -9,9 +9,10 @@
  */
 
 import type { Context } from 'hono';
-import { error } from '../types';
+import { error, ErrorCodes } from '../types';
 import type { AuthContext } from '../middleware/auth';
-import type { AppSuspendedError } from '../platform-ops';
+import { AppSuspendedError } from '../platform-ops';
+import { NotSupportedOnWorkerError } from '../../core/worker-state';
 
 /**
  * 409 for a start the suspension refused. `APP_SUSPENDED` is its own code so a
@@ -21,4 +22,17 @@ import type { AppSuspendedError } from '../platform-ops';
 export function appSuspendedResponse(c: Context, err: AppSuspendedError) {
   const auth = (c.get as Function)('auth') as AuthContext | undefined;
   return c.json(error(err.code, err.messageFor(auth?.role === 'admin')), 409);
+}
+
+/**
+ * The 409 for what the platform refuses outright (a suspension, or a worker), or
+ * undefined for any other error. `done` says what the request had already changed.
+ */
+export function platformRefusalResponse(c: Context, err: unknown, done = ''): Response | undefined {
+  if (err instanceof AppSuspendedError) return appSuspendedResponse(c, err);
+  if (err instanceof NotSupportedOnWorkerError) {
+    const body = error(ErrorCodes.NOT_SUPPORTED_ON_WORKER, `${done}${err.message}`, { feature: err.feature });
+    return c.json(body, 409);
+  }
+  return undefined;
 }

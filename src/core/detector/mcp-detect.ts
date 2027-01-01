@@ -21,6 +21,14 @@ import type { AppMcpConfig } from './drop-yaml-parser';
 /** Endpoint path when nothing says otherwise. */
 export const DEFAULT_MCP_PATH = '/mcp';
 
+/**
+ * Whether this `mcp` asks DROP to guard the endpoint: declared, with `auth: drop`.
+ * Inference never enrolls an app into a login gate.
+ */
+export function asksForDropGuard<T extends { source?: string; auth?: string }>(mcp: T | undefined): mcp is T {
+  return mcp?.source === 'declared' && mcp.auth === 'drop';
+}
+
 /** A resolved MCP endpoint for an app. */
 export interface McpEndpoint {
   path: string;

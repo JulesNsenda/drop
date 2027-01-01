@@ -16,11 +16,27 @@ import * as path from 'path';
 const RENAME_RETRIES = 3;
 const RENAME_RETRY_DELAY_MS = 50;
 
+// Not unref'd: a caller is waiting for what is retried, so the process must not exit first.
 function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    const t = setTimeout(resolve, ms);
-    t.unref?.();
-  });
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Run a file operation, and run it again a few times, briefly, while it fails in a
+ * way `mayPass` accepts. Throws what the last attempt threw.
+ */
+export async function withRetry<T>(
+  operation: () => Promise<T>,
+  mayPass: (error: unknown) => boolean = () => true
+): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (attempt >= RENAME_RETRIES || !mayPass(error)) throw error;
+      await delay(RENAME_RETRY_DELAY_MS * attempt);
+    }
+  }
 }
 
 /** Write `data` to `filePath` atomically, preserving `mode` on the final file. */
@@ -47,20 +63,13 @@ export async function writeFileAtomic(
   }
 
   // On Windows an antivirus/indexer can briefly hold the target open; retry.
-  let lastErr: unknown;
-  for (let attempt = 0; attempt < RENAME_RETRIES; attempt++) {
-    try {
-      await fs.rename(tmpPath, filePath);
-      return;
-    } catch (err) {
-      lastErr = err;
-      await delay(RENAME_RETRY_DELAY_MS * (attempt + 1));
-    }
+  try {
+    await withRetry(() => fs.rename(tmpPath, filePath));
+  } catch (error) {
+    // Give up — clean up the temp file and surface the error.
+    await fs.rm(tmpPath, { force: true }).catch(() => undefined);
+    throw error;
   }
-
-  // Give up — clean up the temp file and surface the error.
-  await fs.rm(tmpPath, { force: true }).catch(() => undefined);
-  throw lastErr;
 }
 
 /** Serialize JSON (pretty) and write it atomically. */

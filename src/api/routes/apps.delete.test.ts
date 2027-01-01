@@ -11,7 +11,7 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
 import { ApiServer } from '../server';
-import { createUser, resetAuth } from '../middleware/auth';
+import { appProvisionKeyName, createApiKey, createUser, resetAuth, verifyApiKey } from '../middleware/auth';
 import { getTestToken } from '../__testutils__/auth';
 import { getStateManager, resetStateManager } from '../../managers/app/state-manager';
 import { getAppConfigService, resetAppConfigService } from '../../managers/app/app-config';
@@ -41,6 +41,61 @@ function makeMockRuntime(): AppRuntime {
     disconnect: jest.fn(),
   } as unknown as AppRuntime;
 }
+
+describe('DELETE /api/v1/apps/:name — the app’s DROP API key', () => {
+  let tempDir: string;
+  let server: ApiServer;
+
+  beforeEach(async () => {
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'drop-delete-key-test-'));
+    jest.spyOn(console, 'log').mockImplementation();
+    jest.spyOn(console, 'warn').mockImplementation();
+    resetStateManager();
+    resetAuth();
+    resetPlatformOps();
+    resetAppConfigService();
+    getStateManager({ stateFilePath: path.join(tempDir, 'apps.json') });
+    jest.spyOn(runtimeModule, 'getAppRuntime').mockReturnValue(makeMockRuntime());
+    server = new ApiServer({ port: 3098, enableAuth: true, credentialsPath: path.join(tempDir, 'credentials.json') });
+    await server.initialize();
+  });
+
+  afterEach(async () => {
+    await server.stop();
+    await getStateManager().close();
+    resetStateManager();
+    resetAppConfigService();
+    jest.restoreAllMocks();
+    await fs.rm(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+
+  it('no longer works by the time the app’s config is deleted', async () => {
+    await createUser({ username: 'root', role: 'admin', credential: { password: 'password123' } });
+    const token = await getTestToken('root', 'password123');
+    await getStateManager().registerApp('shop', path.join(tempDir, 'shop'));
+    const configs = getAppConfigService({
+      configDir: path.join(tempDir, 'appconf'),
+      webappsDir: path.join(tempDir, 'webapps'),
+    });
+    await configs.initialize();
+    await configs.upsertConfig('shop', { type: 'nodejs' });
+    const { key } = await createApiKey(appProvisionKeyName('shop'), 'none', undefined, ['users:create']);
+    const remove = configs.deleteConfig.bind(configs);
+    let workedAtDelete: boolean | undefined;
+    jest.spyOn(configs, 'deleteConfig').mockImplementationOnce(async name => {
+      workedAtDelete = (await verifyApiKey(key)) !== null;
+      return remove(name);
+    });
+
+    const res = await server.getApp().request('/api/v1/apps/shop', {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+
+    expect(res.status).toBe(200);
+    expect(workedAtDelete).toBe(false);
+  });
+});
 
 describe('DELETE /api/v1/apps/:name — database teardown', () => {
   let tempDir: string;
@@ -424,6 +479,21 @@ describe('DELETE /api/v1/apps/:name — group-aware (M4)', () => {
 
     expect(res.status).toBe(200);
     await expect(fs.access(containerDir)).rejects.toThrow();
+  });
+
+  it('revokes the container’s API key when its last child is deleted', async () => {
+    setPlatformOps(makeOps({ removeGroup }));
+    const sm = getStateManager();
+    await sm.registerApp('grp-repo', path.join(tempDir, 'webapps', 'grp-repo'));
+    await sm.updateApp('grp-repo', { userId: ownerId, group: 'grp', isGroupContainer: true });
+    const { key } = await createApiKey(appProvisionKeyName('grp-repo'), 'none', undefined, ['users:create']);
+
+    for (const child of ['grp-backend', 'grp-frontend']) {
+      await hono.request(`/api/v1/apps/${child}`, { method: 'DELETE', headers: authHeader(ownerToken) });
+    }
+
+    expect(sm.getApp('grp-repo')).toBeUndefined();
+    expect(await verifyApiKey(key)).toBeNull();
   });
 
   it('does NOT remove the group container folder while siblings remain', async () => {
