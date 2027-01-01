@@ -69,6 +69,7 @@ describe('GET /admin/node', () => {
           describeNode(node.status(t.server.getPrivateListenerStatus(), t.server.getRefusalCounts()), {
             isolation: settings.isolation,
             domainSuffix: 'drop.example',
+            publicAddresses: [],
             instanceId: INSTANCE_ID,
           }),
       })
@@ -118,6 +119,7 @@ describe('GET /admin/node', () => {
     version: getPlatformVersion(),
     isolation,
     domainSuffix: 'drop.example',
+    publicAddresses: expect.any(Array),
     apiCompat: { min: 1, max: 1 },
     surfaceVersion: PRIVATE_SURFACE_VERSION,
     instanceId: INSTANCE_ID,
@@ -214,6 +216,7 @@ describe('GET /admin/node', () => {
         'instanceId',
         'isolation',
         'privateListener',
+        'publicAddresses',
         'refused',
         'role',
         'roleKnown',

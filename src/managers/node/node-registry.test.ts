@@ -352,6 +352,19 @@ describe('NodeRegistry', () => {
       expect(ask).not.toHaveBeenCalled();
     });
 
+    it('manages no domain on a worker that does not offer it yet, and says so', async () => {
+      ask.mockResolvedValue(worker({ surfaceVersion: 3 }));
+      const { id } = await registry.add(B);
+      await expect(registry.read(id, '/api/v1/apps/shop/domain', 4)).rejects.toThrow(/too old to have custom domains/);
+      await expect(registry.write(id, { ...START, since: 4 })).rejects.toThrow(/too old to have custom domains/);
+    });
+
+    it('lists the public addresses a worker reports, and nothing that is not one', async () => {
+      ask.mockResolvedValue(worker({ publicAddresses: ['203.0.113.20', '<b>', 7] }));
+      await registry.add(B);
+      expect((await registry.list())[0].status.publicAddresses).toEqual(['203.0.113.20']);
+    });
+
     it('places a new name once across all servers, and lets an app be deployed again where it is', async () => {
       const apps: Record<string, string[]> = { '10.99.0.7': ['shop'], '10.99.0.8': [] };
       serve(apps);

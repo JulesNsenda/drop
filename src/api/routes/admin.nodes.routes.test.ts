@@ -106,7 +106,7 @@ describe('/admin/nodes', () => {
       worker = http.createServer((req, res) => {
         if (req.url === '/api/v1/admin/node') {
           const apiCompat = { min: 1, max: 1 };
-          return json(200, { role: 'worker', apiCompat, instanceId: 'b', surfaceVersion: 3 })(req, res);
+          return json(200, { role: 'worker', apiCompat, instanceId: 'b', surfaceVersion: 4 })(req, res);
         }
         asked.push(req.method === 'GET' ? (req.url ?? '') : `${req.method} ${req.url}`);
         reply(req, res);
@@ -248,6 +248,46 @@ describe('/admin/nodes', () => {
       expect(JSON.parse(sent.body)).toEqual({ repoUrl, name: 'shop', autoRedeploy: false });
     });
 
+    it("sets and verifies a custom domain on the worker, and passes on its answer's known fields", async () => {
+      const status = {
+        domain: 'shop.example.com',
+        state: 'pending',
+        routed: false,
+        records: [{ type: 'A', name: 'shop.example.com', value: '203.0.113.20', use: 'apex' }, { type: 'TXT' }, null],
+        dns: { resolves: false, pointsHere: false },
+        certificate: null,
+        message: 'not yet',
+      };
+      const shown = { ...status, app: 'shop', records: [status.records[0]] };
+      reply = json(200, { ...status, secret: 'x' });
+      expect((await call('GET', `/${id}/apps/shop/domain`, admin)).body.data).toEqual(shown);
+
+      const sent = takes({ message: 'set', status });
+      const set = await call('PUT', `/${id}/apps/shop/domain`, admin, { domain: 'shop.example.com' });
+      expect(set).toMatchObject({ status: 200, body: { data: { status: shown } } });
+      expect(JSON.parse(sent.body)).toEqual({ domain: 'shop.example.com' });
+
+      takes({ ...status, state: 'verified', routed: true });
+      const verified = await call('POST', `/${id}/apps/shop/domain/verify`, admin);
+      expect(verified.body.data).toMatchObject({ state: 'verified', routed: true });
+      expect(asked.slice(-1)).toEqual(['POST /api/v1/apps/shop/domain/verify']);
+
+      reply = json(200, { state: 'odd' });
+      expect((await call('GET', `/${id}/apps/shop/domain`, admin)).status).toBe(503);
+    });
+
+    it('does not take an unusable body for the removal of a domain', async () => {
+      const sent = takes({ status: { state: 'none' } });
+      for (const body of [[], { domain: 7 }, 'x']) {
+        expect((await call('PUT', `/${id}/apps/shop/domain`, admin, body)).status).toBe(400);
+      }
+      expect((await t.hono.request(`/api/v1/admin/nodes/${id}/apps/shop/domain`, {
+        method: 'PUT', headers: { Authorization: `Bearer ${admin}` }, body: '{',
+      })).status).toBe(400);
+      expect((await call('PUT', `/${id}/apps/shop/domain`, admin, {})).status).toBe(200);
+      expect(JSON.parse(sent.body)).toEqual({ domain: '' });
+    });
+
     it('serves an app whose folder name has a dot, and deploys none under such a name', async () => {
       reply = json(200, { name: 'my.app', type: 'static', status: 'running' });
       expect(await call('GET', `/${id}/apps/my.app`, admin)).toMatchObject({ status: 200, body: { data: { name: 'my.app' } } });
@@ -274,6 +314,8 @@ describe('/admin/nodes', () => {
         ['POST', '/git/deploy'],
         ['PUT', '/secrets/shop'],
         ['DELETE', '/secrets/shop/KEY'],
+        ['PUT', '/apps/shop/domain'],
+        ['POST', '/apps/shop/domain/verify'],
       ];
       for (const [method, url] of routes) expect((await call(method, `/${id}${url}`, user, {})).status).toBe(403);
       expect(asked).toEqual([]);

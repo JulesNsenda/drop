@@ -14,6 +14,10 @@
 #       the apex elsewhere, every later run (including --provision on CI
 #       deploys) leaves it alone — delete the file to restore the default.
 #   These settings persist in /etc/drop/drop.env and survive upgrades/deploys.
+#
+#   # Multi-node, on a server that runs DROP and has its WireGuard tunnel (docs/MULTI-NODE.md):
+#   sudo bash install.sh --worker=10.99.0.2   # make this server a worker, at its tunnel address
+#   sudo bash install.sh --main-node          # the main server: add its firewall rules
 set -euo pipefail
 
 # Force a root-owned, non-group-writable PATH before anything else runs.
@@ -78,6 +82,10 @@ ISOLATION=""       # "docker" to enable container isolation; empty to leave unch
 # host UID a bind-mounted data dir must be owned by. See ensure_userns_remap.
 USERNS_REMAP=0
 FROM_RELEASE=false # install the prebuilt GitHub Release artifact instead of building from source
+WORKER_IP=""       # --worker=<tunnel address>: make this server a worker
+WORKER=false
+MAIN_NODE=false    # --main-node: the firewall rules of the main server
+NODE_IF="wg0"      # --node-interface=: the WireGuard interface
 RELEASE_TAG=""     # specific release tag to install; empty means "latest"
 # Records which release tag is installed. A release install has no .git, so this
 # marker is the ONLY thing that lets a later run tell "already installed" from
@@ -132,9 +140,12 @@ while [[ $# -gt 0 ]]; do
     --port=*)          API_PORT="${1#*=}" ;;
     --isolation=*)     ISOLATION="${1#*=}" ;;
     --userns-remap)    USERNS_REMAP=1 ;;
+    --worker=*)        WORKER_IP="${1#*=}"; WORKER=true ;;
+    --main-node)       MAIN_NODE=true ;;
+    --node-interface=*) NODE_IF="${1#*=}" ;;
     --from-release)    FROM_RELEASE=true ;;
     --from-release=*)  FROM_RELEASE=true; RELEASE_TAG="${1#*=}" ;;
-    *) error "Unknown option: $1 (try --bootstrap, --upgrade, --provision, --from-release[=vX.Y.Z], --domain=, --https, --acme-email=, --deploy-pubkey=, --isolation=docker, --userns-remap, --dir=, --root=, --branch=, --link)" ;;
+    *) error "Unknown option: $1 (try --bootstrap, --upgrade, --provision, --from-release[=vX.Y.Z], --domain=, --https, --acme-email=, --deploy-pubkey=, --worker=, --main-node, --node-interface=, --isolation=docker, --userns-remap, --dir=, --root=, --branch=, --link)" ;;
   esac
   shift
 done
@@ -148,6 +159,17 @@ done
 # trust model with a success banner and no warning.
 if [[ -n "$ISOLATION" && ! "$ISOLATION" =~ ^(docker|none)$ ]]; then
   error "Invalid --isolation='$ISOLATION' (expected 'docker' or 'none')"
+fi
+
+if $WORKER || $MAIN_NODE; then
+  $WORKER && $MAIN_NODE && error "--worker= and --main-node are for two different servers"
+  if $UPGRADE || $PROVISION || $BOOTSTRAP || $FROM_RELEASE || [[ -n "$ISOLATION$DOMAIN" ]]; then
+    error "--worker= and --main-node set up a DROP that is installed already. Run them on their own."
+  fi
+  if $WORKER && [[ ! "$WORKER_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+    error "Invalid --worker='$WORKER_IP' (expected this server's IPv4 address on the tunnel, such as 10.99.0.2)"
+  fi
+  [[ "$NODE_IF" =~ ^[A-Za-z0-9_.-]{1,15}$ ]] || error "Invalid --node-interface='$NODE_IF'"
 fi
 
 # ── acquisition-mode guards ──────────────────────────────────────────────────
@@ -210,7 +232,7 @@ elif [[ -f "$RELEASE_MARKER" ]]; then
   # the marker would permanently break the only privileged re-provision path
   # it also installs -- taking CI deploys, `--domain=`/`--https` runs and the
   # documented --bootstrap remediation with it.
-  if ! $PROVISION && ! $BOOTSTRAP && ! $FROM_RELEASE; then
+  if ! $PROVISION && ! $BOOTSTRAP && ! $FROM_RELEASE && ! $WORKER && ! $MAIN_NODE; then
     error "$INSTALL_DIR was installed from a release (see $RELEASE_MARKER); upgrade it with --from-release, not the source path."
   fi
 fi
@@ -1040,8 +1062,235 @@ provision_system() {
   ensure_apex_route
 }
 
+# ── multi-node: make an installed DROP a worker, or ready the main server ─────
+# The steps of docs/MULTI-NODE.md, for a server whose WireGuard tunnel is up.
+# Nothing is changed until every check has passed. `--provision` never comes
+# here: what these write lives in files it leaves alone.
+env_value() { sed -n "s|^$1=||p" "$ENV_FILE" 2>/dev/null | tail -n1 || true; }
+
+env_set() {
+  if grep -q "^$1=" "$ENV_FILE"; then
+    sed -i "s|^$1=.*|$1=$2|" "$ENV_FILE"
+  else
+    # A last line without a newline would otherwise swallow this one.
+    [[ -z "$(tail -c1 "$ENV_FILE")" ]] || echo >> "$ENV_FILE"
+    echo "$1=$2" >> "$ENV_FILE"
+  fi
+}
+
+# The firewall rules (step 3) and the unit that adds them at every boot.
+# The two files are the ones printed in the guide; a test holds them equal.
+write_node_firewall() {
+  local role="$1" ip="$2" bin=/usr/local/sbin/drop-node-firewall ip6
+  command -v iptables >/dev/null || aptget install -y iptables
+  # An IPv6 address is only ever added by hand: keep it.
+  ip6="$(sed -n 's|^WG_IP6=\([0-9a-fA-F:]*\).*|\1|p' "$bin" 2>/dev/null || true)"
+  info "Writing the tunnel firewall rules ($role)..."
+  harden_provision_dir
+  cat > "$bin" <<'FIREWALL'
+#!/bin/sh
+# Firewall rules for a DROP server in a WireGuard mesh.
+#   drop-node-firewall         add the rules that are missing (safe to run again)
+#   drop-node-firewall check   say which rules are in place; changes nothing
+set -eu
+ROLE=worker       # worker, or main for the main server
+WG_IF=wg0
+WG_IP=10.99.0.2   # this server's WireGuard address
+WG_IP6=           # its IPv6 WireGuard address, if it has one
+API_PORT=3000
+MODE=${1:-add}
+MISSING=0
+
+# One rule: report it (check), or put it at the top of its chain if it is missing.
+rule() {
+  cmd=$1 chain=$2
+  shift 2
+  if "$cmd" -w 5 -C "$chain" "$@" 2>/dev/null; then
+    [ "$MODE" != check ] || echo "ok       $cmd $chain $*"
+  elif [ "$MODE" = check ]; then
+    echo "MISSING  $cmd $chain $*"
+    MISSING=1
+  else
+    "$cmd" -w 5 -I "$chain" "$@"
+  fi
+}
+
+rules() {
+  cmd=$1 addr=$2
+  # Made here so the rules exist before Docker starts. Docker keeps a chain that is already there.
+  [ "$MODE" = check ] || "$cmd" -w 5 -N DOCKER-USER 2>/dev/null || true
+  # Rule 2: no container may open a connection into the tunnel.
+  rule "$cmd" DOCKER-USER -o "$WG_IF" -m conntrack --ctstate NEW -j DROP
+  [ "$ROLE" = worker ] || return 0
+  # Rule 3: nothing from the tunnel may open a connection to a container.
+  rule "$cmd" DOCKER-USER -i "$WG_IF" -m conntrack --ctstate NEW -j DROP
+  # Rule 1: the API port on the tunnel address answers only on the tunnel.
+  rule "$cmd" INPUT ! -i "$WG_IF" -d "$addr" -p tcp --dport "$API_PORT" -j DROP
+}
+
+rules iptables "$WG_IP"
+[ -z "$WG_IP6" ] || rules ip6tables "$WG_IP6"
+exit "$MISSING"
+FIREWALL
+  sed -i -e "s|^ROLE=worker |ROLE=$role |" -e "s|^WG_IF=wg0$|WG_IF=$NODE_IF|" \
+    -e "s|^WG_IP=10.99.0.2 |WG_IP=$ip |" -e "s|^WG_IP6= |WG_IP6=$ip6 |" \
+    -e "s|^API_PORT=3000$|API_PORT=$API_PORT|" "$bin"
+  chmod 755 "$bin"
+  cat > /etc/systemd/system/drop-node-firewall.service <<'UNIT'
+[Unit]
+Description=Firewall rules for a DROP server in a WireGuard mesh
+DefaultDependencies=no
+Wants=network-pre.target
+After=local-fs.target
+Before=network-pre.target docker.service drop-platform.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/drop-node-firewall
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable drop-node-firewall.service
+  systemctl restart drop-node-firewall.service
+  "$bin" check || error "The firewall rules are not in place. See step 3 of docs/MULTI-NODE.md."
+}
+
+# This server's address on the tunnel, with its prefix (10.99.0.2/24).
+tunnel_cidr() { ip -o -4 addr show dev "$NODE_IF" 2>/dev/null | awk 'NR == 1 {print $4}' || true; }
+
+require_tunnel() {
+  local cidr
+  cidr="$(tunnel_cidr)"
+  [[ -n "$cidr" ]] || error "There is no tunnel '$NODE_IF' with an IPv4 address here. Set WireGuard up first (step 2 of docs/MULTI-NODE.md)."
+  [[ "$cidr" != */32 ]] || error "'$NODE_IF' has $cidr. It needs the prefix of the whole tunnel network, such as /24."
+  if [[ -n "$WORKER_IP" && "${cidr%/*}" != "$WORKER_IP" ]]; then
+    error "'$NODE_IF' has the address ${cidr%/*}, not $WORKER_IP."
+  fi
+  systemctl is-enabled --quiet "wg-quick@$NODE_IF" || \
+    warn "wg-quick@$NODE_IF does not start at boot. Run: systemctl enable wg-quick@$NODE_IF"
+}
+
+# The files of apps that use what a worker does not support. Such an app would
+# answer its visitors with a 404 from the first start as a worker.
+unsupported_app_configs() {
+  local file
+  for file in "$DROP_ROOT"/data/appconf/webapps/*.yaml; do
+    [[ -f "$file" ]] || continue
+    if grep -qE '^access:|^[[:space:]]+auth:[[:space:]]*["'"'"']?drop\b' "$file" \
+      || grep -qE '^grantedApiScopes:[[:space:]]*([^[:space:][]|\[[[:space:]]*[^][:space:]]|$)' "$file"; then
+      echo "$file"
+    fi
+  done
+}
+
+# The bare domain answers 404 instead of the dashboard (step 5). A file that
+# sends it anywhere else than the API is the operator's, and stays.
+write_worker_apex() {
+  resolve_domain
+  [[ -n "$DOMAIN" ]] || return 0
+  local hosts_dir="$DROP_ROOT/data/appconf/caddy/hosts"
+  local host_file="$hosts_dir/${DOMAIN}.caddy"
+  [[ ! -L "$host_file" ]] || error "$host_file is a symlink. Remove it and run this again."
+  if [[ -e "$host_file" ]]; then
+    grep -qE "reverse_proxy[[:space:]].*:${API_PORT}\b" "$host_file" || return 0
+    cp -p "$host_file" "/root/${DOMAIN}.caddy.before-worker"
+  fi
+  info "The bare domain $DOMAIN will answer 404, not the dashboard..."
+  mkdir -p "$hosts_dir"
+  cat > "$host_file" <<EOF
+# Worker node: the bare domain does not serve the DROP dashboard or API.
+# Keep this file. If it is missing, install.sh --provision writes the default
+# again, and the default sends this host name to the API.
+http://$DOMAIN {
+    respond 404
+}
+EOF
+  chown "$DROP_USER:$DROP_USER" "$hosts_dir" "$host_file"
+}
+
+# Whether this start of the service logged $1, waiting up to $2 seconds.
+logged() {
+  local i
+  for ((i = 0; i < $2; i++)); do
+    journalctl -u "$SERVICE_NAME" --since "@$STARTED_AT" --no-pager 2>/dev/null | grep -F "$1" >/dev/null && return 0
+    sleep 1
+  done
+  return 1
+}
+
+restart_service() {
+  STARTED_AT="$(date +%s)"
+  systemctl restart "$SERVICE_NAME"
+}
+
+configure_worker() {
+  local unsupported
+  API_PORT="$(env_value DROP_API_PORT)"; API_PORT="${API_PORT:-3000}"
+  require_tunnel
+  [[ -f "$INSTALL_DIR/dist/core/worker-node.js" ]] || error "The DROP in $INSTALL_DIR has no worker role. Upgrade it first (1.9.0 or later)."
+  [[ "$(env_value DROP_ISOLATION)" == docker ]] || error "A worker needs docker isolation. See docs/DOCKER-ISOLATION.md."
+  unsupported="$(unsupported_app_configs)"
+  [[ -z "$unsupported" ]] || error "These apps use access rules, DROP API scopes or mcp.auth: drop, which a worker does not support:
+$unsupported
+Remove that first. See \"What a worker does not support\" in docs/MULTI-NODE.md."
+
+  write_node_firewall worker "$WORKER_IP"
+
+  # Wants= and After= only: anything stronger takes DROP down with the tunnel.
+  mkdir -p "/etc/systemd/system/$SERVICE_NAME.service.d"
+  cat > "/etc/systemd/system/$SERVICE_NAME.service.d/10-wireguard.conf" <<EOF
+[Unit]
+Wants=wg-quick@$NODE_IF.service
+After=wg-quick@$NODE_IF.service
+EOF
+  systemctl daemon-reload
+  write_worker_apex
+
+  # Kept from the first run: later ones would overwrite it with a worker's.
+  [[ -e "$ENV_FILE.before-worker" ]] || cp -p "$ENV_FILE" "$ENV_FILE.before-worker"
+  cp -p "$ENV_FILE" "$ENV_FILE.previous"
+  env_set DROP_ROLE worker
+  env_set DROP_API_HOST "127.0.0.1,$WORKER_IP"
+  [[ "$NODE_IF" == wg0 ]] || env_set DROP_NODE_INTERFACE "$NODE_IF"
+  chmod 600 "$ENV_FILE"
+
+  info "Restarting $SERVICE_NAME as a worker. The sites on this server drop for a moment..."
+  restart_service
+  if ! logged "Node role: worker" 90; then
+    mv -f "$ENV_FILE.previous" "$ENV_FILE"
+    restart_service
+    error "DROP did not start as a worker, so $ENV_FILE was put back and DROP restarted. Look at: journalctl -u $SERVICE_NAME"
+  fi
+  rm -f "$ENV_FILE.previous"
+  if logged "Private API listener is open" 60; then
+    info "This server is a worker, open to the main server on $WORKER_IP:$API_PORT."
+    info "Next: make an admin API key here, then on the main dashboard choose Nodes > Add node."
+  else
+    warn "This server is a worker and its apps run, but the main server cannot reach it yet. The reason:"
+    journalctl -u "$SERVICE_NAME" --since "@$STARTED_AT" --no-pager | grep "Private API" | tail -n 5 >&2 || true
+    exit 1
+  fi
+}
+
+configure_main_node() {
+  API_PORT="$(env_value DROP_API_PORT)"; API_PORT="${API_PORT:-3000}"
+  require_tunnel
+  local cidr
+  cidr="$(tunnel_cidr)"
+  write_node_firewall main "${cidr%/*}"
+  info "The main server is ready. Nothing was restarted."
+}
+
 # ── run ──────────────────────────────────────────────────────────────────────
-if $BOOTSTRAP; then
+if [[ -n "$WORKER_IP" ]]; then
+  configure_worker
+elif $MAIN_NODE; then
+  configure_main_node
+elif $BOOTSTRAP; then
   # First-boot system provisioning only — NO code fetch/build/start. The CI
   # pipeline (deploy.yml) ships the built artifact over SSH and starts the
   # service. Use this to stand up a fresh box that CI then deploys to.

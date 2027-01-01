@@ -7,14 +7,17 @@ the command does, how to check it and how to undo it.
 - **The main server can register a worker, watch its health and show its
   apps**, with their logs, metrics and deploys. From the main dashboard you can
   also deploy to a worker, start, stop, restart, redeploy, roll back and delete
-  its apps, and set their environment variables.
+  its apps, and set their environment variables and custom domains.
 - The rest is done on the worker itself: an app's database panel and attached
-  services, its custom domain, deleting an app that has a storage bucket, and
+  services, deleting an app that has a storage bucket, and
   storing git tokens. Use the `drop` CLI there, the API on `127.0.0.1`, or its
   dashboard through an SSH tunnel.
-- A worker's apps are reached at the worker's own addresses. The main server does
-  not pass their traffic on yet.
-- Every step is done by hand. The installer has no worker mode yet.
+- **Visitors reach a worker's apps on the worker itself**, never through the main
+  server. The worker has its own domain and gets its own certificates, so its apps
+  keep answering while the main server is down. See
+  [Domains and certificates](#domains-and-certificates-of-a-worker).
+- **The installer does steps 3 to 7 for you**: see [The short way](#the-short-way).
+  The steps stay here for checking, undoing and doing it by hand.
 
 ---
 
@@ -199,6 +202,51 @@ ip -br addr                         # no other interface is inside 10.99.0.0/24
 
 Apply a changed `wg0.conf` with `sudo systemctl restart wg-quick@wg0`. This
 cuts the tunnel for a moment. Undo: put the old file back and restart again.
+
+## The short way
+
+`install.sh` does steps 3 to 7 in one command. Do steps 1 and 2 first: DROP
+1.9.0 or later, and a working tunnel. Use the `install.sh` of release 1.10.0 or
+later. Download it; do not run the copy in
+`/opt/drop` as root, because the `drop` user can change that one.
+
+```bash
+curl -fsSL https://github.com/JulesNsenda/drop/releases/latest/download/install.sh -o install.sh
+```
+
+**On the main server** first. This only adds the firewall rule and restarts
+nothing:
+
+```bash
+sudo bash install.sh --main-node
+```
+
+**On the worker**, with its own tunnel address:
+
+```bash
+sudo bash install.sh --worker=10.99.0.2
+```
+
+It first checks the tunnel, the DROP release, docker isolation, and that no app
+uses something a worker does not support. If a check fails, it says why and
+changes nothing. Then it adds the firewall rules, makes DROP start after the
+tunnel, makes the bare domain answer `404`, sets the worker role and restarts
+DROP once. The sites on that server drop for a moment.
+
+- If DROP does not come up as a worker, the old `drop.env` is put back and DROP
+  is restarted.
+- If it is a worker but its private listener stays closed, the command fails
+  and prints the reason. The apps run. See "When something is not right", and
+  run the command again after the fix.
+- It keeps the files from before: `/etc/drop/drop.env.before-worker` and
+  `/root/<domain>.caddy.before-worker`. To go back, see "Back out".
+- It is safe to run again. A tunnel that is not called `wg0` needs
+  `--node-interface=<name>` on both servers.
+
+Then run the two tests of step 3 that ask the other server, and go on with
+step 8.
+
+---
 
 ## Step 3: add the firewall rules, on both servers
 
@@ -612,10 +660,39 @@ What the private listener takes for this, always with a credential:
 
 | Method | Routes under `/api/v1` |
 |---|---|
-| `GET`, `HEAD` | `/apps/<app>/rollback`, `/secrets/<app>` (names only), `/git/tokens` (names only) |
-| `POST` | `/apps/<app>/` followed by `source`, `start`, `stop`, `restart`, `redeploy`, `rollback` or `promote`; `/git/deploy` |
-| `PUT` | `/secrets/<app>` |
+| `GET`, `HEAD` | `/apps/<app>/rollback`, `/apps/<app>/domain`, `/secrets/<app>` (names only), `/git/tokens` (names only) |
+| `POST` | `/apps/<app>/` followed by `source`, `start`, `stop`, `restart`, `redeploy`, `rollback`, `promote` or `domain/verify`; `/git/deploy` |
+| `PUT` | `/secrets/<app>`, `/apps/<app>/domain` |
 | `DELETE` | `/apps/<app>`, `/secrets/<app>/<KEY>` |
+
+---
+
+## Domains and certificates of a worker
+
+An app on a worker gets `<app>.<the worker's domain>`, and Caddy on the worker
+gets the certificate. The main server takes no part, so these need to be right
+on the worker:
+
+1. **Find its public IP address.** The **Nodes** page shows it under the app
+   domain. "No public IP on this server" means that the worker is behind NAT. Its
+   provider's console shows the address then, and `DROP_PUBLIC_IPS=<address>` in
+   its `/etc/drop/drop.env` tells DROP (restart DROP after that).
+2. **Point DNS at it:** an `A` record for `*.<the worker's domain>`. The worker's
+   domain must not be the main server's. A subdomain of it is fine: with
+   `*.example.com` on the main server, `*.n2.example.com` can be the worker, because
+   DNS prefers the closer name.
+3. **Open TCP 80 and 443** to the worker in your provider's firewall, and nothing
+   else new. Behind NAT, forward both ports to it.
+
+Check from your own computer, with an app that runs on the worker:
+`curl -I https://<app>.<the worker's domain>`.
+
+**A custom domain** is set on the app's page on the main dashboard, under
+**Domains**. Create the DNS record it shows, then choose **Verify DNS**. The worker
+checks that the name points at the worker, routes it, and gets the certificate.
+To move a name from an app on the main server to one on a worker, set it on the
+worker first, change the DNS record, verify, and then remove it from the old app.
+Visitors get a certificate error between the DNS change and the verification.
 
 ---
 
@@ -627,6 +704,7 @@ The answer uses the API's usual envelope. These fields are inside `data`:
 |---|---|
 | `role`, `roleKnown` | `standalone` or `worker`. `roleKnown` is `false` when `DROP_ROLE` has a value DROP does not know. |
 | `version`, `isolation`, `domainSuffix`, `time` | What this DROP runs, and its clock. |
+| `publicAddresses` | The addresses its DNS records should point at: `DROP_PUBLIC_IPS`, else the public addresses on its interfaces. Empty behind NAT. |
 | `apiCompat`, `surfaceVersion` | What the main server checks before it works with this one. Nothing to do with them by hand. |
 | `instanceId` | A random id for this installation, kept in `/var/drop/data/drop-svc/node.json` and not part of a backup. `null` means the file cannot be used; the log has a warning. It is a label, not a password. |
 | `privateListener.state` | `n/a`: a standalone server. `closed`: not listening, see `violations`. `binding`: the checks pass but no address is open yet. `partial`: some addresses are open. `open`: all of them are. |
@@ -745,6 +823,106 @@ sudo ss -ltn | grep ':3000 '                                                  # 
 The firewall rules (step 3) and the drop-in (step 4) can stay. They do no harm
 on a standalone server. Put the old apex file back (step 5) only if you want
 the dashboard on the bare domain again.
+
+---
+
+## Upgrading
+
+Upgrade the main server first, then the workers. A main server works with a
+worker one release behind; it offers only what that worker knows. By hand, use
+on each server the way you installed it.
+
+**With the deploy pipeline of this repository** (`.github/workflows/deploy.yml`),
+every deploy can update the workers too. The pipeline deploys the main server,
+waits until it is healthy, and then gives each worker the same build, one at a
+time. A worker that fails its health check is rolled back, the workers after it
+are left alone, and the run fails. If the main server fails, no worker is
+touched.
+
+A worker needs no SSH from the internet: GitHub connects to the main server,
+and from there through the tunnel. Set it up once per worker:
+
+1. Install the deploy key on the worker, the same public key as on the main
+   server. This restarts nothing.
+
+   ```bash
+   sudo bash install.sh --bootstrap --deploy-pubkey="ssh-ed25519 AAAA..."
+   ```
+
+2. If `/opt/drop` is a git clone (`ls -d /opt/drop/.git` finds it), move the
+   clone's data away. From then on upgrade this server only with the pipeline.
+
+   ```bash
+   sudo mv /opt/drop/.git /root/drop-git-before-pipeline
+   ```
+
+3. From the main server, check that SSH answers on the tunnel. Any answer that
+   names SSH is right:
+
+   ```bash
+   timeout 5 bash -c 'exec 3<>/dev/tcp/10.99.0.2/22; head -n 1 <&3'
+   ```
+
+4. In the GitHub repository, under **Settings > Secrets and variables > Actions >
+   Variables**, add the **repository** variable `DROP_WORKERS` with the tunnel
+   addresses as a JSON list: `["10.99.0.2"]`. An environment variable does not
+   work here.
+
+To stop, delete the variable. A rollback by hand works on a worker as on the
+main server: see [DEPLOY-ROLLBACK.md](DEPLOY-ROLLBACK.md).
+
+---
+
+## Backing up and restoring a worker
+
+**Each server makes its own backups.** A backup of the main server holds the
+list of its workers and nothing of their apps.
+
+`drop backup` saves the settings, secrets, app configs and databases. It does
+**not** save the apps' code (`data/webapps`) or the files they wrote
+(`data/appdata`). Save those next to it, and copy both off the server: the
+backup holds the key that opens the secrets, so keep the copy private.
+
+```bash
+sudo -u drop env DROP_ROOT=/var/drop node /opt/drop/dist/cli/index.js backup
+sudo -u drop tar -C /var/drop/data -czf /var/drop/data/backup/files.tgz webapps appdata
+```
+
+If `tar` is refused a file, a container wrote it as another user: run that line
+without `-u drop`.
+
+### Restoring it on a new server
+
+The main server and the other workers are not involved.
+
+1. Install the same DROP release with docker isolation and the same domain
+   (see the README), and wait until it has started once. That first start makes
+   its database server. Put the backup and `files.tgz` in a folder that the
+   `drop` user can read, here `/var/drop/restore`.
+2. Stop DROP, put the files back, start only the database server, and restore:
+
+   ```bash
+   sudo systemctl stop drop-platform
+   sudo tar -C /var/drop/data -xzpf /var/drop/restore/files.tgz --same-owner
+   PG="sudo -u drop /var/drop/apps/drop-svc/pgsql/bin/pg_ctl -D /var/drop/data/db/pgdata"
+   $PG -o "-p 5433 -k /var/drop/data/pgsock" -l /tmp/drop-restore-pg.log -w start
+   sudo -u drop env DROP_ROOT=/var/drop node /opt/drop/dist/cli/index.js restore /var/drop/restore/backup-<timestamp> --confirm
+   $PG -w stop
+   sudo systemctl start drop-platform
+   ```
+
+   The restore reports one issue on a new server: `database "drop_internal"
+   already exists`. That one is harmless, because this database is empty. Any
+   other issue is real.
+3. Check that the apps run: `drop list --all`.
+4. Point the domain's DNS at the new server. Set up the tunnel with the same
+   tunnel address, and put the new server's WireGuard key in the main server's
+   `wg0.conf`. Then make it a worker again with [The short way](#the-short-way).
+5. On the main dashboard, remove the node and add it again. It is a new
+   installation, so the old entry says **Wrong server**. The worker's API keys
+   came back with the backup; the main server still needs one typed in.
+
+On the **same** server, skip steps 1 and 4 and the last step.
 
 ---
 

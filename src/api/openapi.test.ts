@@ -187,6 +187,9 @@ describe('GET /api/v1/openapi.json (#297)', () => {
       ['POST', '/api/v1/admin/nodes/{id}/git/deploy', 'admin'],
       ['PUT', '/api/v1/admin/nodes/{id}/secrets/{name}', 'admin'],
       ['DELETE', '/api/v1/admin/nodes/{id}/secrets/{name}/{key}', 'admin'],
+      ['GET', '/api/v1/admin/nodes/{id}/apps/{name}/domain', 'admin'],
+      ['PUT', '/api/v1/admin/nodes/{id}/apps/{name}/domain', 'admin'],
+      ['POST', '/api/v1/admin/nodes/{id}/apps/{name}/domain/verify', 'admin'],
     ])('%s %s has floor %s', (method, p, role) => {
       const operation = op(method, p);
       expect(operation['x-drop-min-role']).toBe(role);

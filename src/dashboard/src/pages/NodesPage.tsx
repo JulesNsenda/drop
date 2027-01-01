@@ -17,7 +17,7 @@ interface ManagedNode {
   name: string;
   address: string;
   port: number;
-  status: { state: string; message?: string; version?: string; domainSuffix?: string };
+  status: { state: string; message?: string; version?: string; domainSuffix?: string; publicAddresses?: string[] };
 }
 
 const STATES: Record<string, { label: string; tone: BadgeTone }> = {
@@ -181,7 +181,16 @@ function NodesPage() {
                       )}
                     </TableCell>
                     <TableCell className="hidden text-muted md:table-cell">{node.status.version ?? '-'}</TableCell>
-                    <TableCell className="hidden text-muted md:table-cell">{node.status.domainSuffix ?? '-'}</TableCell>
+                    <TableCell className="hidden text-muted md:table-cell">
+                      <div>{node.status.domainSuffix ?? '-'}</div>
+                      {node.status.publicAddresses && (
+                        <div className="text-xs text-faint">
+                          {node.status.publicAddresses.length > 0
+                            ? `Public IP ${node.status.publicAddresses.join(', ')}`
+                            : 'No public IP on this server'}
+                        </div>
+                      )}
+                    </TableCell>
                     <TableCell align="right">
                       <div className="flex justify-end gap-2">
                         <Button size="sm" variant="secondary" onClick={() => open(node)} aria-label={`Edit ${node.name}`}>

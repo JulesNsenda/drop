@@ -90,11 +90,14 @@ describe('platformAddresses', () => {
     expect(lookup).toHaveBeenCalledWith('dashboard.dropkit.sh');
   });
 
-  it('knows nothing without a public URL, for localhost, or when lookup fails', async () => {
+  it('otherwise takes its own interfaces: without a public URL, for localhost, or when lookup fails', async () => {
     delete process.env.DROP_PUBLIC_IPS;
-    expect(await platformAddresses(undefined)).toEqual([]);
-    expect(await platformAddresses('http://localhost:3000')).toEqual([]);
-    expect(await platformAddresses(ctx.publicUrl, jest.fn().mockRejectedValue(new Error('x')))).toEqual([]);
+    const fails = jest.fn().mockRejectedValue(new Error('x'));
+    for (const own of [[], ['203.0.113.9']]) {
+      expect(await platformAddresses(undefined, fails, () => own)).toEqual(own);
+      expect(await platformAddresses('http://localhost:3000', fails, () => own)).toEqual(own);
+      expect(await platformAddresses(ctx.publicUrl, fails, () => own)).toEqual(own);
+    }
   });
 });
 

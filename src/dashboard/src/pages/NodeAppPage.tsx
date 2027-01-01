@@ -4,6 +4,7 @@ import {
   Activity,
   ArrowLeft,
   GitBranch,
+  Globe,
   History,
   Key,
   LayoutDashboard,
@@ -17,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { useConfirm } from '../components/ConfirmDialog';
+import CustomDomainSection from '../components/CustomDomainSection';
 import DeployTimeline from '../components/DeployTimeline';
 import LogViewer from '../components/LogViewer';
 import MetricsTab from '../components/MetricsTab';
@@ -37,6 +39,7 @@ const TABS: TabDef[] = [
   { id: 'logs', label: 'Logs', icon: Terminal },
   { id: 'metrics', label: 'Metrics', icon: Activity },
   { id: 'environment', label: 'Environment', icon: Key },
+  { id: 'domains', label: 'Domains', icon: Globe },
 ];
 
 const dateOf = (iso?: string): string => (iso ? new Date(iso).toLocaleString() : 'Never');
@@ -277,6 +280,14 @@ function NodeAppPage() {
             {tab === 'logs' && <LogViewer appName={app.name} appStatus={app.status} apiPrefix={apiPrefix} />}
             {tab === 'metrics' && <MetricsTab app={app} />}
             {tab === 'environment' && <Environment nodeId={nodeId} name={app.name} />}
+            {tab === 'domains' && (
+              <CustomDomainSection
+                appName={app.name}
+                currentDomain={app.customDomain}
+                onUpdate={refresh}
+                apiPrefix={apiPrefix}
+              />
+            )}
           </TabPanel>
         </>
       )}

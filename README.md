@@ -191,11 +191,11 @@ drop restore data/backup/backup-<timestamp>/ --confirm  # actually restores
 - **Databases** are replayed with the bundled `psql`/`pg_restore` — but note that `drop server stop` also stops the bundled PostgreSQL, so in the normal flow `drop restore` finds it unreachable, **prints the exact per-database commands, and skips the automatic DB step**. To restore databases automatically, start PostgreSQL standalone first and re-run:
 
   ```bash
-  "<dropRoot>/apps/drop-svc/pgsql/bin/pg_ctl" -D "<dropRoot>/data/db" start
+  "<dropRoot>/apps/drop-svc/pgsql/bin/pg_ctl" -D "<dropRoot>/data/db/pgdata" start
   drop restore data/backup/backup-<timestamp>/ --confirm
   ```
 
-The DB step authenticates against the **currently running** server's `data/drop-svc/.pg-superuser` (read before any file is overwritten), not the backup's copy. After a restore the running server's password and the restored file may diverge until the next platform restart.
+The DB step authenticates with the server's own `data/drop-svc/.pg-superuser`. A restore keeps that file when there is one: it belongs to the PostgreSQL cluster on this server, not to the backup.
 
 **Doing it by hand** (equivalent to what `drop restore` runs, and what it prints when it skips the DB step):
 

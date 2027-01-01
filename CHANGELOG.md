@@ -27,6 +27,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.10.0] - 2027-01-01
+
+### Added
+
+- **Custom domains of a worker's apps are managed from the main dashboard** (#452). The
+  app's page has a **Domains** tab: set a domain, see the DNS record to create, and verify
+  it. The worker checks DNS against its own public address, routes the domain and gets the
+  certificate, so the app keeps serving while the main server is down. A worker needs this
+  version for it. See [Domains and certificates of a worker](docs/MULTI-NODE.md).
+- **The Nodes page shows each worker's public IP address**, the one its DNS records should
+  point at. `GET /api/v1/admin/node` reports it as `publicAddresses`.
+- **One command makes an installed DROP a worker** (#453): `install.sh
+  --worker=<tunnel address>` on the worker and `install.sh --main-node` on the main server.
+  It checks everything first, and puts the old settings back if DROP does not start as a
+  worker. See [The short way](docs/MULTI-NODE.md).
+- **The deploy pipeline can update the workers after the main server** (#453), one at a
+  time and only when the main server is healthy, each with its own health check and
+  rollback. It connects through the main server, so a worker needs no SSH from the internet.
+  Off until the repository variable `DROP_WORKERS` is set.
+- A guide for backing up a worker and restoring it on a new server, without touching the
+  main server.
+
+### Changed
+
+- A server without `DROP_PUBLIC_IPS` and without a public URL that resolves now verifies
+  custom domains against the public IP addresses on its own interfaces. Before, it could
+  not verify any.
+
+### Fixed
+
+- **`drop restore` on a new server left DROP unable to start.** It replaced the new server's
+  own database password with the one in the backup, which that database server does not know.
+  A restore now keeps the password file when the server has one.
+- The command that `drop restore` and the README give for starting PostgreSQL named the wrong
+  folder. It is `data/db/pgdata`.
+
 ## [1.9.0] - 2027-01-01
 
 ### Added

@@ -38,6 +38,7 @@ export function nodeAppOf(raw: unknown, node: NodeApp['node']): NodeApp | null {
     port: number(app.port),
     framework: text(app.framework),
     url: webUrl(app.url),
+    customDomain: text(app.customDomain),
     createdAt: text(app.createdAt),
     updatedAt: text(app.updatedAt),
     lastDeployedAt: text(app.lastDeployedAt),
