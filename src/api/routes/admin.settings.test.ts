@@ -45,6 +45,7 @@ import {
   getStorageCredentialStore,
   resetStorageCredentialStore,
 } from '../../managers/object-storage';
+import { getSsoProviderStore, getSsoClientSecretStore, resetSso } from '../../managers/sso';
 
 jest.mock('../../managers/mailer/mailer', () => ({
   __esModule: true,
@@ -80,6 +81,18 @@ const DEFAULT_OBJECT_STORAGE_PAYLOAD = {
   unavailableReason: 'disabled',
   appsWithStorage: 0,
 };
+
+/** The sign-in block GET /admin/settings reports on a fresh box (#239): nothing enabled. */
+const defaultSsoPayload = (publicUrl: string | null) => ({
+  google: {
+    enabled: false,
+    clientId: null,
+    credentialConfigured: false,
+    available: false,
+    unavailableReason: 'disabled',
+    redirectUri: publicUrl ? `${publicUrl}/api/v1/auth/sso/google/callback` : null,
+  },
+});
 
 /**
  * The SQL-console block GET /admin/settings reports (DROP-163).
@@ -290,6 +303,14 @@ describe('admin settings routes (PRD-041)', () => {
       }),
     });
 
+    // Sign-in providers (#239): same reason again.
+    resetSso();
+    getSsoProviderStore({ providersFilePath: path.join(tempDir, 'sso-providers.json') });
+    getSsoClientSecretStore({
+      secretsFilePath: path.join(tempDir, 'sso-client-secrets.json'),
+      keyFilePath: path.join(tempDir, 'encryption.key'),
+    });
+
     server = new ApiServer({
       port: 3096,
       enableAuth: true,
@@ -309,6 +330,7 @@ describe('admin settings routes (PRD-041)', () => {
     resetSettingsManager();
     resetMailCredentialStore();
     resetMailQuota();
+    resetSso();
     resetAuth();
     resetPlatformOps();
     resetRateLimits();
@@ -337,6 +359,7 @@ describe('admin settings routes (PRD-041)', () => {
         isolation: EXPECTED_ISOLATION,
         sqlConsole: EXPECTED_SQL_CONSOLE,
         objectStorage: DEFAULT_OBJECT_STORAGE_PAYLOAD,
+        sso: defaultSsoPayload(null),
       });
     });
 
@@ -360,6 +383,7 @@ describe('admin settings routes (PRD-041)', () => {
         isolation: EXPECTED_ISOLATION,
         sqlConsole: EXPECTED_SQL_CONSOLE,
         objectStorage: DEFAULT_OBJECT_STORAGE_PAYLOAD,
+        sso: defaultSsoPayload('https://env.example.com'),
       });
     });
 
@@ -386,6 +410,7 @@ describe('admin settings routes (PRD-041)', () => {
         isolation: EXPECTED_ISOLATION,
         sqlConsole: EXPECTED_SQL_CONSOLE,
         objectStorage: DEFAULT_OBJECT_STORAGE_PAYLOAD,
+        sso: defaultSsoPayload('https://stored.example.com'),
       });
     });
   });

@@ -43,6 +43,9 @@ const DELIBERATELY_NOT_BACKED_UP = [
   // The AWS admin key. Encrypted under encryption.key, which a backup contains:
   // together they would hand an archive-holder the operator's AWS account.
   'object-storage-credential.json',
+  // The sign-in providers' OAuth client secrets (#239). Same reason: the
+  // archive would hold both the secrets and encryption.key, which opens them.
+  'sso-client-secrets.json',
 ];
 
 /** `.json` literals in the scanned files that are not drop-svc stores. */
@@ -97,8 +100,20 @@ describe('data/drop-svc file stores vs the backup list', () => {
     expect(DROP_SVC_FILES).toContain('encryption.key');
   });
 
+  it('backs up and restores the sign-in provider config, but never the client secrets (#239)', () => {
+    expect(DROP_SVC_FILES).toContain('sso-providers.json');
+    expect(DROP_SVC_FILES).not.toContain('sso-client-secrets.json');
+  });
+
   it('finds the stores it is meant to guard (the scan itself is not broken)', () => {
-    for (const known of ['apps.json', 'secrets.json', 'object-storage.json', 'object-storage-credential.json']) {
+    for (const known of [
+      'apps.json',
+      'secrets.json',
+      'object-storage.json',
+      'object-storage-credential.json',
+      'sso-providers.json',
+      'sso-client-secrets.json',
+    ]) {
       expect(discovered.has(known)).toBe(true);
     }
   });

@@ -110,6 +110,11 @@ const AUDIT_PATTERNS: Array<{ method: string; pathPattern: RegExp; action: strin
   // cap, and is not a substitute for the durable one.
   { method: 'POST', pathPattern: /\/app-access\/code$/, action: 'app_access.mint_code' },
   { method: 'GET', pathPattern: /\/app-access\/[^/]+\/exchange$/, action: 'app_access.exchange' },
+  // Sign-in providers (#239): these decide who can sign in to the platform and
+  // hold an OAuth client secret.
+  { method: 'PUT', pathPattern: /\/admin\/settings\/sso\/[^/]+\/credential$/, action: 'sso.credential_set' },
+  { method: 'DELETE', pathPattern: /\/admin\/settings\/sso\/[^/]+\/credential$/, action: 'sso.credential_clear' },
+  { method: 'PUT', pathPattern: /\/admin\/settings\/sso\/[^/]+$/, action: 'sso.provider_set' },
 ];
 
 function matchAction(method: string, reqPath: string): string | null {

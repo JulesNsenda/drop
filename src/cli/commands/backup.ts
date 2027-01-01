@@ -65,6 +65,13 @@ export const DROP_SVC_FILES = [
   // Admin app suspensions. Without it a restore silently lifts every
   // suspension made before the backup.
   'suspensions.json',
+  // #239: which sign-in providers are enabled and their client ids. Without
+  // it a restore silently switches sign-in off.
+  'sso-providers.json',
+  // sso-client-secrets.json (the OAuth client secrets) is deliberately NOT
+  // here, for the same reason as the AWS admin key below. After a restore a
+  // provider stays enabled but reports itself unavailable (secret_missing)
+  // until an admin re-enters the secret.
   // object-storage-credential.json (the AWS admin key) is deliberately NOT
   // here. It is encrypted under encryption.key, which IS in a backup, so
   // including it would put the operator's AWS key and the key that opens it in

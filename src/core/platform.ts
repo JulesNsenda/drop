@@ -83,6 +83,7 @@ import {
   resetObjectStorageProvisioner,
   resetStorageCredentialStore,
 } from '../managers/object-storage';
+import { configureSso, resetSso } from '../managers/sso';
 import { assertNever } from '../utils/assert-never';
 import { CaddyServer, getCaddyServer, resetCaddyServer } from '../managers/router';
 import { SecretManager, getSecretManager, resetSecretManager } from '../managers/secret';
@@ -1430,6 +1431,8 @@ export class DropPlatform {
         isolation: this.config.isolation === 'docker' ? 'docker' : 'none',
         authEnabled: this.config.enableApiAuth,
       }));
+      // Sign-in providers (#239): bound to this root for the same reason.
+      await configureSso(this.config.dropRoot);
 
       // Initialize services
       await this.initializeServices();
@@ -1800,6 +1803,8 @@ export class DropPlatform {
       await this.settingsManager.close();
       resetSettingsManager();
     }
+    // The sign-in stores too (#239): same window, same reason.
+    resetSso();
 
     // After the API server too, for the same reason: the store answers "is this
     // app suspended" and an unloaded one fails CLOSED, so reset while a route

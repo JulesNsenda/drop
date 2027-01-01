@@ -337,6 +337,11 @@ export function createRestoreCommand(): Command {
             '  Object storage:          the AWS admin credential is NOT part of a backup — re-enter it afterwards (PUT /api/v1/admin/settings/object-storage/credential, or DROP_S3_ADMIN_* in the service environment).'
           );
         }
+        if (filesToRestore.includes('sso-providers.json')) {
+          output.print(
+            '  Sign-in providers:       the OAuth client secret is NOT part of a backup — sign-in stays unavailable until you re-enter it (PUT /api/v1/admin/settings/sso/<provider>/credential, or the dashboard settings).'
+          );
+        }
         if (hasDatabases) {
           output.print(
             `  Database restore:        ${hasRolesSql ? 'restore-roles.sql, then ' : '(no restore-roles.sql — roles NOT recreated) '}${dumpFiles.length} dump(s): ${dumpFiles.join(', ') || '(none)'}`

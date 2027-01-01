@@ -297,6 +297,55 @@ describe('drop restore', () => {
     expect(consoleText()).toMatch(/AWS admin credential is NOT part of a backup/);
   });
 
+  it('restores the sign-in provider config, never the client secrets, and says to re-enter them (#239)', async () => {
+    await seedBackupFileStores(backupDir);
+    await fs.writeFile(path.join(backupDir, 'sso-providers.json'), '{"providers":[]}');
+    // Even a stray copy in a hand-made backup is not restored.
+    await fs.writeFile(path.join(backupDir, 'sso-client-secrets.json'), '{"enc":1}');
+
+    await runRestore(dropRoot, backupDir, ['--confirm']);
+
+    const restoredFiles = await readDirSafe(svcDirOf(dropRoot));
+    expect(restoredFiles).toContain('sso-providers.json');
+    expect(restoredFiles).not.toContain('sso-client-secrets.json');
+    expect(consoleText()).toMatch(/OAuth client secret is NOT part of a backup/);
+  });
+
+  it('says nothing about sign-in when the backup holds no provider config', async () => {
+    await seedBackupFileStores(backupDir);
+
+    await runRestore(dropRoot, backupDir, ['--confirm']);
+
+    expect(consoleText()).not.toMatch(/OAuth client secret/);
+  });
+
+  it('the plan itself carries the sign-in line, before anything is written (#239)', async () => {
+    await seedBackupFileStores(backupDir);
+    await fs.writeFile(path.join(backupDir, 'sso-providers.json'), '{"providers":[]}');
+
+    await runRestore(dropRoot, backupDir);
+
+    const text = consoleText();
+    expect(text).toMatch(/re-run with --confirm to execute/i);
+    // Listed among the stores, and the operator is told what to do afterwards.
+    expect(text).toMatch(/File stores to restore:.*sso-providers\.json/);
+    expect(text).toMatch(
+      /Sign-in providers:\s+the OAuth client secret is NOT part of a backup.*PUT \/api\/v1\/admin\/settings\/sso\/<provider>\/credential/
+    );
+    expect(text).not.toMatch(/sso-client-secrets\.json/);
+    expect(await readDirSafe(svcDirOf(dropRoot))).toEqual([]);
+  });
+
+  it('a stray client-secret file alone does not put sign-in in the plan (#239)', async () => {
+    await seedBackupFileStores(backupDir);
+    await fs.writeFile(path.join(backupDir, 'sso-client-secrets.json'), '{"enc":1}');
+
+    await runRestore(dropRoot, backupDir, ['--confirm']);
+
+    expect(consoleText()).not.toMatch(/OAuth client secret/);
+    expect(await readDirSafe(svcDirOf(dropRoot))).not.toContain('sso-client-secrets.json');
+  });
+
   it('copies backupDir/webapps to data/appconf/webapps recursively', async () => {
     await seedBackupFileStores(backupDir);
     const webappsSrc = path.join(backupDir, 'webapps', 'myapp');

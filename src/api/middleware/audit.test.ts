@@ -170,7 +170,16 @@ describe('auditMiddleware', () => {
       db.get('/:name/tables', c => c.json({ ok: true }));
       db.get('/:name', c => c.json({ ok: true }));
 
+      // Mounted the way admin.ts mounts admin.sso.ts.
+      const ssoAdmin = new Hono<TestEnv>();
+      ssoAdmin.put('/:provider', c => c.json({ ok: true }));
+      ssoAdmin.put('/:provider/credential', c => c.json({ ok: true }));
+      ssoAdmin.delete('/:provider/credential', c => c.json({ ok: true }));
+      const admin = new Hono<TestEnv>();
+      admin.route('/settings/sso', ssoAdmin);
+
       const v1 = new Hono<TestEnv>();
+      v1.route('/admin', admin);
       v1.route('/secrets', secrets);
       v1.route('/webhooks', webhooks);
       v1.route('/certs', certs);
@@ -196,6 +205,9 @@ describe('auditMiddleware', () => {
       ['POST', '/api/v1/certs/renew', 'cert.renew'],
       ['GET', '/api/v1/db/demo/tables', 'db.read_tables'],
       ['GET', '/api/v1/db/demo', 'db.read_overview'],
+      ['PUT', '/api/v1/admin/settings/sso/google', 'sso.provider_set'],
+      ['PUT', '/api/v1/admin/settings/sso/google/credential', 'sso.credential_set'],
+      ['DELETE', '/api/v1/admin/settings/sso/google/credential', 'sso.credential_clear'],
     ])('%s %s is audited as %s', async (method, path, action) => {
       const app = buildMountedApp();
 

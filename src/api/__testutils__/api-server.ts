@@ -22,6 +22,7 @@ import { resetRateLimits } from '../middleware/rate-limit';
 import { resetPlatformOps } from '../platform-ops';
 import { getSettingsManager, resetSettingsManager } from '../../managers/settings/settings-manager';
 import { getMailCredentialStore, resetMailCredentialStore } from '../../managers/mailer/mail-credential';
+import { getSsoProviderStore, getSsoClientSecretStore, resetSso } from '../../managers/sso';
 
 export interface TestApiServer {
   tempDir: string;
@@ -89,6 +90,13 @@ export async function createTestApiServer(opts: CreateTestApiServerOptions): Pro
     credentialFilePath: path.join(tempDir, 'mail-credential.json'),
     keyFilePath: path.join(tempDir, 'encryption.key'),
   });
+  // Same for the sign-in stores (#239): GET /admin/settings reads both.
+  resetSso();
+  getSsoProviderStore({ providersFilePath: path.join(tempDir, 'sso-providers.json') });
+  getSsoClientSecretStore({
+    secretsFilePath: path.join(tempDir, 'sso-client-secrets.json'),
+    keyFilePath: path.join(tempDir, 'encryption.key'),
+  });
 
   const server = new ApiServer({
     port: opts.port,
@@ -116,6 +124,7 @@ export async function teardownTestApiServer(
   // manager pointing into a tempDir that is about to be removed.
   resetSettingsManager();
   resetMailCredentialStore();
+  resetSso();
   jest.restoreAllMocks();
   await fs.rm(t.tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }

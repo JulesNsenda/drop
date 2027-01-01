@@ -39,6 +39,8 @@ import {
   BUCKET_PREFIX_RE,
 } from '../../managers/object-storage';
 import type { ObjectStorageSettings } from '../../managers/settings/settings-manager';
+import { buildSsoPayload, enabledSsoRedirectUris, ssoPublicUrlWarning, type SsoRedirectUris } from '../sso/payload';
+import ssoAdmin from './admin.sso';
 
 const admin = new Hono();
 
@@ -478,6 +480,7 @@ admin.get('/settings', async (c) => {
       isolation: buildIsolationPayload(),
       sqlConsole: buildSqlConsolePayload(),
       objectStorage: await buildObjectStoragePayload(),
+      sso: await buildSsoPayload(),
     })
   );
 });
@@ -505,21 +508,31 @@ async function reemitHostRoutes(): Promise<void> {
   }
 }
 
+/** Adds the sign-in redirect-URI warning to a public-url response, when the write changed one. */
+function withSsoWarning<T extends object>(payload: T, before: SsoRedirectUris): T & { warning?: string } {
+  const warning = ssoPublicUrlWarning(before);
+  return warning ? { ...payload, warning } : payload;
+}
+
 // PUT /admin/settings/public-url - Set or clear the admin override for
 // DROP_PUBLIC_URL (the OAuth issuer/resource base). Security-adjacent:
 // validated HTTPS-only (except localhost) via normalizePublicUrl, and a
 // bad/empty value fails CLOSED — it never derives an issuer from the Host
 // header. Updates both the persisted store and the live runtime config so
 // the change takes effect immediately, without a restart.
+//
+// Both branches carry a `warning` when the write changed an enabled sign-in
+// provider's redirect URI, which is derived from this value (#239).
 admin.put('/settings/public-url', async (c) => {
   const body = (await c.req.json()) as { publicUrl?: unknown };
   const input = body.publicUrl;
+  const ssoBefore = enabledSsoRedirectUris();
 
   if (input === null || input === undefined || input === '') {
     await getSettingsManager().setPublicUrl(undefined);
     setPublicUrl(undefined);
     await reemitHostRoutes();
-    return c.json(success(buildSettingsPayload()));
+    return c.json(success(withSsoWarning(buildSettingsPayload(), ssoBefore)));
   }
 
   if (typeof input !== 'string') {
@@ -535,7 +548,9 @@ admin.put('/settings/public-url', async (c) => {
   setPublicUrl(result.value);
   await reemitHostRoutes();
 
-  return c.json(success({ publicUrl: result.value, source: 'stored' as const, storedPublicUrl: result.value }));
+  return c.json(
+    success(withSsoWarning({ publicUrl: result.value, source: 'stored' as const, storedPublicUrl: result.value }, ssoBefore))
+  );
 });
 
 // POST /admin/settings/github-webhook-secret/generate - Generate a new random
@@ -1352,5 +1367,8 @@ admin.delete('/object-storage/retired/:id', async (c) => {
   await logActivityFor(authCtx, { action: 'object-storage-bucket-destroyed', detail: `Destroyed retired bucket ${id}` });
   return c.json(success({ destroyed: true, objectsDeleted: result.objectsDeleted, bucketDeleted: result.bucketDeleted }));
 });
+
+// Sign-in provider settings (#239): /admin/settings/sso/* — see admin.sso.ts.
+admin.route('/settings/sso', ssoAdmin);
 
 export default admin;
