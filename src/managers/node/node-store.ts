@@ -53,9 +53,17 @@ function isRecord(value: unknown): value is NodeRecord {
   );
 }
 
-function isEncrypted(value: unknown): value is EncryptedData {
+/** A key with the address it was entered for. `nodes.json` can come back from a backup without this file. */
+export interface SealedKey extends EncryptedData {
+  for: string;
+}
+
+type KeyTarget = Pick<NodeRecord, 'address' | 'port'>;
+const targetName = ({ address, port }: KeyTarget): string => `${address} ${port}`;
+
+function isSealedKey(value: unknown): value is SealedKey {
   const v = value as Record<string, unknown> | null;
-  return !!v && [v.ciphertext, v.iv, v.tag].every(isString);
+  return !!v && [v.ciphertext, v.iv, v.tag, v.for].every(isString);
 }
 
 /** The parsed file, or undefined when there is none. */
@@ -105,13 +113,13 @@ export class NodeKeyStore {
   }
 
   /** Encrypt now, so that a missing encryption key is found before anything is changed. */
-  async seal(apiKey: string): Promise<EncryptedData> {
+  async seal(apiKey: string, target: KeyTarget): Promise<SealedKey> {
     const master = await loadPlatformMasterKey(path.join(this.dir, 'encryption.key'));
     if (!master) throw new NodeKeyUnavailableError();
-    return encrypt(apiKey, master);
+    return { ...encrypt(apiKey, master), for: targetName(target) };
   }
 
-  async set(id: string, sealed: EncryptedData): Promise<void> {
+  async set(id: string, sealed: SealedKey): Promise<void> {
     const keys = await this.read();
     keys.set(id, sealed);
     await this.write(keys);
@@ -122,11 +130,12 @@ export class NodeKeyStore {
     if (keys.delete(id)) await this.write(keys);
   }
 
-  /** The key to call the node with, or null when there is none that decrypts. NEVER put it in a response or a log. */
-  async resolve(id: string): Promise<string | null> {
+  /** The key to call the node with, or null when there is none that decrypts, or it was entered for another address. NEVER put it in a response or a log. */
+  async resolve({ id, ...target }: Pick<NodeRecord, 'id'> & KeyTarget): Promise<string | null> {
     const sealed = (await this.read()).get(id);
+    if (sealed?.for !== targetName(target)) return null;
     const master = sealed && (await loadPlatformMasterKey(path.join(this.dir, 'encryption.key')));
-    if (!sealed || !master) return null;
+    if (!master) return null;
     try {
       return decrypt(sealed, master);
     } catch {
@@ -134,17 +143,17 @@ export class NodeKeyStore {
     }
   }
 
-  private async read(): Promise<Map<string, EncryptedData>> {
+  private async read(): Promise<Map<string, SealedKey>> {
     const file = (await readStore(this.dir, KEYS_FILE)) as { keys?: unknown } | null | undefined;
     if (file === undefined) return new Map();
     const keys = file?.keys;
-    if (!keys || typeof keys !== 'object' || !Object.values(keys).every(isEncrypted)) {
+    if (!keys || typeof keys !== 'object' || !Object.values(keys).every(isSealedKey)) {
       throw new NodeStoreUnreadableError(KEYS_FILE);
     }
-    return new Map(Object.entries(keys as Record<string, EncryptedData>));
+    return new Map(Object.entries(keys as Record<string, SealedKey>));
   }
 
-  private async write(keys: Map<string, EncryptedData>): Promise<void> {
+  private async write(keys: Map<string, SealedKey>): Promise<void> {
     await fs.mkdir(this.dir, { recursive: true, mode: 0o700 });
     await writeJsonAtomic(path.join(this.dir, KEYS_FILE), { keys: Object.fromEntries(keys) }, { mode: 0o600 });
   }

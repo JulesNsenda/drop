@@ -20,7 +20,7 @@ import { getPath } from 'hono/utils/url';
 import { isLoopbackHost, stripV4Mapped } from '../utils/ip-address';
 import type { LogLevel } from '../utils/logger';
 import type { NodeDoorRefusals } from './node-wire.types';
-import { isValidAppName } from './middleware/validate';
+import { isRouteAppName } from '../utils/app-name';
 import { ErrorCodes, error } from './types';
 
 /**
@@ -85,7 +85,7 @@ export const APP_READS_SURFACE_VERSION = 2;
 export const APP_WRITES_SURFACE_VERSION = 3;
 
 const PARAMETERS: Readonly<Record<string, (segment: string) => boolean>> = {
-  ':name': isValidAppName,
+  ':name': isRouteAppName,
   ':key': segment => /^[A-Z][A-Z0-9_]{0,127}$/.test(segment),
 };
 

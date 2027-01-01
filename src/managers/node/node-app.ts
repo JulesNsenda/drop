@@ -6,7 +6,7 @@
  */
 
 import type { NodeApp } from '../../api/managed-nodes-wire.types';
-import { isValidAppName } from '../../api/middleware/validate';
+import { isRouteAppName } from '../../utils/app-name';
 
 const MAX_TEXT = 4_096;
 
@@ -27,7 +27,7 @@ function webUrl(value: unknown): string | undefined {
 export function nodeAppOf(raw: unknown, node: NodeApp['node']): NodeApp | null {
   const app = (raw ?? {}) as Record<string, unknown>;
   const { name, type, status, missingSecrets } = app;
-  if (typeof name !== 'string' || !isValidAppName(name) || typeof type !== 'string' || typeof status !== 'string') {
+  if (typeof name !== 'string' || !isRouteAppName(name) || typeof type !== 'string' || typeof status !== 'string') {
     return null;
   }
   return {

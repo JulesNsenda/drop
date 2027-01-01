@@ -10,7 +10,7 @@
 
 import * as http from 'http';
 import type * as os from 'os';
-import { pipeline, type Readable } from 'stream';
+import type { Readable } from 'stream';
 import { interfaceEntries, type InterfaceMap } from '../../core/node-interface';
 import { canonicalHost, isLinkLocalAddress, parseCidr, subnetSetHas, subnetSetOf } from '../../utils/ip-address';
 
@@ -21,6 +21,12 @@ const TIMEOUT_MS = 5_000;
 const MAX_BODY_BYTES = 64 * 1024;
 /** How long a silent stream may go before the kernel asks whether the worker is still there. */
 const STREAM_KEEPALIVE_MS = 15_000;
+/**
+ * How long a worker gets to refuse an upload on its headers alone. Most refusals
+ * are made then, and one that comes while the file is being sent is lost: the
+ * worker closes the connection with data unread, which discards its answer.
+ */
+const REFUSAL_WAIT_MS = 1_000;
 
 /** Why the address cannot be reached through a tunnel of this server right now, or null when it can. */
 export function tunnelProblem(address: string, interfaces: InterfaceMap): string | null {
@@ -68,11 +74,23 @@ export interface AskOptions {
 export function askNode(address: string, port: number, apiKey: string, options: AskOptions = {}): Promise<NodeAnswer> {
   const { path = NODE_STATUS_PATH, timeoutMs = TIMEOUT_MS, maxBytes = MAX_BODY_BYTES, method = 'GET', body: sent } = options;
   return new Promise(resolve => {
+    let request: http.ClientRequest | undefined;
+    const upload = sent && typeof sent.content !== 'string' ? sent.content : undefined;
+    // Read to its end, not destroyed: that would cut the connection of whoever
+    // is uploading, before the answer reaches them.
+    let sendBody: NodeJS.Timeout | undefined;
+    const stopSending = (): void => {
+      clearTimeout(sendBody);
+      if (!upload || !request) return;
+      upload.unpipe(request);
+      upload.resume();
+    };
     let settled = false;
     const finish = (answer: NodeAnswer): void => {
       if (settled) return;
       settled = true;
       clearTimeout(deadline);
+      stopSending();
       resolve(answer);
       request?.destroy();
     };
@@ -80,7 +98,6 @@ export function askNode(address: string, port: number, apiKey: string, options: 
       () => finish({ kind: 'failed', reason: `no answer within ${timeoutMs / 1000} seconds` }),
       timeoutMs
     );
-    let request: http.ClientRequest | undefined;
     try {
       request = http.request(
         {
@@ -96,6 +113,7 @@ export function askNode(address: string, port: number, apiKey: string, options: 
           },
         },
         response => {
+          stopSending();
           const chunks: Buffer[] = [];
           let size = 0;
           response.on('data', (chunk: Buffer) => {
@@ -117,13 +135,14 @@ export function askNode(address: string, port: number, apiKey: string, options: 
         }
       );
       request.on('error', err => finish({ kind: 'failed', reason: codeOf(err) }));
-      if (!sent || typeof sent.content === 'string') {
-        request.end(sent?.content);
+      if (upload) {
+        // Cut short by its sender: the worker must not take the part for the whole.
+        upload.on('error', err => finish({ kind: 'failed', reason: codeOf(err) }));
+        request.flushHeaders();
+        const to = request;
+        sendBody = setTimeout(() => upload.pipe(to), REFUSAL_WAIT_MS);
       } else {
-        // The worker may answer before it has read everything (a refusal), which ends this pipe early: no failure.
-        pipeline(sent.content, request, err => {
-          if (err) setImmediate(() => finish({ kind: 'failed', reason: codeOf(err) }));
-        });
+        request.end(sent?.content as string | undefined);
       }
     } catch (err) {
       finish({ kind: 'failed', reason: codeOf(err) });

@@ -218,6 +218,27 @@ describe('/admin/nodes', () => {
       expect([res.status, ((await res.json()) as { error: { message: string } }).error.message]).toEqual([409, 'n2: stopped']);
     });
 
+    it('reads an upload it refuses itself to the end, so that the reason reaches the sender', async () => {
+      reply = json(200, [{ name: 'shop', type: 'static', status: 'running' }]);
+      let sent = 0;
+      const body = new ReadableStream({
+        pull(controller) {
+          if (sent === 20) return controller.close();
+          sent++;
+          controller.enqueue(new Uint8Array(1024 * 1024));
+        },
+      });
+      const res = await t.hono.request(`/api/v1/admin/nodes/${id}/apps/Shop/source`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${admin}` },
+        body,
+        duplex: 'half',
+      } as RequestInit);
+      expect(res.status).toBe(409);
+      await new Promise(r => setTimeout(r, 200));
+      expect(sent).toBe(20);
+    });
+
     it('deploys from git by name only, and never with a push webhook', async () => {
       const sent = takes({ appName: 'shop' });
       const repoUrl = 'https://github.com/acme/shop';
@@ -225,6 +246,24 @@ describe('/admin/nodes', () => {
       const res = await call('POST', `/${id}/git/deploy`, admin, { repoUrl, name: 'shop', autoRedeploy: true, userId: 'x' });
       expect(res).toMatchObject({ status: 201, body: { data: { appName: 'shop' } } });
       expect(JSON.parse(sent.body)).toEqual({ repoUrl, name: 'shop', autoRedeploy: false });
+    });
+
+    it('serves an app whose folder name has a dot, and deploys none under such a name', async () => {
+      reply = json(200, { name: 'my.app', type: 'static', status: 'running' });
+      expect(await call('GET', `/${id}/apps/my.app`, admin)).toMatchObject({ status: 200, body: { data: { name: 'my.app' } } });
+      expect((await call('POST', `/${id}/apps/my.app/source`, admin, {})).status).toBe(400);
+      expect((await call('GET', `/${id}/apps/my..app`, admin)).status).toBe(400);
+    });
+
+    it('lends the key of a worker to nobody while authentication is off', async () => {
+      await teardownTestApiServer(t);
+      t = await createTestApiServer({ port: 3121, tempPrefix: 'drop-open-nodes-', config: { enableAuth: false } });
+      for (const [method, url] of [['POST', '/apps/shop/stop'], ['DELETE', '/apps/shop'], ['GET', '/apps/shop'], ['GET', '/git/tokens']]) {
+        expect((await t.hono.request(`/api/v1/admin/nodes/${id}${url}`, { method })).status).toBe(403);
+      }
+      const list = await t.hono.request('/api/v1/admin/nodes/apps');
+      expect([list.status, ((await list.json()) as { data: unknown }).data]).toEqual([200, { nodes: [], apps: [] }]);
+      expect(asked).toEqual([]);
     });
 
     it('lets nobody but an admin change anything', async () => {

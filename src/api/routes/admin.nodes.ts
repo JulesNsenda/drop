@@ -32,6 +32,7 @@ import { getStateManager } from '../../managers/app/state-manager';
 import { interactiveSessionOnly } from '../access';
 import type { AuthContext } from '../middleware/auth';
 import { isValidAppName } from '../middleware/validate';
+import { isRouteAppName } from '../../utils/app-name';
 import { error, ErrorCodes, success } from '../types';
 
 const nodes = new Hono();
@@ -123,21 +124,41 @@ function countOf(value: string | undefined, fallback: number, max: number): numb
   return parsed > 0 ? Math.min(parsed, max) : fallback;
 }
 
-/** Run with the node id and a valid app name, the only parts of a worker path that come from the caller. */
+/** With authentication off there is no admin, and a worker's key must not serve whoever can reach this API. */
+function withWorker(c: Context, run: (registry: NodeRegistry, id: string) => Promise<Response>): Promise<Response> {
+  return withRegistry(c, registry => {
+    if (!(c.get as Function)('auth')) {
+      throw new NodeRefusedError(403, ErrorCodes.UNAUTHORIZED, "Turn authentication on to use a worker's apps from here.");
+    }
+    return run(registry, c.req.param('id') ?? '');
+  });
+}
+
+/**
+ * Run with the node id and a valid app name, the only parts of a worker path
+ * that come from the caller. `isValid` is the rule for an app that is there
+ * already; a new one has the stricter `isValidAppName`.
+ */
 function withApp(
   c: Context,
   app: string | undefined,
-  run: (registry: NodeRegistry, id: string, app: string) => Promise<Response>
+  run: (registry: NodeRegistry, id: string, app: string) => Promise<Response>,
+  isValid: (name: string) => boolean = isRouteAppName
 ): Promise<Response> {
-  return withRegistry(c, registry => {
-    if (app === undefined || !isValidAppName(app)) throw new NodeRequestError('invalid', 'Invalid application name');
-    return run(registry, c.req.param('id') ?? '', app);
+  return withWorker(c, (registry, id) => {
+    if (app === undefined || !isValid(app)) throw new NodeRequestError('invalid', 'Invalid application name');
+    return run(registry, id, app);
   });
 }
 
 const unusable = (): NodeUnavailableError => new NodeUnavailableError('bad-response', 'The worker sent an unusable answer.');
 
-nodes.get('/apps', c => withRegistry(c, async registry => c.json(success(await registry.apps()))));
+nodes.get('/apps', c =>
+  withRegistry(c, async registry =>
+    // The dashboard of any server asks this, so without authentication (see `withWorker`) it is an empty list.
+    c.json(success((c.get as Function)('auth') ? await registry.apps() : { nodes: [], apps: [] }))
+  )
+);
 
 nodes.get('/:id/apps/:name', c =>
   withApp(c, c.req.param('name'), async (registry, id, name) => {
@@ -204,8 +225,8 @@ nodes.get('/:id/secrets/:name', c =>
 
 /** The git tokens stored on the worker, to choose one for a deploy. Storing one takes a person's session there. */
 nodes.get('/:id/git/tokens', c =>
-  withRegistry(c, async registry => {
-    const data = await registry.read(c.req.param('id'), '/api/v1/git/tokens');
+  withWorker(c, async (registry, id) => {
+    const data = await registry.read(id, '/api/v1/git/tokens');
     if (!Array.isArray(data)) throw unusable();
     const tokens = data.filter(t => typeof t?.id === 'string' && typeof t.name === 'string');
     return c.json(success(tokens.map(({ id, name }: { id: string; name: string }) => ({ id, name }))));
@@ -242,7 +263,10 @@ async function change(
   return data;
 }
 
-const isLocalApp = (name: string): boolean => getStateManager().hasApp(name);
+const isLocalApp = (name: string): boolean => {
+  const same = (other?: string): boolean => other?.toLowerCase() === name.toLowerCase();
+  return getStateManager().getAllApps().some(app => same(app.name) || same(app.group));
+};
 
 for (const action of ['start', 'stop', 'restart', 'redeploy', 'rollback', 'promote'] as const) {
   nodes.post(`/:id/apps/:name/${action}`, c =>
@@ -265,15 +289,23 @@ nodes.post('/:id/apps/:name/source', c =>
   withApp(c, c.req.param('name'), async (registry, id, name) => {
     const archive = c.req.raw.body;
     if (!archive) throw new NodeRequestError('invalid', 'Request body (gzipped tarball) is required');
-    const data = await registry.place(id, name, isLocalApp, () =>
-      change(c, registry, id, name, 'upload-deploy', {
-        method: 'POST',
-        path: `/api/v1/apps/${name}/source`,
-        body: { type: 'application/gzip', content: Readable.fromWeb(archive as Parameters<typeof Readable.fromWeb>[0]) },
-      })
-    );
+    const content = Readable.fromWeb(archive as Parameters<typeof Readable.fromWeb>[0]);
+    content.on('error', () => undefined);
+    const data = await registry
+      .place(id, name, isLocalApp, () =>
+        change(c, registry, id, name, 'upload-deploy', {
+          method: 'POST',
+          path: `/api/v1/apps/${name}/source`,
+          body: { type: 'application/gzip', content },
+        })
+      )
+      .catch(err => {
+        // Refused before it was sent on: read it anyway, or the sender's connection breaks before the reason arrives.
+        content.resume();
+        throw err;
+      });
     return c.json(success({ app: name, ...followOf(data) }), 202);
-  })
+  }, isValidAppName)
 );
 
 nodes.post('/:id/git/deploy', async c => {
@@ -291,7 +323,7 @@ nodes.post('/:id/git/deploy', async c => {
     );
     const deployed = (data as { appName?: unknown } | undefined)?.appName;
     return c.json(success({ appName: typeof deployed === 'string' ? deployed : app }), 201);
-  });
+  }, isValidAppName);
 });
 
 nodes.put('/:id/secrets/:name', async c => {

@@ -64,6 +64,17 @@ describe('NodeRegistry', () => {
     expect(await open().list()).toEqual([added]);
   });
 
+  it('sends no key to an address it was not entered for, as after a restore of an older list', async () => {
+    const { id } = await registry.add(B);
+    const older = await fs.readFile(file('nodes.json'), 'utf8');
+    await registry.update(id, { address: '10.99.0.8', apiKey: OTHER_KEY });
+    await fs.writeFile(file('nodes.json'), older);
+    ask.mockClear();
+
+    expect((await open().list())[0]).toMatchObject({ address: '10.99.0.7', status: { state: 'no-key' } });
+    expect(ask).not.toHaveBeenCalled();
+  });
+
   it('never returns the key or writes it in clear', async () => {
     const added = await registry.add(B);
     const stored = await Promise.all(['nodes.json', 'node-credentials.json'].map(f => fs.readFile(file(f), 'utf8')));
@@ -305,11 +316,11 @@ describe('NodeRegistry', () => {
   describe('changing apps', () => {
     const START = { method: 'POST' as const, path: '/api/v1/apps/shop/start' };
     /** Workers by address, each with the apps it lists; `reply` answers every write. */
-    const serve = (apps: Record<string, string[]>, reply: () => Promise<NodeAnswer> = () => Promise.resolve(ok)): void => {
+    const serve = (apps: Record<string, (string | { name: string; group: string })[]>, reply: () => Promise<NodeAnswer> = () => Promise.resolve(ok)): void => {
       ask.mockImplementation((address, _p, _k, options?: { method?: string }) => {
         if (!options) return Promise.resolve(worker({ surfaceVersion: 3, instanceId: address }));
         if (options.method) return reply();
-        const data = apps[address].map(name => ({ name, type: 'nodejs', status: 'running' }));
+        const data = apps[address].map(app => ({ ...(typeof app === 'string' ? { name: app } : app), type: 'nodejs', status: 'running' }));
         return Promise.resolve({ kind: 'answer', statusCode: 200, body: { data } });
       });
     };
@@ -363,6 +374,20 @@ describe('NodeRegistry', () => {
       await expect(registry.place(other, 'shop', no, run)).rejects.toThrow('already exists on n2');
     });
 
+    it('takes a name in another case, and the name of a monorepo, as the same name', async () => {
+      serve({ '10.99.0.7': ['shop', 'my.app', { name: 'web', group: 'suite' }], '10.99.0.8': [] });
+      const { id } = await registry.add(B);
+      const { id: other } = await registry.add({ ...B, name: 'n3', address: '10.99.0.8' });
+      const run = jest.fn().mockResolvedValue('ran');
+
+      for (const name of ['Shop', 'suite', 'My.App']) {
+        await expect(registry.place(other, name, no, run)).rejects.toThrow('already exists on n2');
+      }
+      await expect(registry.place(id, 'Shop', no, run)).rejects.toThrow('already exists on n2');
+      expect(run).not.toHaveBeenCalled();
+      await expect(registry.place(id, 'suite', no, run)).resolves.toBe('ran');
+    });
+
     it('holds a new name while its first deploy runs', async () => {
       serve({ '10.99.0.7': [] });
       const { id } = await registry.add(B);
@@ -370,7 +395,7 @@ describe('NodeRegistry', () => {
       const first = registry.place(id, 'new', no, () => new Promise<void>(r => (end = r)));
       await new Promise(r => setTimeout(r, 50));
 
-      await expect(registry.place(id, 'new', no, jest.fn())).rejects.toMatchObject({ kind: 'conflict' });
+      await expect(registry.place(id, 'New', no, jest.fn())).rejects.toMatchObject({ kind: 'conflict' });
       end();
       await first;
       await expect(registry.place(id, 'new', no, () => Promise.resolve(1))).resolves.toBe(1);

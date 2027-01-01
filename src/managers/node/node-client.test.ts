@@ -1,5 +1,6 @@
 import * as http from 'http';
 import type { AddressInfo } from 'net';
+import { Readable } from 'stream';
 import { iface, N2_INTERFACES, WG_INTERFACES } from '../../core/__testutils__/network-interfaces';
 import { askNode, tunnelProblem } from './node-client';
 
@@ -43,6 +44,43 @@ describe('askNode', () => {
   afterEach(() => {
     server.closeAllConnections();
     server.close();
+  });
+
+  /** An upload of `mb` megabytes; `read` counts what was taken from it. */
+  const upload = (mb: number) => {
+    const taken = { chunks: 0 };
+    const content = Readable.from((function* () {
+      for (; taken.chunks < mb; taken.chunks++) yield Buffer.alloc(1024 * 1024);
+    })());
+    return { taken, options: { method: 'POST', body: { type: 'application/gzip', content } } };
+  };
+
+  it('returns the refusal of an upload the worker never reads, and lets the sender finish', async () => {
+    handler = (_req, res) => {
+      res.writeHead(409, { connection: 'close' });
+      res.end('{"error":{"code":"CONFLICT"}}', () => res.socket?.destroy());
+    };
+    const { taken, options } = upload(20);
+    expect(await askNode('127.0.0.1', port(), 'k', options)).toMatchObject({ kind: 'answer', statusCode: 409 });
+    await new Promise(r => setTimeout(r, 200));
+    expect(taken.chunks).toBe(20);
+    expect(options.body.content.errored).toBeNull();
+  });
+
+  it('sends an upload whole, and ends the request when the sender breaks off', async () => {
+    let size = 0;
+    handler = (req, res) => {
+      req.on('data', (chunk: Buffer) => (size += chunk.length));
+      req.on('end', () => res.end('{}'));
+      req.on('error', () => undefined);
+    };
+    expect(await askNode('127.0.0.1', port(), 'k', upload(5).options)).toMatchObject({ kind: 'answer', statusCode: 200 });
+    expect(size).toBe(5 * 1024 * 1024);
+
+    const broken = new Readable({ read: () => undefined });
+    setTimeout(() => broken.destroy(new Error('gone')), 100);
+    const answer = await askNode('127.0.0.1', port(), 'k', { method: 'POST', body: { type: 'x', content: broken } });
+    expect(answer.kind).toBe('failed');
   });
 
   it('sends the key to the one status route and returns the answer', async () => {

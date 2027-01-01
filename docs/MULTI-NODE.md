@@ -555,7 +555,9 @@ show **Healthy** with its DROP version.
   If you rebuild the worker, remove the node and add it again.
 - Removing a node changes nothing on the worker. Revoke its API key there.
 - A backup of the main server holds the list of nodes but not their keys.
-  After a `drop restore` each node shows **Needs a key**: edit it and enter one.
+  After a `drop restore` on a new server, each node shows **Needs a key**: edit
+  it and enter one. On the same server that is needed only for a node whose
+  address or port has changed since the backup.
 
 | Status | What to do |
 |---|---|
@@ -585,10 +587,15 @@ and the main server's activity log records who did it.
 - **The worker decides.** It applies its own checks and limits, and the main
   dashboard shows its reason when it refuses.
 - **A new app on a worker needs a name that is free on every server**: on this
-  one, and among the apps each worker last listed. Apps that already share a name
-  keep working. A worker that has not answered since the main server started
+  one, and among the apps and monorepos each worker last listed. Upper and lower
+  case count as the same. The names of the services inside a new monorepo are not
+  checked. Apps that already share a name keep working. A worker that has not answered since the main server started
   cannot be checked, and a deploy to the main server itself does not look at the
   workers' names.
+- **All admins count as one user on a worker**, because the main server has one API
+  key for it. They share its limits: one upload at a time, and 20 deploys an hour
+  (`DROP_MAX_REDEPLOYS_PER_HOUR` in the worker's `drop.env`).
+- **Authentication must be on** on the main server.
 - **A git deploy uses the worker's own git tokens** and its own network access to
   the repository. A push does not redeploy it, because GitHub cannot reach a
   worker. Use **Redeploy**.

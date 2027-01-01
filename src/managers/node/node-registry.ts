@@ -140,10 +140,10 @@ export class NodeRegistry {
   private queue: Promise<unknown> = Promise.resolve();
   private readonly checks = new Map<string, { at: number; status: Promise<ManagedNodeStatus> }>();
   private readonly appLists = new Map<string, { at: number; answer: Promise<unknown> }>();
-  /** The names each node last listed. Only a cache, kept while a node is away; the node itself decides what runs on it. */
+  /** The names each node last listed, of apps and of monorepos. Only a cache, kept while a node is away; the node itself decides what runs on it. */
   private readonly placements = new Map<string, Set<string>>();
-  /** New apps being created right now: name to node id. */
-  private readonly reserved = new Map<string, string>();
+  /** New apps being created right now, by lower-case name. */
+  private readonly reserved = new Set<string>();
 
   constructor(dropSvcDir: string, options: NodeRegistryOptions = {}) {
     this.records = new NodeRecordStore(dropSvcDir);
@@ -176,7 +176,7 @@ export class NodeRegistry {
     await this.locked(async () => {
       const nodes = await this.records.read();
       this.assertFree(nodes, record);
-      const sealed = await this.keys.seal(apiKey);
+      const sealed = await this.keys.seal(apiKey, record);
       // The record first: a key without one would be an orphan nobody sees.
       await this.records.write([...nodes, record]);
       try {
@@ -205,7 +205,7 @@ export class NodeRegistry {
       const moved = next.address !== current.address || next.port !== current.port;
       if (moved && apiKey === undefined) throw invalid('Changing the address or port needs the apiKey again');
       this.assertFree(nodes, next);
-      const sealed = apiKey === undefined ? undefined : await this.keys.seal(apiKey);
+      const sealed = apiKey === undefined ? undefined : await this.keys.seal(apiKey, next);
       // Gone before the move, so a failure part-way leaves no key for the wrong address.
       if (moved) await this.keys.delete(id);
       await this.records.write(nodes.map(n => (n.id === id ? next : n)));
@@ -239,7 +239,7 @@ export class NodeRegistry {
         try {
           const data = await this.appsOf(id);
           const apps = data.map(raw => nodeAppOf(raw, { id, name })).filter(app => app !== null);
-          this.placements.set(id, new Set(apps.map(app => app.name)));
+          this.placements.set(id, new Set(apps.flatMap(app => (app.group === undefined ? [app.name] : [app.name, app.group]))));
           return { node: { id, name, state: 'healthy' as ManagedNodeState }, apps };
         } catch (err) {
           if (err instanceof NodeUnavailableError) {
@@ -317,7 +317,8 @@ export class NodeRegistry {
   /**
    * Deploy an app by name. A name that is new on the node is held until `run`
    * ends, and is refused when this server or another node has it: one name, one
-   * place. A node that is away counts with the apps it last listed.
+   * place, in any letter case, because host names have none. A node that is away
+   * counts with the apps it last listed.
    */
   async place<T>(id: string, app: string, isLocal: (app: string) => boolean, run: () => Promise<T>): Promise<T> {
     const taken = (where: string): NodeRequestError =>
@@ -325,16 +326,17 @@ export class NodeRegistry {
     const { nodes } = await this.apps();
     if (this.placements.get(id)?.has(app)) return run();
     if (isLocal(app)) throw taken('this server');
-    const other = nodes.find(node => node.id !== id && this.placements.get(node.id)?.has(app));
-    if (other) throw taken(other.name);
-    if (this.reserved.has(app)) {
+    const wanted = app.toLowerCase();
+    const holder = nodes.find(node => [...(this.placements.get(node.id) ?? [])].some(name => name.toLowerCase() === wanted));
+    if (holder) throw taken(holder.name);
+    if (this.reserved.has(wanted)) {
       throw new NodeRequestError('conflict', `An app named '${app}' is being created already.`);
     }
-    this.reserved.set(app, id);
+    this.reserved.add(wanted);
     try {
       return await run();
     } finally {
-      this.reserved.delete(app);
+      this.reserved.delete(wanted);
     }
   }
 
@@ -468,7 +470,7 @@ export class NodeRegistry {
       const record = (await this.records.read()).find(n => n.id === id);
       if (!record) return null;
       try {
-        return { record, apiKey: await this.keys.resolve(id) };
+        return { record, apiKey: await this.keys.resolve(record) };
       } catch (err) {
         if (!(err instanceof NodeStoreUnreadableError)) throw err;
         return { record, apiKey: null, problem: err.message };
