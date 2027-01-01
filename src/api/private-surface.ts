@@ -8,9 +8,8 @@
  * refusal is counted and logged (`RefusalLog`, one per door). There are two
  * doors, each with its own list of paths:
  * - the private (WireGuard) listeners: every request is from a mesh peer and
- *   gets `PRIVATE_SURFACE_PATHS` (`createPrivateFetch`). M1 offers the node's
- *   health and its self-description, both read-only. The list widens in M3,
- *   together with the control-plane proxy that needs it;
+ *   gets `PRIVATE_SURFACE_PATHS` (`createPrivateFetch`): the node's health and
+ *   self-description, and what a control plane shows of its apps. All read-only;
  * - a worker's loopback listeners: a request that is not plainly local, such as
  *   one Caddy relays from the internet, gets `FORWARDED_SURFACE_PATHS`
  *   (`createWorkerLoopbackFetch`). That list does not follow the private one.
@@ -20,13 +19,24 @@ import { getPath } from 'hono/utils/url';
 import { isLoopbackHost, stripV4Mapped } from '../utils/ip-address';
 import type { LogLevel } from '../utils/logger';
 import type { NodeDoorRefusals } from './node-wire.types';
+import { isValidAppName } from './middleware/validate';
 import { ErrorCodes, error } from './types';
 
 /**
  * What a mesh peer may read through the private door: exact paths (no prefix,
- * no trailing slash, no encoded variants), by GET and HEAD.
+ * no trailing slash, no encoded variants), by GET and HEAD. A `:name` segment
+ * stands for one valid app name and nothing else.
  */
-export const PRIVATE_SURFACE_PATHS: readonly string[] = ['/api/v1/health', '/api/v1/admin/node'];
+export const PRIVATE_SURFACE_PATHS: readonly string[] = [
+  '/api/v1/health',
+  '/api/v1/admin/node',
+  '/api/v1/apps',
+  '/api/v1/apps/:name',
+  '/api/v1/logs/:name',
+  '/api/v1/logs/:name/stream',
+  '/api/v1/logs/:name/build',
+  '/api/v1/deploys',
+];
 
 /**
  * What a request forwarded to a worker's loopback listener may read, on the
@@ -44,11 +54,24 @@ export const FORWARDED_SURFACE_PATHS: readonly string[] = ['/api/v1/health'];
  * 404. `FORWARDED_SURFACE_PATHS` is not part of it: no control plane calls
  * through Caddy.
  */
-export const PRIVATE_SURFACE_VERSION = 1;
+export const PRIVATE_SURFACE_VERSION = 2;
+
+/** The first surface version that offers a worker's apps, logs and deploys. */
+export const APP_READS_SURFACE_VERSION = 2;
+
+/** Whether the raw path is this one, segment by segment. */
+function matchesPath(allowed: string, pathname: string): boolean {
+  if (!allowed.includes(':name')) return allowed === pathname;
+  const want = allowed.split('/');
+  const have = pathname.split('/');
+  return (
+    want.length === have.length && want.every((part, i) => (part === ':name' ? isValidAppName(have[i]) : part === have[i]))
+  );
+}
 
 /** Whether a door with these paths admits the request. Compares the raw path, so any other spelling is refused. */
 function surfaceAllows(paths: readonly string[], method: string, pathname: string): boolean {
-  return (method === 'GET' || method === 'HEAD') && paths.includes(pathname);
+  return (method === 'GET' || method === 'HEAD') && paths.some(path => matchesPath(path, pathname));
 }
 
 /** Whether a request may pass the private door. */
@@ -170,7 +193,7 @@ function remoteOf(remote: string | undefined): string {
 }
 
 /** The peer address behind a request, from `@hono/node-server`'s runtime bindings. */
-function peerOf(env: unknown): string | undefined {
+export function peerOf(env: unknown): string | undefined {
   return (env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming?.socket?.remoteAddress;
 }
 

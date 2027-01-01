@@ -1,6 +1,6 @@
 /**
- * Asking a worker what it is (multi-node M2): one `GET /api/v1/admin/node` with
- * the worker's admin API key.
+ * Talking to a worker (multi-node M2, M3): `GET` requests to its private door,
+ * with the worker's admin API key.
  *
  * The request is plain HTTP; WireGuard encrypts it and proves who the peer is.
  * So the key may only leave through a tunnel, which `tunnelProblem` decides from
@@ -18,6 +18,8 @@ const NODE_STATUS_PATH = '/api/v1/admin/node';
 /** For the whole exchange, not per packet: a peer that trickles bytes must not hold a check open. */
 const TIMEOUT_MS = 5_000;
 const MAX_BODY_BYTES = 64 * 1024;
+/** How long a silent stream may go before the kernel asks whether the worker is still there. */
+const STREAM_KEEPALIVE_MS = 15_000;
 
 /** Why the address cannot be reached through a tunnel of this server right now, or null when it can. */
 export function tunnelProblem(address: string, interfaces: InterfaceMap): string | null {
@@ -50,8 +52,16 @@ export type NodeAnswer =
   | { kind: 'answer'; statusCode: number; body: unknown }
   | { kind: 'failed'; reason: string };
 
-/** Ask the node for its status. Follows no redirect and never throws; a failure names an error code, never the key. */
-export function askNode(address: string, port: number, apiKey: string, timeoutMs = TIMEOUT_MS): Promise<NodeAnswer> {
+export interface AskOptions {
+  /** Path and query; the node's status when left out. */
+  path?: string;
+  timeoutMs?: number;
+  maxBytes?: number;
+}
+
+/** Ask the node, for its status by default. Follows no redirect and never throws; a failure names an error code, never the key. */
+export function askNode(address: string, port: number, apiKey: string, options: AskOptions = {}): Promise<NodeAnswer> {
+  const { path = NODE_STATUS_PATH, timeoutMs = TIMEOUT_MS, maxBytes = MAX_BODY_BYTES } = options;
   return new Promise(resolve => {
     let settled = false;
     const finish = (answer: NodeAnswer): void => {
@@ -71,7 +81,7 @@ export function askNode(address: string, port: number, apiKey: string, timeoutMs
         {
           host: address,
           port,
-          path: NODE_STATUS_PATH,
+          path,
           method: 'GET',
           agent: false,
           headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
@@ -81,7 +91,7 @@ export function askNode(address: string, port: number, apiKey: string, timeoutMs
           let size = 0;
           response.on('data', (chunk: Buffer) => {
             size += chunk.length;
-            if (size > MAX_BODY_BYTES) finish({ kind: 'failed', reason: 'the answer is too large' });
+            if (size > maxBytes) finish({ kind: 'failed', reason: 'the answer is too large' });
             else chunks.push(chunk);
           });
           response.on('end', () => {
@@ -101,6 +111,56 @@ export function askNode(address: string, port: number, apiKey: string, timeoutMs
       request.end();
     } catch (err) {
       finish({ kind: 'failed', reason: codeOf(err) });
+    }
+  });
+}
+
+export type NodeStream =
+  | { kind: 'stream'; statusCode: number; body: http.IncomingMessage }
+  | { kind: 'failed'; reason: string };
+
+/**
+ * Open a stream from the node. The timeout covers the wait for its headers; after
+ * that the stream lives until either end closes it or `signal` aborts it.
+ */
+export function streamNode(
+  address: string,
+  port: number,
+  apiKey: string,
+  options: { path: string; signal: AbortSignal; timeoutMs?: number }
+): Promise<NodeStream> {
+  const { path, signal, timeoutMs = TIMEOUT_MS } = options;
+  return new Promise(resolve => {
+    try {
+      const request = http.request(
+        {
+          host: address,
+          port,
+          path,
+          method: 'GET',
+          agent: false,
+          headers: { Authorization: `Bearer ${apiKey}`, Accept: 'text/event-stream' },
+          signal,
+        },
+        response => {
+          clearTimeout(deadline);
+          resolve({ kind: 'stream', statusCode: response.statusCode ?? 0, body: response });
+        }
+      );
+      const deadline = setTimeout(() => {
+        resolve({ kind: 'failed', reason: `no answer within ${timeoutMs / 1000} seconds` });
+        request.destroy();
+      }, timeoutMs);
+      // A quiet app sends nothing for hours, so only the connection itself can tell that the worker is gone.
+      request.on('socket', socket => socket.setKeepAlive(true, STREAM_KEEPALIVE_MS));
+      // Stays attached: an error after the headers is the reader's to see, on the response.
+      request.on('error', err => {
+        clearTimeout(deadline);
+        resolve({ kind: 'failed', reason: codeOf(err) });
+      });
+      request.end();
+    } catch (err) {
+      resolve({ kind: 'failed', reason: codeOf(err) });
     }
   });
 }

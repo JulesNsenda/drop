@@ -4,10 +4,11 @@ A worker is a second DROP server that runs apps of its own, next to your main
 server. This page turns an installed DROP into a worker. Each step says what
 the command does, how to check it and how to undo it.
 
-- **The main server can register a worker and watch its health.** You cannot
-  list, deploy or restart a worker's apps from the main dashboard yet. That
-  comes in later milestones.
-- Until then you manage a worker on the worker itself: with the `drop` CLI,
+- **The main server can register a worker, watch its health and show its
+  apps**, with their logs, metrics and deploys. You cannot deploy, restart or
+  change a worker's apps from the main dashboard yet. That comes in a later
+  milestone.
+- Until then you change a worker's apps on the worker itself: with the `drop` CLI,
   with the API on `127.0.0.1`, or with its dashboard through an SSH tunnel.
 - Every step is done by hand. The installer has no worker mode yet.
 
@@ -23,7 +24,7 @@ changes is who can reach its API (port 3000 unless you set `DROP_API_PORT`):
 |---|---|---|
 | Loopback (`127.0.0.1`) | A local caller: it connects from this server and names `localhost`, `127.0.0.1` or `[::1]` as the host, with any port | The whole API and the dashboard |
 | Loopback (`127.0.0.1`) | Anyone else. That is what Caddy forwards from the internet | `GET` and `HEAD` on `/api/v1/health`. A 404 for the rest |
-| Private (the WireGuard address) | A server in the WireGuard subnet. Other connections are dropped | `GET` and `HEAD` on `/api/v1/health` and on `/api/v1/admin/node`, which needs an admin credential. A 404 for the rest |
+| Private (the WireGuard address) | A server in the WireGuard subnet. Other connections are dropped | `GET` and `HEAD` on `/api/v1/health`; on `/api/v1/admin/node`, which needs an admin credential; and on `/api/v1/apps`, `/api/v1/apps/<app>`, `/api/v1/logs/<app>` (with `/stream` and `/build`) and `/api/v1/deploys`, which need a credential and show what it may see. A 404 for the rest |
 
 **A failed check closes the private listener and nothing else.** A worker
 never refuses to start because of a worker check. Caddy, the databases and the
@@ -527,7 +528,7 @@ the same way first; it is the worker's key.
 curl -s http://10.99.0.2:3000/api/v1/health
 curl -s -H @- http://10.99.0.2:3000/api/v1/admin/node <<<"X-API-Key: $DROP_ADMIN_KEY"
 curl -s -o /dev/null -w '%{http_code}\n' http://10.99.0.2:3000/dashboard
-curl -s -o /dev/null -w '%{http_code}\n' http://10.99.0.2:3000/api/v1/apps
+curl -s -o /dev/null -w '%{http_code}\n' http://10.99.0.2:3000/api/v1/auth/status
 ```
 
 The first two answer. The last two print `404`. Do not run these on the worker
@@ -562,6 +563,12 @@ show **Healthy** with its DROP version.
 | Wrong server | Another installation answers at that address, or one that is registered already. |
 | Version mismatch | Upgrade the server the message names. |
 | Bad response | Something else answers at that address, a DROP from before the worker role, or a worker without an instance id. |
+
+**Applications** now lists the apps of every server, with a filter per server.
+Open a worker's app to see its logs, metrics and deploys; it is read-only. When
+a worker cannot be read, its own apps are replaced by a notice and the rest of
+the list is not affected. Its apps may well still be running: only the main
+server cannot see them. All of this is for admins.
 
 To undo it, remove the node.
 
@@ -710,6 +717,6 @@ the dashboard on the bare domain again.
 ## What the private listener does not prove
 
 It trusts an address, not an identity: any host that can send from the mesh
-subnet can ask for its two routes. That is why they are read-only, and why
+subnet can ask for its few routes. That is why they are read-only, and why
 the firewall rules of step 3 are yours to keep. DROP does not check them.
 Authentication between servers comes with a later milestone.

@@ -13,9 +13,9 @@ import type { AddressInfo, Socket } from 'net';
 import { DEFAULT_API_HOSTS } from '../core/startup-constraints';
 import { NotSupportedOnWorkerError } from '../core/worker-state';
 import { platformRefusalResponse } from './routes/suspension-response';
-import { isLoopbackHost } from '../utils/ip-address';
+import { isLoopbackHost, stripV4Mapped } from '../utils/ip-address';
 import { PrivateListener, type PrivateListenerOptions, type PrivateListenerStatus } from './private-listener';
-import { createPrivateFetch, createWorkerLoopbackFetch, RefusalLog, type ListenerLog } from './private-surface';
+import { createPrivateFetch, createWorkerLoopbackFetch, peerOf, RefusalLog, type ListenerLog } from './private-surface';
 import type { NodeDoor, NodeDoorRefusals } from './node-wire.types';
 import * as fs from 'fs';
 import * as fsp from 'fs/promises';
@@ -29,6 +29,7 @@ import {
   setSignupEnabled,
 } from './middleware/auth';
 import {
+  meshRateLimitMiddleware,
   rateLimitMiddleware,
   authRateLimitMiddleware,
   uploadRateLimitMiddleware,
@@ -335,9 +336,16 @@ export class ApiServer {
     // gated page), and it has its own much larger bucket registered below.
     // Stacking the two would defeat that one.
     const generalLimiter = rateLimitMiddleware();
+    const meshLimiter = meshRateLimitMiddleware();
+    // A worker listens on loopback and on its private addresses only, so a peer
+    // that is not this host came through the private door.
+    const isMeshPeer = (env: unknown): boolean => {
+      const remote = peerOf(env);
+      return this.listenConfig.role === 'worker' && remote !== undefined && !isLoopbackHost(stripV4Mapped(remote));
+    };
     this.app.use('/api/*', async (c, next) => {
       if (ACCESS_VERIFY_PATH_RE.test(new URL(c.req.url).pathname)) return next();
-      return generalLimiter(c, next as never);
+      return (isMeshPeer(c.env) ? meshLimiter : generalLimiter)(c, next as never);
     });
 
     // SEC-3 (Tier B): what a tenant container may reach on the control plane.

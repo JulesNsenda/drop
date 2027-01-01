@@ -107,7 +107,7 @@ describe('the WorkerNode listener config on a real ApiServer', () => {
     // 127.0.0.3 is inside 127.0.0.2/31: admitted, and offered only the private surface.
     const health = await requestFrom('127.0.0.3', port, '/api/v1/health');
     expect(health).toMatch(/^HTTP\/1\.1 200/);
-    expect(await requestFrom('127.0.0.3', port, '/api/v1/apps')).toMatch(/^HTTP\/1\.1 404/);
+    expect(await requestFrom('127.0.0.3', port, '/api/v1/secrets/x')).toMatch(/^HTTP\/1\.1 404/);
 
     // 127.0.0.1 is outside it: the connection is dropped before a byte is read.
     expect(await requestFrom('127.0.0.1', port, '/api/v1/health')).toBe('');

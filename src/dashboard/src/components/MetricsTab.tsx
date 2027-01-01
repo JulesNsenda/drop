@@ -111,7 +111,7 @@ function SparkBars({
  * collector. Requests/sec and p95 latency are Phase 2 (new instrumentation)
  * and are explicitly labeled unavailable rather than faked.
  */
-function MetricsTab({ app }: { app: App }) {
+function MetricsTab({ app }: { app: Omit<App, 'path'> }) {
   const [history, setHistory] = useState<Sample[]>([]);
   const lastAppName = useRef(app.name);
 

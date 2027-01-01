@@ -137,9 +137,11 @@ const GONE_STATUSES = new Set([404, 410]);
  * hooks. Each used to hand-roll this and each carried the same two defects:
  * `loading` was re-raised on every poll, and responses were applied in
  * whatever order they happened to arrive.
+ *
+ * A null path asks for nothing and is never loading.
  */
 function usePolledJson<T>(
-  path: string,
+  path: string | null,
   intervalMs: number,
   failureMessage: string
 ): PolledResource<T> {
@@ -153,7 +155,7 @@ function usePolledJson<T>(
 
   const fetchNow = useCallback(async () => {
     const tracker = trackerRef.current;
-    if (!tracker) return;
+    if (!tracker || path === null) return;
     const ticket = tracker.begin();
 
     const json = await apiJsonWithStatus<T>(path);
@@ -197,7 +199,8 @@ function usePolledJson<T>(
     trackerRef.current = createPollTracker();
     setData(null);
     setError(null);
-    setLoading(true);
+    setLoading(path !== null);
+    if (path === null) return;
 
     fetchNow();
     const interval = setInterval(fetchNow, intervalMs);
@@ -209,7 +212,7 @@ function usePolledJson<T>(
       // would be silent.
       trackerRef.current = null;
     };
-  }, [fetchNow, intervalMs]);
+  }, [path, fetchNow, intervalMs]);
 
   return { data, loading, error, refresh: fetchNow };
 }
@@ -234,6 +237,51 @@ export function useApps() {
   // (DROP-237). The fallback is returned by identity, so the stable-array
   // rationale above still holds.
   return { apps: asArrayOr(data, NO_APPS), ...rest };
+}
+
+/** The worker an app runs on; absent for an app on this server. */
+export interface AppNode {
+  id: string;
+  name: string;
+}
+
+/** An app on a worker: the fields the worker's own dashboard shows, less the ones only this server knows. */
+export type NodeApp = Omit<App, 'path'> & { node: AppNode };
+
+/** `state` is `healthy` when the node's apps are in the list; else `message` says why they are not. */
+export interface NodeListing extends AppNode {
+  state: string;
+  message?: string;
+}
+
+const NO_NODE_APPS: NodeApp[] = [];
+const NO_NODES: NodeListing[] = [];
+
+/** The workers' apps, polled apart from this server's own so that a slow worker holds up nothing else. Admins only. */
+export function useNodeApps(enabled: boolean) {
+  const { data, error, refresh } = usePolledJson<{ nodes: NodeListing[]; apps: NodeApp[] }>(
+    enabled ? '/admin/nodes/apps' : null,
+    5000,
+    "Failed to fetch the workers' apps"
+  );
+  return {
+    nodes: asArrayOr(data?.nodes, NO_NODES),
+    nodeApps: asArrayOr(data?.apps, NO_NODE_APPS),
+    error,
+    refresh,
+  };
+}
+
+/** Where the API serves a worker's apps, logs and deploys: the local paths, under this prefix. */
+export const nodeApiPrefix = (nodeId: string): string => `/admin/nodes/${encodeURIComponent(nodeId)}`;
+
+export function useNodeApp(nodeId: string, name: string) {
+  const { data, ...rest } = usePolledJson<NodeApp>(
+    `${nodeApiPrefix(nodeId)}/apps/${encodeURIComponent(name)}`,
+    3000,
+    'Failed to fetch app'
+  );
+  return { app: data, ...rest };
 }
 
 export function useApp(name: string) {
@@ -273,9 +321,9 @@ export interface DeployEpisodeDto {
 /** Same stable-identity rationale as NO_APPS above. */
 const NO_EPISODES: DeployEpisodeDto[] = [];
 
-export function useDeployTimeline(appName: string) {
+export function useDeployTimeline(appName: string, apiPrefix = '') {
   const { data, ...rest } = usePolledJson<DeployEpisodeDto[]>(
-    `/deploys?app=${encodeURIComponent(appName)}`,
+    `${apiPrefix}/deploys?app=${encodeURIComponent(appName)}`,
     5000,
     'Failed to fetch deploy timeline'
   );

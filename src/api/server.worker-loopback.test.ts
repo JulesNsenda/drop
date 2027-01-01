@@ -106,12 +106,14 @@ describe('the worker loopback door', () => {
     return `http://${host.includes(':') ? `[${host}]` : host}:${port}${requestPath}`;
   }
 
-  /** Every route and middleware the app registers, once each, by its literal path. */
+  /** Every route and middleware the app registers, once each, by its path with `:name` filled in. */
   function registeredRoutes(): RouteRequest[] {
     const seen = new Map<string, RouteRequest>();
     for (const route of t!.hono.routes) {
       const method = route.method === 'ALL' ? 'GET' : route.method;
-      seen.set(`${method} ${route.path}`, { method, path: route.path });
+      // With a real name in it: the private door admits no other.
+      const path = route.path.replace(':name', 'demo');
+      seen.set(`${method} ${path}`, { method, path });
     }
     return [...seen.values()];
   }
@@ -228,15 +230,14 @@ describe('the worker loopback door', () => {
     );
 
     itNet(
-      'a mesh peer at the private door gets health and the node description, and no others',
+      'a mesh peer at the private door gets the listed reads, and no others',
       async () => {
         const port = await start(workerListen([STAND_IN!]));
         expect(t!.server.getPrivateListenerStatus()!.state).toBe('open');
 
         const passed = await admitted(STAND_IN!, port, {});
 
-        expect(passed).toEqual(['GET /api/v1/admin/node', 'GET /api/v1/health']);
-        expect(passed).toEqual([...PRIVATE_SURFACE_PATHS].sort().map(p => `GET ${p}`));
+        expect(passed).toEqual(PRIVATE_SURFACE_PATHS.map(p => `GET ${p.replace(':name', 'demo')}`).sort());
       },
       SWEEP_TIMEOUT_MS
     );

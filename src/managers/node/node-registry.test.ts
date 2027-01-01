@@ -213,4 +213,91 @@ describe('NodeRegistry', () => {
     await expect(registry.add(B)).rejects.toThrow(/encryption key/);
     expect(await registry.list()).toEqual([]);
   });
+
+  describe('reading apps', () => {
+    const data = (body: unknown, statusCode = 200): NodeAnswer => ({ kind: 'answer', statusCode, body: { success: true, data: body } });
+    const APP = { name: 'shop', type: 'nodejs', status: 'running', url: 'https://shop.n2.example' };
+    /** Answers the status as a current worker, and everything else with `reply`. */
+    const serve = (reply: NodeAnswer, surfaceVersion = 2): void => {
+      ask.mockImplementation((_a, _p, _k, options?: { path: string }) =>
+        Promise.resolve(options ? reply : worker({ surfaceVersion }))
+      );
+    };
+
+    it('lists the apps of a node under its name, and asks it once for viewers that come together', async () => {
+      serve(data([APP]));
+      const { id } = await registry.add(B);
+      ask.mockClear();
+
+      const [first, second] = await Promise.all([registry.apps(), registry.apps()]);
+
+      expect(first).toEqual(second);
+      expect(first.nodes).toEqual([{ id, name: 'n2', state: 'healthy' }]);
+      expect(first.apps).toMatchObject([{ ...APP, node: { id, name: 'n2' } }]);
+      expect(ask).toHaveBeenCalledTimes(1);
+      now += 3_001;
+      await registry.apps();
+      expect(ask).toHaveBeenCalledTimes(2);
+    });
+
+    it('keeps one node that does not answer out of the way of the others', async () => {
+      serve(data([APP]));
+      await registry.add(B);
+      await registry.add({ ...B, name: 'n3', address: '10.99.0.8' });
+      const both = ask.getMockImplementation()!;
+      ask.mockImplementation((address, ...rest) =>
+        address === '10.99.0.8' ? Promise.resolve({ kind: 'failed', reason: 'ECONNREFUSED' }) : both(address, ...rest)
+      );
+      now += 11_000;
+
+      const list = await registry.apps();
+
+      expect(list.apps.map(a => a.node.name)).toEqual(['n2']);
+      expect(list.nodes).toMatchObject([
+        { name: 'n2', state: 'healthy' },
+        { name: 'n3', state: 'unreachable', message: expect.stringContaining('ECONNREFUSED') },
+      ]);
+    });
+
+    it('asks for the status again once a read got no answer', async () => {
+      serve({ kind: 'failed', reason: 'ECONNRESET' });
+      await registry.add(B);
+      expect((await registry.apps()).nodes[0].state).toBe('unreachable');
+      ask.mockResolvedValue({ kind: 'failed', reason: 'ECONNREFUSED' });
+      expect((await registry.list())[0].status.state).toBe('unreachable');
+    });
+
+    it('reads nothing from a worker that is too old, not the registered one, or off the tunnel', async () => {
+      serve(data([APP]), 1);
+      const { id } = await registry.add(B);
+      const reads = () => ask.mock.calls.filter(call => call[3] !== undefined);
+
+      await expect(registry.read(id, '/api/v1/apps')).rejects.toMatchObject({ state: 'incompatible' });
+      now += 11_000;
+      ask.mockResolvedValue(worker({ instanceId: 'another', surfaceVersion: 2 }));
+      await expect(registry.read(id, '/api/v1/apps')).rejects.toMatchObject({ state: 'wrong-node' });
+      now += 11_000;
+      serve(data([APP]));
+      await registry.list();
+      interfaces = { lo: WG_INTERFACES.lo };
+      // The status is still the cached healthy one: the tunnel is looked at again for this request.
+      await expect(registry.read(id, '/api/v1/apps')).rejects.toMatchObject({ state: 'no-tunnel' });
+      expect(reads()).toEqual([]);
+    });
+
+    it('shows nothing of an app but known fields, and no link that is not http(s)', async () => {
+      serve(data([{ ...APP, url: 'javascript:alert(1)', error: { a: 1 }, path: '/srv', secret: 'x' }, { name: '../x' }, null]));
+      await registry.add(B);
+
+      const { apps } = await registry.apps();
+
+      expect(apps).toHaveLength(1);
+      expect(JSON.parse(JSON.stringify(apps[0]))).toEqual({
+        node: expect.anything(),
+        name: 'shop',
+        type: 'nodejs',
+        status: 'running',
+      });
+    });
+  });
 });

@@ -18,12 +18,28 @@ interface Surface {
  */
 const SURFACES: Record<number, Surface> = {
   1: { methods: ['GET', 'HEAD'], paths: ['/api/v1/admin/node', '/api/v1/health'] },
+  2: {
+    methods: ['GET', 'HEAD'],
+    paths: [
+      '/api/v1/admin/node',
+      '/api/v1/apps',
+      '/api/v1/apps/:name',
+      '/api/v1/deploys',
+      '/api/v1/health',
+      '/api/v1/logs/:name',
+      '/api/v1/logs/:name/build',
+      '/api/v1/logs/:name/stream',
+    ],
+  },
 };
+
+/** A listed path as a request for it is written. */
+const asked = (path: string): string => path.replace(':name', 'demo');
 
 /** Read off the door's own check, so a method added there is seen as well as a path added to the list. */
 function surfaceOfTheDoor(): Surface {
   const paths = [...PRIVATE_SURFACE_PATHS].sort();
-  const methods = METHODS.filter(method => paths.some(path => privateSurfaceAllows(method, path))).sort();
+  const methods = METHODS.filter(method => paths.some(path => privateSurfaceAllows(method, asked(path)))).sort();
   return { methods, paths };
 }
 
@@ -40,7 +56,7 @@ describe('PRIVATE_SURFACE_VERSION', () => {
     const { methods, paths } = SURFACES[PRIVATE_SURFACE_VERSION];
     for (const path of paths) {
       for (const method of METHODS) {
-        expect({ method, path, allowed: privateSurfaceAllows(method, path) }).toEqual({
+        expect({ method, path, allowed: privateSurfaceAllows(method, asked(path)) }).toEqual({
           method,
           path,
           allowed: methods.includes(method),

@@ -9,11 +9,14 @@
 
 import * as crypto from 'crypto';
 import * as os from 'os';
-import type { ManagedNode, ManagedNodeState, ManagedNodeStatus } from '../../api/managed-nodes-wire.types';
+import type { IncomingMessage } from 'http';
+import type { ManagedNode, ManagedNodeState, ManagedNodeStatus, NodeAppsList } from '../../api/managed-nodes-wire.types';
+import { APP_READS_SURFACE_VERSION } from '../../api/private-surface';
 import { NODE_API_COMPAT } from '../../core/node-description';
 import type { InterfaceMap } from '../../core/node-interface';
 import { canonicalHost, isLinkLocalAddress, isLoopbackHost, isV4MappedV6, isWildcardHost } from '../../utils/ip-address';
-import { askNode, tunnelProblem } from './node-client';
+import { nodeAppOf } from './node-app';
+import { askNode, streamNode, tunnelProblem } from './node-client';
 import { NodeKeyStore, NodeRecordStore, NodeStoreUnreadableError, nodeStoreDir, type NodeRecord } from './node-store';
 
 /** The name this server itself goes by once nodes are listed together. */
@@ -25,6 +28,11 @@ const NAME_RE = /^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$/;
 const KEY_RE = /^drop_[\x21-\x7e]{16,250}$/;
 /** A reading of the list asks a node at most this often, however many tabs poll it. */
 const STATUS_TTL_MS = 10_000;
+/** The same for its apps. Shorter than the dashboard's poll, so one viewer always sees a fresh list. */
+const APPS_TTL_MS = 3_000;
+/** An app list waits for the worker's container stats; logs can be long. */
+const READ_TIMEOUT_MS = 10_000;
+const MAX_READ_BYTES = 16 * 1024 * 1024;
 
 /** A request the registry refuses; the message is safe to show. */
 export class NodeRequestError extends Error {
@@ -34,6 +42,17 @@ export class NodeRequestError extends Error {
   ) {
     super(message);
     this.name = 'NodeRequestError';
+  }
+}
+
+/** A worker that cannot be read from right now. The message is safe to show. */
+export class NodeUnavailableError extends Error {
+  constructor(
+    readonly state: ManagedNodeState,
+    message: string
+  ) {
+    super(message);
+    this.name = 'NodeUnavailableError';
   }
 }
 
@@ -49,6 +68,7 @@ export interface NodeRegistryOptions {
   ownInstanceId?: () => string | null;
   interfaces?: () => InterfaceMap;
   ask?: typeof askNode;
+  openStream?: typeof streamNode;
   now?: () => number;
 }
 
@@ -93,17 +113,20 @@ export class NodeRegistry {
   private readonly keys: NodeKeyStore;
   private readonly interfaces: () => InterfaceMap;
   private readonly ask: typeof askNode;
+  private readonly openStream: typeof streamNode;
   private readonly now: () => number;
   private readonly ownInstanceId: () => string | null;
   /** One store operation at a time, so no check reads a new key beside an old address. */
   private queue: Promise<unknown> = Promise.resolve();
   private readonly checks = new Map<string, { at: number; status: Promise<ManagedNodeStatus> }>();
+  private readonly appLists = new Map<string, { at: number; answer: Promise<unknown> }>();
 
   constructor(dropSvcDir: string, options: NodeRegistryOptions = {}) {
     this.records = new NodeRecordStore(dropSvcDir);
     this.keys = new NodeKeyStore(dropSvcDir);
     this.interfaces = options.interfaces ?? (() => os.networkInterfaces());
     this.ask = options.ask ?? askNode;
+    this.openStream = options.openStream ?? streamNode;
     this.now = options.now ?? Date.now;
     this.ownInstanceId = options.ownInstanceId ?? (() => null);
   }
@@ -164,6 +187,7 @@ export class NodeRegistry {
       await this.records.write(nodes.map(n => (n.id === id ? next : n)));
       if (sealed) await this.keys.set(id, sealed);
       this.checks.delete(id);
+      this.appLists.delete(id);
     });
     return this.describeOne(id);
   }
@@ -177,8 +201,121 @@ export class NodeRegistry {
       await this.keys.delete(id);
       await this.records.write(nodes.filter(n => n.id !== id));
       this.checks.delete(id);
+      this.appLists.delete(id);
       return record;
     });
+  }
+
+  /** Every node's apps. A node that cannot be read adds none, and says why; it never fails the others. */
+  async apps(): Promise<NodeAppsList> {
+    const records = await this.locked(() => this.records.read());
+    const parts = await Promise.all(
+      records.map(async ({ id, name }) => {
+        try {
+          const data = await this.appsOf(id);
+          const apps = data.map(raw => nodeAppOf(raw, { id, name })).filter(app => app !== null);
+          return { node: { id, name, state: 'healthy' as ManagedNodeState }, apps };
+        } catch (err) {
+          if (err instanceof NodeUnavailableError) {
+            return { node: { id, name, state: err.state, message: err.message }, apps: [] };
+          }
+          // Removed since the list was read.
+          if (err instanceof NodeRequestError) return null;
+          throw err;
+        }
+      })
+    );
+    const present = parts.filter(part => part !== null);
+    return { nodes: present.map(part => part.node), apps: present.flatMap(part => part.apps) };
+  }
+
+  private async appsOf(id: string): Promise<unknown[]> {
+    const now = this.now();
+    let entry = this.appLists.get(id);
+    if (!entry || now < entry.at || now - entry.at >= APPS_TTL_MS) {
+      const fresh = { at: now, answer: this.read(id, '/api/v1/apps') };
+      entry = fresh;
+      this.appLists.set(id, fresh);
+      fresh.answer.catch(() => {
+        if (this.appLists.get(id) === fresh) this.appLists.delete(id);
+      });
+    }
+    const data = await entry.answer;
+    if (!Array.isArray(data)) throw new NodeUnavailableError('bad-response', 'The worker sent no usable list of apps.');
+    return data;
+  }
+
+  /** The name of a node; refuses an id there is none for. */
+  async nodeName(id: string): Promise<string> {
+    const record = (await this.locked(() => this.records.read())).find(n => n.id === id);
+    if (!record) throw new NodeRequestError('not-found', 'Node not found');
+    return record.name;
+  }
+
+  /**
+   * `GET` a path of the worker's private surface and return the envelope's
+   * `data`. `path` is built by the caller from validated parts.
+   */
+  async read(id: string, path: string): Promise<unknown> {
+    const { record, apiKey } = await this.readable(id);
+    const answer = await this.ask(record.address, record.port, apiKey, {
+      path,
+      timeoutMs: READ_TIMEOUT_MS,
+      maxBytes: MAX_READ_BYTES,
+    });
+    if (answer.kind === 'failed') throw this.lost(record, answer.reason);
+    this.assertServed(record, answer.statusCode);
+    return (answer.body as { data?: unknown } | undefined)?.data;
+  }
+
+  /** The same for a stream. The caller owns the body, and ends it through `signal`. */
+  async stream(id: string, path: string, signal: AbortSignal): Promise<IncomingMessage> {
+    const { record, apiKey } = await this.readable(id);
+    const answer = await this.openStream(record.address, record.port, apiKey, { path, signal });
+    if (answer.kind === 'failed') throw this.lost(record, answer.reason);
+    try {
+      this.assertServed(record, answer.statusCode);
+    } catch (err) {
+      answer.body.destroy();
+      throw err;
+    }
+    return answer.body;
+  }
+
+  /** The node and its key, once it is known to be the registered worker and to offer these reads. */
+  private async readable(id: string): Promise<{ record: NodeRecord; apiKey: string }> {
+    const name = await this.nodeName(id);
+    const status = await this.statusOf(id);
+    if (status.state !== 'healthy') {
+      throw new NodeUnavailableError(status.state, status.message ?? `${name} cannot be used right now.`);
+    }
+    if ((status.surfaceVersion ?? 0) < APP_READS_SURFACE_VERSION) {
+      throw new NodeUnavailableError('incompatible', `DROP on ${name} is too old to show its apps here. Upgrade it.`);
+    }
+    // The tunnel may have gone down since that check.
+    const target = await this.targetOf(id);
+    if (!target) throw new NodeRequestError('not-found', 'Node not found');
+    const { record, apiKey } = target;
+    if (apiKey === null) throw new NodeUnavailableError('no-key', `No usable API key is stored for ${name}.`);
+    const tunnel = tunnelProblem(record.address, this.interfaces());
+    if (tunnel !== null) throw new NodeUnavailableError('no-tunnel', tunnel);
+    return { record, apiKey };
+  }
+
+  /** The node stopped answering: the next question asks for its status anew. */
+  private lost(record: NodeRecord, reason: string): NodeUnavailableError {
+    this.checks.delete(record.id);
+    return new NodeUnavailableError('unreachable', `${record.name} did not answer (${reason}).`);
+  }
+
+  private assertServed(record: NodeRecord, statusCode: number): void {
+    if (statusCode === 200) return;
+    if (statusCode === 404) throw new NodeRequestError('not-found', `Not found on ${record.name}`);
+    if (statusCode === 401 || statusCode === 403) {
+      this.checks.delete(record.id);
+      throw new NodeUnavailableError('unauthorized', `${record.name} refused the API key.`);
+    }
+    throw new NodeUnavailableError('bad-response', `${record.name} answered with HTTP ${statusCode}.`);
   }
 
   private assertFree(nodes: NodeRecord[], record: NodeRecord): void {
@@ -231,6 +368,20 @@ export class NodeRegistry {
     return status;
   }
 
+  /** A node with its key, both in one turn of the queue: the key is only ever used with the address it was given for. */
+  private targetOf(id: string): Promise<{ record: NodeRecord; apiKey: string | null; problem?: string } | null> {
+    return this.locked(async () => {
+      const record = (await this.records.read()).find(n => n.id === id);
+      if (!record) return null;
+      try {
+        return { record, apiKey: await this.keys.resolve(id) };
+      } catch (err) {
+        if (!(err instanceof NodeStoreUnreadableError)) throw err;
+        return { record, apiKey: null, problem: err.message };
+      }
+    });
+  }
+
   private async check(id: string): Promise<ManagedNodeStatus> {
     const checkedAt = new Date(this.now()).toISOString();
     const verdict = (state: ManagedNodeState, message?: string): ManagedNodeStatus => ({
@@ -239,17 +390,7 @@ export class NodeRegistry {
       checkedAt,
     });
 
-    // Both in one turn of the queue: the key is only ever used with the address it was given for.
-    const target = await this.locked(async () => {
-      const record = (await this.records.read()).find(n => n.id === id);
-      if (!record) return null;
-      try {
-        return { record, apiKey: await this.keys.resolve(id), problem: undefined };
-      } catch (err) {
-        if (!(err instanceof NodeStoreUnreadableError)) throw err;
-        return { record, apiKey: null, problem: err.message };
-      }
-    });
+    const target = await this.targetOf(id);
     if (!target) return verdict('unreachable', 'The node was removed.');
     const { record, apiKey } = target;
     if (apiKey === null) {
@@ -299,6 +440,7 @@ export class NodeRegistry {
       version: textOf(data.version),
       isolation: textOf(data.isolation),
       domainSuffix: textOf(data.domainSuffix),
+      surfaceVersion: typeof data.surfaceVersion === 'number' ? data.surfaceVersion : undefined,
     };
     const answered = (state: ManagedNodeState, message?: string): ManagedNodeStatus => ({
       ...verdict(state, message),

@@ -1,8 +1,11 @@
 /** `/api/v1/admin/nodes` (multi-node M2): who may call it, and that no route gives a key back. */
 import * as fs from 'fs/promises';
+import * as http from 'http';
+import type { AddressInfo } from 'net';
 import * as path from 'path';
 import { WG_INTERFACES } from '../../core/__testutils__/network-interfaces';
 import { configureNodeRegistry, resetNodeRegistry } from '../../managers/node';
+import { askNode, streamNode } from '../../managers/node/node-client';
 import { createTestApiServer, teardownTestApiServer, type TestApiServer } from '../__testutils__/api-server';
 import { getTestToken } from '../__testutils__/auth';
 import { createApiKey, createUser } from '../middleware/auth';
@@ -86,5 +89,106 @@ describe('/admin/nodes', () => {
     const res = await call('GET', '', admin);
     expect(res).toMatchObject({ status: 503, body: { error: { message: expect.stringContaining('nodes.json') } } });
     expect(res.body.error.message).not.toContain(t.tempDir);
+  });
+
+  describe("a worker's apps", () => {
+    let worker: http.Server;
+    let id: string;
+    let reply: http.RequestListener;
+    const asked: string[] = [];
+
+    const json = (status: number, data: unknown): http.RequestListener => (_req, res) =>
+      res.writeHead(status, { 'content-type': 'text/html' }).end(JSON.stringify({ success: status === 200, data }));
+
+    /** The real client against a local server; only where it connects is replaced. */
+    beforeEach(async () => {
+      asked.length = 0;
+      worker = http.createServer((req, res) => {
+        if (req.url === '/api/v1/admin/node') {
+          const apiCompat = { min: 1, max: 1 };
+          return json(200, { role: 'worker', apiCompat, instanceId: 'b', surfaceVersion: 2 })(req, res);
+        }
+        asked.push(req.url ?? '');
+        reply(req, res);
+      });
+      await new Promise<void>(r => worker.listen(0, '127.0.0.1', r));
+      const { port } = worker.address() as AddressInfo;
+      configureNodeRegistry(t.tempDir, {
+        interfaces: () => WG_INTERFACES,
+        ask: (_address, _port, key, options) => askNode('127.0.0.1', port, key, options),
+        openStream: (_address, _port, key, options) => streamNode('127.0.0.1', port, key, options),
+      });
+      id = (await call('POST', '', admin, B)).body.data.id;
+    });
+    afterEach(() => {
+      worker.closeAllConnections();
+      worker.close();
+    });
+
+    it('passes on the list, an app, its logs, its build log and its deploys', async () => {
+      const app = { name: 'shop', type: 'nodejs', status: 'running' };
+      reply = json(200, [app]);
+      expect((await call('GET', '/apps', admin)).body.data.apps).toMatchObject([{ ...app, node: { id, name: 'n2' } }]);
+      expect((await call('GET', `/${id}/deploys?app=shop`, admin)).body.data).toEqual([app]);
+      reply = json(200, app);
+      expect((await call('GET', `/${id}/apps/shop`, admin)).body.data).toMatchObject(app);
+      reply = json(200, { logs: ['[out] hi', 7] });
+      expect((await call('GET', `/${id}/logs/shop?lines=50`, admin)).body.data.logs).toEqual(['[out] hi']);
+      reply = json(200, { log: 'built' });
+      expect((await call('GET', `/${id}/logs/shop/build`, admin)).body.data).toEqual({ name: 'shop', log: 'built' });
+      expect(asked).toEqual([
+        '/api/v1/apps',
+        '/api/v1/deploys?app=shop&limit=200',
+        '/api/v1/apps/shop',
+        '/api/v1/logs/shop?lines=50',
+        '/api/v1/logs/shop/build',
+      ]);
+    });
+
+    it('asks the worker nothing for a name that is not an app name', async () => {
+      for (const url of ['/apps/a%2Fb', '/logs/..%2Fadmin', '/logs/a%3Fx/stream', '/deploys?app=a%26b', '/deploys']) {
+        expect((await call('GET', `/${id}${url}`, admin)).status).toBe(400);
+      }
+      expect(asked).toEqual([]);
+    });
+
+    it('answers what the worker refuses without ever signing its own user out', async () => {
+      for (const [status, expected] of [[404, 404], [401, 503], [403, 503], [429, 503], [500, 503], [302, 503]]) {
+        reply = json(status, null);
+        expect((await call('GET', `/${id}/apps/shop`, admin)).status).toBe(expected);
+      }
+      expect((await call('GET', '/nope/apps/shop', admin)).status).toBe(404);
+    });
+
+    it('is for admins only', async () => {
+      reply = json(200, []);
+      for (const url of ['/apps', `/${id}/apps/shop`, `/${id}/logs/shop`, `/${id}/logs/shop/stream`, `/${id}/deploys?app=shop`]) {
+        expect((await call('GET', url, user)).status).toBe(403);
+        expect((await call('GET', url, null)).status).toBe(401);
+      }
+      expect(asked).toEqual([]);
+    });
+
+    it('tails the log as an event stream of its own, and hangs up on the worker when the reader leaves', async () => {
+      let closed!: () => void;
+      const workerSawClose = new Promise<void>(r => (closed = r));
+      reply = (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/html' });
+        res.write('data: {"line":"one"}\n\n');
+        res.on('close', closed);
+      };
+      const reader = new AbortController();
+      const res = await t.hono.request(`/api/v1/admin/nodes/${id}/logs/shop/stream`, {
+        headers: { Authorization: `Bearer ${admin}` },
+        signal: reader.signal,
+      });
+      expect(res.headers.get('content-type')).toBe('text/event-stream');
+      const body = res.body!.getReader();
+      expect(Buffer.from((await body.read()).value!).toString()).toContain('one');
+
+      reader.abort();
+      await workerSawClose;
+      await expect(body.read()).rejects.toThrow();
+    });
   });
 });

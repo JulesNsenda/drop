@@ -62,7 +62,7 @@ describe('askNode', () => {
       const t = setInterval(() => res.write(' '), 10);
       res.on('close', () => clearInterval(t));
     };
-    expect(await askNode('127.0.0.1', port(), 'k', 150)).toEqual({ kind: 'failed', reason: 'no answer within 0.15 seconds' });
+    expect(await askNode('127.0.0.1', port(), 'k', { timeoutMs: 150 })).toEqual({ kind: 'failed', reason: 'no answer within 0.15 seconds' });
   });
 
   it('fails on an answer that is too large, cut short, or not there', async () => {

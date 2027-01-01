@@ -32,11 +32,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A DROP server can run as a worker** (#448). `DROP_ROLE=worker` keeps the whole API on
   `127.0.0.1` and opens a second, private listener on the WireGuard address listed in
   `DROP_API_HOST` (interface `wg0`, or `DROP_NODE_INTERFACE`). That listener answers only
-  `GET` and `HEAD` on `/api/v1/health` and `/api/v1/admin/node`, and only to the tunnel's
-  subnet. It opens while every worker check passes: docker isolation, authentication on,
+  `GET` and `HEAD` on `/api/v1/health`, `/api/v1/admin/node` and the app reads below, and
+  only to the tunnel's subnet. It opens while every worker check passes: docker isolation, authentication on,
   signup off, a tunnel address with its mesh prefix, and no app using a feature a worker
   does not support. A failed check never stops DROP or an app: the listener stays closed,
   the log says why, and DROP keeps trying. Unset, nothing changes.
+- **One dashboard shows the apps of every server** (#450). For an admin, **Applications**
+  lists the apps of each registered worker beside this server's own, with the server's name
+  on each and a filter per server. A worker's app opens with its logs, metrics and deploys,
+  read-only. A worker that cannot be read is shown as **node unreachable** and takes only
+  its own apps off the list. The API is `GET /api/v1/admin/nodes/apps`, and
+  `/api/v1/admin/nodes/<id>` followed by `/apps/<app>`, `/logs/<app>`, `/logs/<app>/stream`,
+  `/logs/<app>/build` or `/deploys?app=<app>`. A worker answers these reads on its private
+  address too (surface version 2), still by `GET` and `HEAD` only and with a credential.
 - **Worker servers can be registered and watched from the dashboard** (#449). The new
   admin page **Nodes** (`/api/v1/admin/nodes`) lists each worker with its health, DROP
   version and app domain, and says what to fix when one cannot be used. The worker's admin
@@ -45,7 +53,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A node is tied to the installation that first answered, so another server at its address
   is reported as the wrong one. Adding, changing and removing a node needs a signed-in
   admin, not an API key. The keys are not part of a backup: enter them again after a
-  restore. Apps on a worker are not listed or managed from here yet.
+  restore.
 - On a node started with `DROP_ROLE=worker`, setting or widening an access rule,
   sharing an app, inviting a guest and granting API scopes are refused with 409
   `NOT_SUPPORTED_ON_WORKER`, and a deploy whose `drop.yaml` asks for
@@ -79,7 +87,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   check acted on, and which addresses could not be bound. On a standalone node its
   state is `n/a`. `refused` holds how many requests and connections each
   restricted listener turned away (`private`, `loopback`). The body holds no
-  secret. An admin API key can read it, and it is one of the two routes a
+  secret. An admin API key can read it, and it is one of the few routes a
   worker answers on its private address.
 
   The `instanceId` is a UUID minted at the first start and kept in
