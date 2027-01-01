@@ -51,11 +51,16 @@ function secretNames(): string[] | null {
   }
 }
 
+/** How many directories are looked through under one name. */
+const MAX_DIRECTORIES = 10_000;
+
 /**
  * Whether there is anything but directories at any depth: every started app has
  * empty ones. Links are not followed. Throws when a directory cannot be listed.
+ * With more directories than are looked through, the answer is yes.
  */
-async function holdsFiles(dir: string): Promise<boolean> {
+async function holdsFiles(dir: string, walk = { left: MAX_DIRECTORIES }): Promise<boolean> {
+  if (walk.left-- <= 0) return true;
   let entries;
   try {
     entries = await fs.readdir(dir, { withFileTypes: true });
@@ -65,7 +70,7 @@ async function holdsFiles(dir: string): Promise<boolean> {
   }
   if (entries.some((entry) => !entry.isDirectory())) return true;
   for (const entry of entries) {
-    if (await holdsFiles(path.join(dir, entry.name))) return true;
+    if (await holdsFiles(path.join(dir, entry.name), walk)) return true;
   }
   return false;
 }
@@ -80,13 +85,14 @@ async function appDataOf(dataDir: string, name: string): Promise<string[] | null
 }
 
 /** Every app name with appdata. A directory that cannot be listed counts as holding something. */
-async function appDataNames(dataDir: string): Promise<string[] | null> {
+async function appDataNames(dataDir: string, skip?: (name: string) => boolean): Promise<string[] | null> {
   const root = path.join(dataDir, 'appdata');
   try {
     const names: string[] = [];
     for (const entry of await fs.readdir(root, { withFileTypes: true })) {
       // An app's own directory may be a link, as `appDataOf` also accepts.
       if (!(entry.isDirectory() || entry.isSymbolicLink()) || !isValidAppName(entry.name)) continue;
+      if (skip?.(entry.name)) continue;
       if (await holdsFiles(path.join(root, entry.name)).catch(() => true)) names.push(entry.name);
     }
     return names;
@@ -124,11 +130,12 @@ export async function keptUnder(
   return { kept, unreadable: unreadableOf(all) };
 }
 
-/** Every name that has something kept under it. */
+/** Every name that has something kept under it. The appdata of a name `skip` accepts is not read. */
 export async function namesWithKeptData(
-  dataDir: string
+  dataDir: string,
+  skip?: (name: string) => boolean
 ): Promise<{ names: string[]; unreadable: KeptSource[] }> {
-  const all = await holders(dataDir, appDataNames(dataDir));
+  const all = await holders(dataDir, appDataNames(dataDir, skip));
   const names = sourcesOf(all).flatMap(([, held]) => held ?? []);
   return { names: [...new Set(names)], unreadable: unreadableOf(all) };
 }

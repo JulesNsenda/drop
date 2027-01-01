@@ -13,6 +13,7 @@ import { AppConfigService } from '../managers/app/app-config';
 import { getReservedNameStore, resetReservedNameStore } from '../managers/app/reserved-names';
 import * as auth from '../api/middleware/auth';
 import * as databaseModule from '../managers/database';
+import * as keptDataModule from '../managers/app/kept-data';
 import { getSecretManager, resetSecretManager } from '../managers/secret';
 import { loadEmptySuspensionStore } from './__testutils__/suspension';
 
@@ -245,6 +246,17 @@ describe('platform: reserved app names', () => {
       expect(log).toContain("the name 'mono-web' is reserved");
     });
 
+    it.each<[string, Record<string, boolean>, boolean]>([
+      ['a human wrote last, although an agent created it', { agentCreated: true, sourceByAgent: false }, true],
+      ['an agent wrote last, although a human created it', { sourceByAgent: true }, false],
+    ])("takes its account's reserved name only when %s", async (_case, marks, created) => {
+      await acs.upsertSystemConfig('mono', { ...marks, path: path.join(appsDir, 'mono') });
+
+      await expandContainer('alice');
+
+      expect(await exists(childFolder())).toBe(created);
+    });
+
     const warned = async (run: () => Promise<unknown>): Promise<string> => {
       priv().logger.warn = jest.fn();
       await run().catch(() => undefined);
@@ -414,6 +426,27 @@ describe('platform: reserved app names', () => {
 
       expect(held()).toEqual([{ name: 'has-record', ownerUserId: 'alice' }]);
       expect(getReservedNameStore().get('has-record')).toBe(record);
+    });
+
+    it('does not read the appdata of a name already held', async () => {
+      await stateManager.registerApp('has-app', path.join(appsDir, 'has-app'), 'static');
+      const walk = jest.spyOn(keptDataModule, 'namesWithKeptData');
+
+      await priv().reserveNamesWithKeptData();
+
+      const skip = walk.mock.calls[0]![1]!;
+      expect([skip('HAS-APP'), skip('left-files')]).toEqual([true, false]);
+    });
+
+    it('keeps an owner recorded while the names were being read', async () => {
+      jest.spyOn(keptDataModule, 'namesWithKeptData').mockImplementation(async () => {
+        await getReservedNameStore().reserve('late', 'alice');
+        return { names: ['late'], unreadable: [] };
+      });
+
+      await priv().reserveNamesWithKeptData();
+
+      expect(held()).toEqual([{ name: 'late', ownerUserId: 'alice' }]);
     });
 
     it('still reserves the database names when the Redis file is unreadable', async () => {

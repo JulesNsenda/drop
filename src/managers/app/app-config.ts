@@ -304,6 +304,8 @@ export interface AppConfig {
    * included.
    */
   agentCreated?: boolean;
+  /** Whether an agent wrote the app's source last (upload or git deploy); absent, `agentCreated` says. */
+  sourceByAgent?: boolean;
   /**
    * A throwaway app with a lifetime (Step 10). `expiresAt` is ISO-8601; the
    * reap sweep tears the app down once it passes. Absent on ordinary apps, and
@@ -562,6 +564,7 @@ export const SYSTEM_CONFIG_FIELDS = [
   'services',
   'grantedApiScopes',
   'agentCreated',
+  'sourceByAgent',
   'ephemeral',
   'ephemeralPrincipalId',
   'expiresAt',

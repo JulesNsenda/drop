@@ -869,8 +869,9 @@ apps.delete('/:name', async c => {
     // confirmation as a single app; `keepData` keeps them, as it does there.
     const keepGroupData = c.req.query('keepData') === 'true';
     if (!keepGroupData) {
-      for (const child of groupChildren) {
-        const risk = await ops.objectStorageDeleteRisk(child.name);
+      const containers = await ops.groupContainersToRemove(groupName, app?.name);
+      for (const target of [...groupChildren.map(child => child.name), ...containers]) {
+        const risk = await ops.objectStorageDeleteRisk(target);
         if (risk === 'unknown') return objectStorageUnreadable(c);
         if (risk === 'bucket') {
           const refusal = bucketDestructionRefusal(c, auth, name, `Deleting group '${groupName}'`);
@@ -880,10 +881,11 @@ apps.delete('/:name', async c => {
       }
     }
 
+    const groupOpts = { ...(keepGroupData && { keepData: true }), ...(app && { named: app.name }) };
     let removed: string[];
     try {
-      ({ removed } = keepGroupData
-        ? await ops.removeGroup(groupName, { keepData: true })
+      ({ removed } = Object.keys(groupOpts).length > 0
+        ? await ops.removeGroup(groupName, groupOpts)
         : await ops.removeGroup(groupName));
     } catch (err) {
       // An app of the group was claimed since the check above; nothing was removed.
@@ -958,6 +960,20 @@ apps.delete('/:name', async c => {
         error(ErrorCodes.CONFLICT, `Application '${busyContainer}' is building or deploying — retry once it settles`),
         409
       );
+    }
+
+    // A container this delete also removes needs the same confirmation for its bucket.
+    if (!keepData) {
+      for (const container of containerHolds.keys()) {
+        if (!(await deleteOps?.isOnlyContainer(container))) continue;
+        const risk = await deleteOps?.objectStorageDeleteRisk(container);
+        if (risk === 'unknown') return objectStorageUnreadable(c);
+        if (risk === 'bucket') {
+          const refusal = bucketDestructionRefusal(c, auth, name, `Deleting '${name}'`);
+          if (refusal) return refusal;
+          break;
+        }
+      }
     }
 
     // The name is reserved before anything is removed, and released at the end
@@ -1148,11 +1164,25 @@ apps.delete('/:name', async c => {
 
     // The group's last service is gone: its containers and folder go too, or the
     // watcher's next scan would make the service again.
+    // The containers left in place that the requester may see.
+    let left: string[] = [];
     if (isLastService()) {
       // Not held above when the other services were being deleted at the same time.
+      const asked = new Set(containerHolds.keys());
       holdContainers();
       try {
-        await deleteOps?.removeEmptiedGroup(app.group!, [...containerHolds.keys()], { keepData });
+        // One first held here was not asked about its bucket: with one, it is left.
+        const removable: string[] = [];
+        for (const container of containerHolds.keys()) {
+          if (keepData || asked.has(container) || (await deleteOps?.objectStorageDeleteRisk(container)) === 'none') {
+            removable.push(container);
+          }
+        }
+        const kept = (await deleteOps?.removeEmptiedGroup(app.group!, removable, { keepData })) ?? [];
+        left = kept.filter(container => {
+          const entry = stateManager.getApp(container);
+          return !!entry && canAccess(auth, entry);
+        });
       } catch (err) {
         console.warn(`[apps.delete] removal of the emptied group '${app.group}' failed:`, err);
       }
@@ -1162,7 +1192,16 @@ apps.delete('/:name', async c => {
       action: 'delete',
       appName: name,
     });
-    return c.json(success({ message: `Application '${name}' removed`, database: dbStatus }));
+    const leftNote = left.length
+      ? `. Left in place: ${left.map(container => `'${container}'`).join(', ')}; each can be deleted by name`
+      : '';
+    return c.json(
+      success({
+        message: `Application '${name}' removed${leftNote}`,
+        database: dbStatus,
+        ...(left.length > 0 && { left }),
+      })
+    );
   } finally {
     containerHolds.forEach(release => release());
     releaseApp?.();

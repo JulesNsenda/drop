@@ -503,7 +503,7 @@ describe('DELETE /api/v1/apps/:name — group-aware (M4)', () => {
       });
 
       expect(res.status).toBe(200);
-      expect(removeGroup).toHaveBeenCalledWith('grp');
+      expect(removeGroup).toHaveBeenCalledWith('grp', { named: 'grp-repo' });
       const body = (await res.json()) as { data: { message: string } };
       expect(body.data.message).toContain("Group 'grp' removed");
     });
@@ -597,7 +597,10 @@ describe('DELETE /api/v1/apps/:name — group-aware (M4)', () => {
           removeGroup,
           tryReserveApp,
           retireObjectStorage: jest.fn(async () => void events.push('removing')),
-          removeEmptiedGroup: jest.fn(async () => void events.push('emptied')),
+          removeEmptiedGroup: jest.fn(async () => {
+            events.push('emptied');
+            return [];
+          }),
         })
       );
       await getStateManager().removeApp('grp-backend');
@@ -627,6 +630,101 @@ describe('DELETE /api/v1/apps/:name — group-aware (M4)', () => {
       expect((await del('grp-frontend')).status).toBe(200);
 
       expect(removeEmptiedGroup.mock.calls).toEqual([['grp', ['grp-repo'], { keepData: false }]]);
+    });
+
+    const bucketOn = (name: string, risk: 'bucket' | 'unknown' = 'bucket') =>
+      jest.fn(async (target: string) => (target === name ? risk : ('none' as const)));
+
+    it.each([
+      ['bucket', 400],
+      ['unknown', 503],
+    ] as const)('asks about the storage of a container a group delete would remove (%s)', async (risk, status) => {
+      const groupContainersToRemove = jest.fn().mockResolvedValue(['grp-repo']);
+      setPlatformOps(
+        makeOps({ removeGroup, groupContainersToRemove, objectStorageDeleteRisk: bucketOn('grp-repo', risk) })
+      );
+
+      expect((await del('grp')).status).toBe(status);
+      expect((await del('grp-repo')).status).toBe(status);
+
+      expect(groupContainersToRemove.mock.calls).toEqual([
+        ['grp', undefined],
+        ['grp', 'grp-repo'],
+      ]);
+      expect(removeGroup).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['bucket', 400],
+      ['unknown', 503],
+    ] as const)(
+      "asks about the storage of a container the last service's delete would remove (%s)",
+      async (risk, status) => {
+        const removeEmptiedGroup = jest.fn().mockResolvedValue([]);
+        setPlatformOps(makeOps({ removeEmptiedGroup, objectStorageDeleteRisk: bucketOn('grp-repo', risk) }));
+        await getStateManager().removeApp('grp-backend');
+
+        expect((await del('grp-frontend')).status).toBe(status);
+
+        expect(getStateManager().hasApp('grp-frontend')).toBe(true);
+        expect(removeEmptiedGroup).not.toHaveBeenCalled();
+      }
+    );
+
+    it.each([
+      ['the container stays', '', false],
+      ['the bucket is kept', '?keepData=true', true],
+    ])("deletes the last service when %s", async (_case, query, onlyContainer) => {
+      setPlatformOps(
+        makeOps({
+          isOnlyContainer: jest.fn().mockResolvedValue(onlyContainer),
+          objectStorageDeleteRisk: bucketOn('grp-repo'),
+        })
+      );
+      await getStateManager().removeApp('grp-backend');
+
+      expect((await del(`grp-frontend${query}`)).status).toBe(200);
+    });
+
+    it('leaves a container held only after the checks when it has storage', async () => {
+      const removeEmptiedGroup = jest.fn().mockResolvedValue(['grp-repo']);
+      setPlatformOps(
+        makeOps({
+          removeEmptiedGroup,
+          objectStorageDeleteRisk: bucketOn('grp-repo'),
+          retireObjectStorage: jest.fn(async () => void (await getStateManager().removeApp('grp-backend'))),
+        })
+      );
+
+      expect((await del('grp-frontend')).status).toBe(200);
+
+      expect(removeEmptiedGroup.mock.calls).toEqual([['grp', [], { keepData: false }]]);
+    });
+
+    it("names the containers it left, and only the requester's own", async () => {
+      const other = await createUser({ username: 'other-owner', role: 'user', credential: { password: 'password123' } });
+      const sm = getStateManager();
+      await sm.registerApp('grp-foreign', path.join(tempDir, 'webapps', 'grp-foreign'));
+      await sm.updateApp('grp-foreign', { userId: other.id, group: 'grp', isGroupContainer: true });
+      setPlatformOps(makeOps({ removeEmptiedGroup: jest.fn().mockResolvedValue(['grp-repo', 'grp-foreign']) }));
+      await sm.removeApp('grp-backend');
+
+      const res = await del('grp-frontend');
+
+      const body = (await res.json()) as { data: { message: string; left?: string[] } };
+      expect(body.data.left).toEqual(['grp-repo']);
+      expect(body.data.message).toContain("Left in place: 'grp-repo'; each can be deleted by name");
+      expect(body.data.message).not.toContain('grp-foreign');
+    });
+
+    it('says nothing of containers when none was left', async () => {
+      setPlatformOps(makeOps());
+      await getStateManager().removeApp('grp-backend');
+
+      const body = (await (await del('grp-frontend')).json()) as { data: { message: string; left?: string[] } };
+
+      expect(body.data.message).toBe("Application 'grp-frontend' removed");
+      expect(body.data.left).toBeUndefined();
     });
 
     // IDOR guards: group tags are tenant-influenced (drop.yaml group:/name:),

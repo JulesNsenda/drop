@@ -2356,5 +2356,45 @@ describe('GitDeployService', () => {
       expect(config?.ephemeralPrincipalId).toBe('oauth:sub-1::sid-1');
       expect(new Date(config?.expiresAt ?? '').getTime()).toBeGreaterThan(Date.now());
     });
+
+    const clone = (name: string, extra: Record<string, unknown>) =>
+      service.deploy({ repoUrl: `https://github.com/user/${name}`, userId: 'user-1', ...extra });
+
+    it('records an agent as who wrote the source, before the watcher is let at it', async () => {
+      let atRelease: boolean | undefined;
+      const endClone = (service as any).endClone.bind(service);
+      jest.spyOn(service as any, 'endClone').mockImplementation((...args: unknown[]) => {
+        atRelease = getAppConfigService().getConfig('agent-clone')?.sourceByAgent;
+        endClone(...args);
+      });
+
+      await clone('agent-clone', { agentCaller: true });
+
+      expect(atRelease).toBe(true);
+    });
+
+    it("records a human's short-lived app as written by a human", async () => {
+      await clone('human-clone', { ephemeral: true, ttlMinutes: 5 });
+
+      expect(getAppConfigService().getConfig('human-clone')).toMatchObject({ agentCreated: true, sourceByAgent: false });
+    });
+
+    it.each([
+      ['the first', 1],
+      ['the second', 2],
+    ])('undoes the registration when %s write of its flags fails', async (_case, failing) => {
+      const configs = getAppConfigService();
+      const write = configs.upsertSystemConfig.bind(configs);
+      let calls = 0;
+      jest.spyOn(configs, 'upsertSystemConfig').mockImplementation(async (name, updates) => {
+        if (++calls === failing) throw new Error('disk full');
+        return write(name, updates);
+      });
+
+      await expect(clone('half', { agentCaller: true, ephemeral: true })).rejects.toThrow('disk full');
+
+      expect(getStateManager().hasApp('half')).toBe(false);
+      expect(configs.hasConfig('half')).toBe(false);
+    });
   });
 });

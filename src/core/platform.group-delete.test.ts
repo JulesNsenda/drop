@@ -94,6 +94,76 @@ describe('group delete and keepData', () => {
     await getPlatformOps()!.removeGroup('grp', { keepData: true });
 
     expect(removeGroup).toHaveBeenCalledWith('grp', { keepData: true });
+    // ...and which containers a delete removes, which the route asks first.
+    await expect(getPlatformOps()!.groupContainersToRemove('grp')).resolves.toEqual(['grp-repo']);
+    await expect(getPlatformOps()!.isOnlyContainer('grp-repo')).resolves.toBe(false);
+  });
+
+  describe('a tagged app of the group', () => {
+    const appsDir = () => path.join(tempDir, 'apps');
+    const container = () => path.join(appsDir(), 'grp-repo');
+    const groupFolder = () => path.join(appsDir(), 'grp');
+    const yaml = async (text: string) => {
+      await fs.mkdir(container(), { recursive: true });
+      await fs.writeFile(path.join(container(), 'drop.yaml'), text);
+    };
+
+    beforeEach(async () => {
+      await fs.mkdir(groupFolder(), { recursive: true });
+    });
+
+    it('is left, with its data and both folders, once it is an app of its own again', async () => {
+      await yaml('type: static\n');
+
+      const { removed } = await platform.removeGroup('grp');
+
+      expect(removed.sort()).toEqual(['grp-api', 'grp-web']);
+      expect(stateManager.getApp('grp-repo')).toBeDefined();
+      expect(await exists(container())).toBe(true);
+      expect(await exists(dataDirOf('grp-repo'))).toBe(true);
+      expect(await exists(groupFolder())).toBe(true);
+      expect(dropDatabase).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+      ['the request named it', 'type: static\n', 'grp-repo'],
+      ['its drop.yaml declares services', 'services:\n  web:\n    path: web\n', ''],
+      ['its drop.yaml cannot be read', 'services: [\n', ''],
+    ])('is removed with the group when %s', async (_case, text, named) => {
+      await yaml(text);
+
+      await platform.removeGroup('grp', named ? { named } : {});
+
+      expect(stateManager.getAllApps()).toEqual([]);
+      expect(await exists(container())).toBe(false);
+      expect(await exists(groupFolder())).toBe(false);
+    });
+
+    it("keeps the folder named after the group while it is another container's", async () => {
+      await priv().appConfigService.upsertSystemConfig('other-web', {
+        group: 'other',
+        groupContainer: 'grp',
+        path: path.join(appsDir(), 'other-web'),
+      });
+
+      await platform.removeGroup('grp');
+
+      expect(stateManager.getAllApps()).toEqual([]);
+      expect(await exists(groupFolder())).toBe(true);
+    });
+
+    it('is reaped when it is the expired app itself', async () => {
+      await yaml('type: static\n');
+      await priv().appConfigService.upsertSystemConfig('grp-repo', {
+        ephemeral: true,
+        expiresAt: new Date(Date.now() - 1000).toISOString(),
+        path: container(),
+      });
+
+      await priv().sweepExpiredEphemerals();
+
+      expect(stateManager.getApp('grp-repo')).toBeUndefined();
+    });
   });
 
   describe('the group emptied by its last service', () => {
@@ -149,7 +219,7 @@ describe('group delete and keepData', () => {
     ])('leaves a container that %s, its data and both folders', async (_case, change, held) => {
       await change();
 
-      await empty(held);
+      expect(await empty(held)).toEqual(['grp-repo']);
 
       expect(stateManager.getApp('grp-repo')).toBeDefined();
       expect(await exists(container())).toBe(true);

@@ -154,6 +154,27 @@ describe('what is kept under a name', () => {
     expect((await keptUnder('shop', dataDir)).unreadable).toEqual(['appdata']);
   });
 
+  it.each([
+    [9_999, []],
+    [10_000, ['appdata']],
+  ])('looks through a fixed number of directories (%i under one app)', async (count, kept) => {
+    const dir = (name: string) => ({ name, isDirectory: () => true, isSymbolicLink: () => false });
+    const many = Array.from({ length: count }, (_, i) => dir(`d${i}`));
+    readdirMock.mockImplementation(async (at: string) => (at.endsWith('shop') ? many : []));
+
+    expect((await keptUnder('shop', dataDir)).kept).toEqual(kept);
+  });
+
+  it('does not read the appdata of a name it is told to skip', async () => {
+    await appData('held', 'x');
+    await appData('files-app', 'x');
+
+    const { names } = await namesWithKeptData(dataDir, (name) => name === 'held');
+
+    expect(names).toEqual(['files-app']);
+    expect(readdirMock.mock.calls.some(([at]) => String(at).endsWith('held'))).toBe(false);
+  });
+
   it('ignores the secrets DROP keeps under names of its own', async () => {
     secrets.listApps.mockReturnValue(['__drop_git_tokens', 'secret-app']);
 

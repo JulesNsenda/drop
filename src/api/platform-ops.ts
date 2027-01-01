@@ -429,17 +429,24 @@ export interface PlatformOps {
    * children that were successfully removed. `keepData` keeps each app's
    * database, Redis, appdata and bucket, as on a single app's delete. Every app
    * of the group is held for the length of the teardown; rejects with
-   * AppInProgressError, before anything is removed, when one is busy.
+   * AppInProgressError, before anything is removed, when one is busy. `named` is
+   * an app of the group the request asked for by its own name.
    */
-  removeGroup(groupName: string, opts?: { keepData?: boolean }): Promise<{ removed: string[] }>;
+  removeGroup(groupName: string, opts?: { keepData?: boolean; named?: string }): Promise<{ removed: string[] }>;
 
   /**
    * After a group's last service was deleted: remove the group's containers that
    * the caller holds (`tryReserveApp`), then the folder named after the group.
    * A container not held, or one that is an app of its own again, stays, and so
-   * does the folder.
+   * does the folder. Resolves with the containers that were left.
    */
-  removeEmptiedGroup(groupName: string, heldContainers: string[], opts?: { keepData?: boolean }): Promise<void>;
+  removeEmptiedGroup(groupName: string, heldContainers: string[], opts?: { keepData?: boolean }): Promise<string[]>;
+
+  /** The containers `removeGroup` would remove, `named` as there. */
+  groupContainersToRemove(groupName: string, named?: string): Promise<string[]>;
+
+  /** Whether `removeEmptiedGroup` would remove this held container. */
+  isOnlyContainer(name: string): Promise<boolean>;
 
   /**
    * Remove the name-keyed artifacts a deleted app leaves outside its own

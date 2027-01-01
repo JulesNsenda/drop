@@ -655,6 +655,8 @@ export class GitDeployService {
     // detect a monorepo container and expand it, and a container expanded
     // without its owner would adopt unowned group children as unowned.
     let registered = false;
+    let configWritten = false;
+    let hadConfig = false;
     try {
       // The clone took time: the name may have been taken meanwhile (an app
       // registered, a group claimed). Re-decided now, and the clone is removed
@@ -662,12 +664,44 @@ export class GitDeployService {
       if (stateManager.hasApp(appName) || this.nameIsTakenForCaller(request, appName, stateManager)) {
         throw new Error(`Application '${appName}' already exists`);
       }
+      hadConfig = getAppConfigServiceOrNull()?.hasConfig(appName) ?? false;
       await stateManager.registerApp(appName, destPath);
       registered = true;
       await stateManager.updateApp(appName, {
         gitSource,
         ...(request.userId ? { userId: request.userId } : {}),
       } as Record<string, unknown>);
+      // ONLY on first creation (SEC-11) — deploy() rejects an existing app name
+      // above, so reaching here always means new. A redeploy goes through
+      // redeploy(), which never touches these flags.
+      //
+      // upsertSystemConfig, NOT updateConfig — the config does not exist yet
+      // here (the app:detected handler creates it) and updateConfig
+      // no-ops when it is missing, silently dropping every flag. Same defect
+      // as upload-deploy.ts; see the longer note there. upsertSystemConfig
+      // (not upsertConfig) because these are SYSTEM_CONFIG_FIELDS.
+      if (request.agentCaller) {
+        configWritten = true;
+        await getAppConfigService().upsertSystemConfig(appName, {
+          agentCreated: true,
+          sourceByAgent: true,
+          path: destPath,
+        });
+      }
+      if (request.ephemeral) {
+        const ttl = resolveTtlMinutes(request.ttlMinutes);
+        configWritten = true;
+        await getAppConfigService().upsertSystemConfig(appName, {
+          ephemeral: true,
+          expiresAt: new Date(Date.now() + ttl * 60_000).toISOString(),
+          ephemeralPrincipalId: request.principalId,
+          path: destPath,
+          agentCreated: true,
+        });
+      }
+      if (!request.agentCaller) {
+        await getAppConfigServiceOrNull()?.updateSystemConfig(appName, { sourceByAgent: false });
+      }
     } catch (err) {
       // Same cleanup as a failed clone: an app that never got its owner must
       // not be left registered, nor its tree left for the watcher to detect.
@@ -676,6 +710,9 @@ export class GitDeployService {
       // folder-exists refusal means nothing was there before).
       if (registered) {
         await stateManager.removeApp(appName).catch(() => undefined);
+        if (configWritten && !hadConfig) {
+          await getAppConfigService().deleteConfig(appName).catch(() => undefined);
+        }
       }
       if (landState.created) {
         await fs.rm(destPath, { recursive: true, force: true }).catch(() => undefined);
@@ -693,32 +730,6 @@ export class GitDeployService {
     // app:detected dropped mid-clone (isCloning guard) and never re-emitted -
     // the app would sit registered but never built until a lucky file change.
     // Same shape as the watcher's own publish; the detector resolves the type.
-    // ONLY on first creation (SEC-11) — deploy() rejects an existing app name
-    // above, so reaching here always means new. A redeploy goes through
-    // redeploy(), which never touches this flag.
-    //
-    // upsertSystemConfig, NOT updateConfig — the config does not exist yet
-    // here (the app:detected handler below creates it) and updateConfig
-    // no-ops when it is missing, silently dropping every flag. Same defect
-    // as upload-deploy.ts; see the longer note there. upsertSystemConfig
-    // (not upsertConfig) because these are SYSTEM_CONFIG_FIELDS.
-    if (request.agentCaller) {
-      await getAppConfigService().upsertSystemConfig(appName, {
-        agentCreated: true,
-        path: destPath,
-      });
-    }
-    if (request.ephemeral) {
-      const ttl = resolveTtlMinutes(request.ttlMinutes);
-      await getAppConfigService().upsertSystemConfig(appName, {
-        ephemeral: true,
-        expiresAt: new Date(Date.now() + ttl * 60_000).toISOString(),
-        ephemeralPrincipalId: request.principalId,
-        path: destPath,
-        agentCreated: true,
-      });
-    }
-
     eventBus.publish('app:detected', {
       name: appName,
       path: destPath,

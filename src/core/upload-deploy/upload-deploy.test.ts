@@ -1173,6 +1173,61 @@ describe('UploadDeployService', () => {
       expect(expiresAt).toBeLessThan(Date.now() + 6 * 60_000);
     });
 
+    describe('who wrote the source last', () => {
+      const send = async (appName: string, extra: Record<string, unknown> = {}) =>
+        service.deploy({ appName, archivePath: await buildArchive(appName, { 'index.js': 'x' }), userId: 'user-1', ...extra });
+      const writer = async (appName: string) => (await reloadConfig(appName))?.sourceByAgent;
+
+      it('is an agent after its upload, and no longer after a human one', async () => {
+        await send('app');
+        await getAppConfigService().upsertConfig('app', { type: 'static', path: path.join(appsDir, 'app') });
+
+        await send('app', { agentCaller: true });
+        expect(await writer('app')).toBe(true);
+
+        await send('app');
+        expect(await writer('app')).toBe(false);
+        // A redeploy still never flags the app for the reaper.
+        expect((await reloadConfig('app'))?.agentCreated).toBeUndefined();
+      });
+
+      it('is recorded on disk before the files of an agent land', async () => {
+        let atLanding: boolean | undefined;
+        jest.spyOn(service as never, 'landFiles' as never).mockImplementationOnce((async () => {
+          // A fresh read drops the config of an app with no folder.
+          await fs.mkdir(path.join(appsDir, 'app'), { recursive: true });
+          atLanding = await writer('app');
+        }) as never);
+
+        await send('app', { agentCaller: true });
+
+        expect(atLanding).toBe(true);
+      });
+
+      it('stays an agent when a human upload fails to land', async () => {
+        await send('app', { agentCaller: true });
+        jest.spyOn(service as never, 'landFiles' as never).mockRejectedValueOnce(new Error('land failed') as never);
+
+        await expect(send('app')).rejects.toThrow('land failed');
+
+        expect(await writer('app')).toBe(true);
+      });
+
+      it('is a human for their short-lived app', async () => {
+        await send('app', { ephemeral: true, ttlMinutes: 5 });
+
+        expect((await reloadConfig('app'))?.agentCreated).toBe(true);
+        expect(await writer('app')).toBe(false);
+      });
+
+      it('does not fail a human upload when it cannot be recorded', async () => {
+        await send('app', { agentCaller: true });
+        jest.spyOn(getAppConfigService(), 'updateSystemConfig').mockRejectedValueOnce(new Error('disk full'));
+
+        await expect(send('app')).resolves.toMatchObject({ isNew: false });
+      });
+    });
+
     it('leaves an ordinary human deploy unflagged', async () => {
       // The other direction of SEC-11: nothing here may expose a human-owned
       // app to automatic deletion. A plain deploy writes no config at all —

@@ -336,9 +336,21 @@ export class UploadDeployService {
         }
       }
 
-      // And again right before the write (the snapshot above is an await).
+      // An agent's write is recorded before the files land, where the watcher may read them.
+      if (agentCaller) {
+        await getAppConfigService().upsertSystemConfig(appName, { sourceByAgent: true, path: destPath });
+      }
+
+      // And again right before the write (the snapshot and the mark above are awaits).
       this.assertNotSuspended(appName);
       await this.landFiles(stagingDir, destPath, refuseExisting, landing);
+
+      // A human's only once the files are in: after a failed write the older mark stands.
+      if (!agentCaller) {
+        await getAppConfigServiceOrNull()
+          ?.updateSystemConfig(appName, { sourceByAgent: false })
+          .catch((err) => logger.warn(`Could not record who wrote ${appName}: ${err}`, 'UPLOAD-DEPLOY'));
+      }
 
       // The write is done: give the claim back before publishing, or the
       // platform's own busy check would drop this method's event.
