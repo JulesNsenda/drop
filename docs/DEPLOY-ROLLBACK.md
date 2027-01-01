@@ -26,6 +26,11 @@ it can put the previous release back on its own when that gate fails.
 - re-applies provisioning, warns on provisioning drift;
 - probes `/api/v1/health/live` for 60s.
 
+With workers (multi-node), the same script then runs on each of them, one at a
+time, once the main server is healthy. A rollback on a worker leaves the main
+server on the new release, which is supported. See "Upgrading" in
+[MULTI-NODE.md](MULTI-NODE.md).
+
 ## Exit codes
 
 The job fails on anything but `0`, but the code says which failure it was:

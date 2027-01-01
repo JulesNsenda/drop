@@ -207,6 +207,10 @@ jobs:
       - name: Smoke-test the deploy script
         run: bash scripts/deploy/smoke-test.sh
 
+      # In a container: it puts stubs in /usr/sbin and writes to /etc.
+      - name: Smoke-test the worker setup of install.sh
+        run: docker run --rm -v "$PWD":/repo:ro ubuntu:24.04 bash /repo/scripts/deploy/worker-setup-test.sh
+
   # The suite split three ways by file (`jest --shard`), so the longest leg is
   # about a third of the old Test step.
   test:

@@ -378,6 +378,7 @@ describe('drop restore', () => {
 
     expect(process.exitCode).toBe(1);
     expect(consoleText()).toMatch(/not reachable/i);
+    expect(consoleText()).toContain(`"${path.join(dropRoot, 'data', 'db', 'pgdata')}" start`);
     expect(consoleText()).toMatch(/run these manually/i);
 
     // No -f (roles) or --create (pg_restore) call was made — only the probe ran.
@@ -407,6 +408,17 @@ describe('drop restore', () => {
 
     const restoredFiles = await readDirSafe(svcDirOf(dropRoot));
     expect(restoredFiles).toContain('.pg-superuser');
+  });
+
+  it("keeps this server's own superuser password: the backup's would lock DROP out of its database", async () => {
+    await seedCurrentSuperuser(dropRoot, 'CURRENT-PW');
+    await seedBackupFileStores(backupDir, { superuserPassword: 'BACKUP-PW' });
+
+    await runRestore(dropRoot, backupDir, ['--confirm']);
+
+    expect(await fs.readFile(path.join(svcDirOf(dropRoot), '.pg-superuser'), 'utf-8')).toBe('CURRENT-PW');
+    expect(await readDirSafe(svcDirOf(dropRoot))).toContain('apps.json');
+    expect(consoleText()).toMatch(/Kept as it is here: +\.pg-superuser/);
   });
 
   it('falls back to the backup copy of .pg-superuser with a warning when no current one exists', async () => {

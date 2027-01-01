@@ -159,6 +159,96 @@ jobs:
         if: always()
         run: rm -f /tmp/deploy_key
 
+  # The workers (multi-node M6), one after another, each with the same artifact
+  # and the same script as the main server. Only after the main server is
+  # healthy on it: a release that fails there never reaches a worker, and an
+  # older worker keeps working with a newer main server, which offers it only
+  # what it knows. So the two are never further apart than this one release.
+  #
+  # Off unless the REPOSITORY variable DROP_WORKERS is set, to a JSON list of
+  # tunnel addresses: ["10.99.0.2"]. (An environment variable is not visible to
+  # a job's `if`.) A worker needs no public SSH: the runner goes through the
+  # main server, which forwards the connection and never sees the key.
+  deploy-workers:
+    needs: [verify, deploy]
+    if: ${{ vars.DROP_WORKERS != '' }}
+    runs-on: ubuntu-latest
+    environment: hetzner
+    strategy:
+      max-parallel: 1
+      fail-fast: true
+      matrix:
+        worker: ${{ fromJSON(vars.DROP_WORKERS || '[]') }}
+    steps:
+      - name: Download artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: drop-dist
+
+      # As in the deploy job: see there for what this does and does not prove.
+      - name: Verify artifact digest
+        env:
+          EXPECTED_SHA256: ${{ needs.verify.outputs.tarball-sha256 }}
+        run: |
+          set -euo pipefail
+          [ -n "$EXPECTED_SHA256" ] || { echo "::error::verify job did not report a tarball digest"; exit 1; }
+          echo "$EXPECTED_SHA256  drop-dist.tar.gz" | sha256sum -c -
+          echo "SHIPPED_HASH=$(tar -xzOf drop-dist.tar.gz install.sh | sha256sum | cut -d' ' -f1)" >> "$GITHUB_ENV"
+
+      - name: Set up SSH through the main server
+        env:
+          WORKER: ${{ matrix.worker }}
+          MAIN_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_KEY_B64: ${{ secrets.DEPLOY_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$WORKER" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+            echo "::error::DROP_WORKERS must be a JSON list of tunnel addresses, such as [\"10.99.0.2\"]"
+            exit 1
+          fi
+          umask 077
+          echo "$DEPLOY_KEY_B64" | base64 -d > /tmp/deploy_key
+          {
+            echo "Host main"
+            echo "  HostName $MAIN_HOST"
+            echo "Host worker"
+            echo "  HostName $WORKER"
+            echo "  ProxyJump main"
+            echo "Host *"
+            echo "  User $DEPLOY_USER"
+            echo "  IdentityFile /tmp/deploy_key"
+            echo "  IdentitiesOnly yes"
+            echo "  StrictHostKeyChecking no"
+            echo "  UserKnownHostsFile /dev/null"
+            echo "  ConnectTimeout 30"
+            echo "  ServerAliveInterval 30"
+          } > /tmp/ssh_config
+
+      # A release unpacked over a git clone leaves a tree that neither way of
+      # upgrading can handle any more.
+      - name: Check that CI may deploy to this worker
+        run: |
+          ssh -F /tmp/ssh_config worker "test -w /opt/drop" \
+            || { echo "::error::${{ matrix.worker }} cannot be reached through the main server with the deploy key, or /opt/drop there is not writable. See Upgrading in docs/MULTI-NODE.md."; exit 1; }
+          ssh -F /tmp/ssh_config worker "test ! -e /opt/drop/.git" \
+            || { echo "::error::/opt/drop on ${{ matrix.worker }} is a git clone. See Upgrading in docs/MULTI-NODE.md."; exit 1; }
+
+      - name: Upload and unpack the deploy script
+        run: |
+          ssh -F /tmp/ssh_config worker "mkdir -p /opt/drop/staging && chmod 0700 /opt/drop/staging"
+          scp -F /tmp/ssh_config drop-dist.tar.gz worker:/opt/drop/staging/drop-dist.tar.gz
+          ssh -F /tmp/ssh_config worker "tar -xzf /opt/drop/staging/drop-dist.tar.gz -C /opt/drop/staging --strip-components=2 scripts/deploy/remote-deploy.sh scripts/deploy/rollback.sh"
+
+      - name: Deploy on the worker
+        run: |
+          ssh -F /tmp/ssh_config worker "bash /opt/drop/staging/remote-deploy.sh ${{ env.SHIPPED_HASH }} /opt/drop/staging/drop-dist.tar.gz" \
+            || { rc=$?; if [ "$rc" = "10" ]; then echo "::error::The worker failed its health gate and was ROLLED BACK. It serves its previous release; the main server has the new one."; else echo "::error::Deploying the worker failed and its state is UNKNOWN. See docs/DEPLOY-ROLLBACK.md."; fi; exit "$rc"; }
+
+      - name: Remove deploy key
+        if: always()
+        run: rm -f /tmp/deploy_key /tmp/ssh_config
+
   # One mechanism, not two: files or updates a single GitHub issue rather than
   # a webhook conditioned on a secret that may not exist.
   #
@@ -191,8 +281,8 @@ jobs:
   # trigger to filter out. Narrowing to main/develop would silently drop the
   # exact scenario this job exists for.
   notify:
-    needs: [verify, deploy]
-    if: ${{ always() && (needs.verify.result == 'failure' || needs.deploy.result == 'failure' || needs.deploy.result == 'cancelled') }}
+    needs: [verify, deploy, deploy-workers]
+    if: ${{ always() && (needs.verify.result == 'failure' || needs.deploy.result == 'failure' || needs.deploy.result == 'cancelled' || needs.deploy-workers.result == 'failure' || needs.deploy-workers.result == 'cancelled') }}
     runs-on: ubuntu-latest
     # Job-level `permissions:` REPLACES the workflow default rather than
     # extending it, so leaving `contents: read` out here (as a prior version
@@ -220,6 +310,7 @@ jobs:
           SHA: ${{ github.sha }}
           VERIFY_RESULT: ${{ needs.verify.result }}
           DEPLOY_RESULT: ${{ needs.deploy.result }}
+          WORKERS_RESULT: ${{ needs.deploy-workers.result }}
         run: |
           set -euo pipefail
 
@@ -231,7 +322,7 @@ jobs:
           Workflow: $WORKFLOW
           Branch: $BRANCH
           Commit: $SHA
-          Job: verify=$VERIFY_RESULT deploy=$DEPLOY_RESULT
+          Job: verify=$VERIFY_RESULT deploy=$DEPLOY_RESULT workers=$WORKERS_RESULT
           EOF
           )"
 
