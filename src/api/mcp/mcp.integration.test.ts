@@ -23,7 +23,8 @@ import { makePlatformOpsStub } from '../__testutils__/platform-ops';
 import { resetRateLimits } from '../middleware/rate-limit';
 import { resetUploadPreflightState } from '../upload-preflight';
 
-const PORT = 39471;
+// Below 32768: Linux hands out the ports above it at random to other tests.
+const PORT = 21471;
 const MCP_URL = `http://127.0.0.1:${PORT}/api/v1/mcp`;
 
 // Delegates to the shared stub rather than hand-rolling the object: this copy
