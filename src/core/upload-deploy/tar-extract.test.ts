@@ -327,6 +327,61 @@ describe('extractTarball', () => {
     expect(fssync.existsSync(destDir)).toBe(false);
   });
 
+  // The inner layer holds a VALID one-file tar, so this fails if the parser
+  // ever unpacks a second layer again. The bytes are a fixture because zlib
+  // has no zstd before Node 22.15.
+  it('rejects a zstd layer inside the gzip instead of unpacking it', async () => {
+    const zstdTar = Buffer.from(
+      'KLUv/WAAB00CAOQCaGVsbG8udHh0ADAwMDA2NDQwMDAwMDAyAAAwMDc2MDEAIDAAdXN0YXIAMGhpAAkA+oF/IEAB8YbUAJAciAAGDXCsXOYmgAQ=',
+      'base64'
+    );
+    const archivePath = await writeGzArchive(tempDir, 'nested.tgz', zstdTar);
+
+    await expectRejected(extractTarball(archivePath, destDir, DEFAULT_LIMITS), 'empty_archive');
+    expect(fssync.existsSync(destDir)).toBe(false);
+  });
+
+  it('rejects a gzip layer inside the gzip', async () => {
+    const inner = zlib.gzipSync(buildTar([buildEntry('hello.txt', 'hi')]));
+    const archivePath = await writeGzArchive(tempDir, 'double.tgz', inner);
+
+    await expectRejected(extractTarball(archivePath, destDir, DEFAULT_LIMITS), 'invalid_archive');
+    expect(fssync.existsSync(destDir)).toBe(false);
+  });
+
+  it('counts bytes after the end of the archive against the cap', async () => {
+    // No entry owns these bytes, so only the raw-stream count can see them.
+    const tarBuf = Buffer.concat([
+      buildTar([buildEntry('hello.txt', 'hi')]),
+      Buffer.alloc(8 * 1024 * 1024),
+    ]);
+    const archivePath = await writeGzArchive(tempDir, 'tail.tgz', tarBuf);
+    const limits = { ...DEFAULT_LIMITS, maxUncompressedBytes: 1024 * 1024, maxEntries: 10 };
+
+    await expectRejected(extractTarball(archivePath, destDir, limits), 'too_many_bytes');
+    expect(fssync.existsSync(destDir)).toBe(false);
+  });
+
+  it('does not feed the parser what follows the end of the archive', async () => {
+    const write = jest.spyOn(tar.Parser.prototype, 'write');
+    try {
+      const tarBuf = Buffer.concat([
+        buildTar([buildEntry('hello.txt', 'hi')]),
+        Buffer.alloc(8 * 1024 * 1024),
+      ]);
+      const archivePath = await writeGzArchive(tempDir, 'tail-ok.tgz', tarBuf);
+
+      const result = await extractTarball(archivePath, destDir, DEFAULT_LIMITS);
+
+      expect(result.fileCount).toBe(1);
+      const fed = write.mock.calls.reduce((n, [chunk]) => n + Buffer.byteLength(chunk), 0);
+      expect(fed).toBeGreaterThan(0);
+      expect(fed).toBeLessThan(1024 * 1024);
+    } finally {
+      write.mockRestore();
+    }
+  });
+
   it('rejects an empty archive (zero regular files)', async () => {
     const tarBuf = buildTar([]);
     const archivePath = await writeGzArchive(tempDir, 'empty.tgz', tarBuf);
