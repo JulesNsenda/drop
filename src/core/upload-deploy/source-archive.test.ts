@@ -47,11 +47,11 @@ describe('createSourceArchive', () => {
     await pipeline(await createSourceArchive('site', dir), createWriteStream(out));
     const entries = new Map<string, string>();
     const contents: string[] = [];
-    await tar.t({
+    await tar.list({
       file: out,
-      onReadEntry: (entry) => {
+      onEntry: async (entry) => {
         entries.set(entry.path, entry.type);
-        entry.on('data', (chunk: Buffer) => contents.push(chunk.toString()));
+        contents.push(await entry.text());
       },
     });
     return { entries, bytes: Buffer.from(contents.join('')) };
@@ -67,6 +67,19 @@ describe('createSourceArchive', () => {
     expect(names.some((n) => n.startsWith('.venv'))).toBe(false);
     // Root-level, the shape the upload path accepts: no leading ./ or app folder.
     expect(names.every((n) => !n.startsWith('./') && !n.startsWith('site/'))).toBe(true);
+  });
+
+  it('archives a name that starts with @ as itself, not as an archive to read', async () => {
+    await tar.create({ gzip: true, file: path.join(source, 'inner.tgz'), cwd: source }, ['index.js']);
+    await fs.writeFile(path.join(source, '@inner.tgz'), 'plain');
+    await fs.mkdir(path.join(source, '@types'));
+    await fs.writeFile(path.join(source, '@types', 'a.d.ts'), 'types');
+
+    const { entries } = await archiveOf(source);
+    const names = [...entries.keys()];
+
+    expect(names).toEqual(expect.arrayContaining(['@inner.tgz', '@types/a.d.ts', 'inner.tgz']));
+    expect(names.filter((n) => n === 'index.js')).toHaveLength(1);
   });
 
   it('stores a symlink as a link and never reads its target', async () => {

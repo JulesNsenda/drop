@@ -345,7 +345,7 @@ describe('extractTarball', () => {
     const inner = zlib.gzipSync(buildTar([buildEntry('hello.txt', 'hi')]));
     const archivePath = await writeGzArchive(tempDir, 'double.tgz', inner);
 
-    await expectRejected(extractTarball(archivePath, destDir, DEFAULT_LIMITS), 'invalid_archive');
+    await expectRejected(extractTarball(archivePath, destDir, DEFAULT_LIMITS), 'empty_archive');
     expect(fssync.existsSync(destDir)).toBe(false);
   });
 
@@ -363,7 +363,7 @@ describe('extractTarball', () => {
   });
 
   it('does not feed the parser what follows the end of the archive', async () => {
-    const write = jest.spyOn(tar.Parser.prototype, 'write');
+    const write = jest.spyOn(tar.Parser.prototype, 'push');
     try {
       const tarBuf = Buffer.concat([
         buildTar([buildEntry('hello.txt', 'hi')]),
@@ -374,7 +374,7 @@ describe('extractTarball', () => {
       const result = await extractTarball(archivePath, destDir, DEFAULT_LIMITS);
 
       expect(result.fileCount).toBe(1);
-      const fed = write.mock.calls.reduce((n, [chunk]) => n + Buffer.byteLength(chunk), 0);
+      const fed = write.mock.calls.reduce((n, [chunk]) => n + chunk.length, 0);
       expect(fed).toBeGreaterThan(0);
       expect(fed).toBeLessThan(1024 * 1024);
     } finally {
@@ -437,14 +437,23 @@ describe('extractTarball', () => {
   // rule above cannot reach it, and the truncated tail is ignored. In practice
   // a truncated UPLOAD is caught earlier, by the gzip layer; reaching this
   // needs an intact gzip wrapper around an already-truncated tar.
-  it('KNOWN GAP: silently ignores a truncated tar tail (node-tar reports nothing)', async () => {
-    const tarBuf = Buffer.concat([buildEntry('good.txt', 'ok'), Buffer.alloc(256, 0x41)]);
-    const archivePath = await writeGzArchive(tempDir, 'truncated-tail.tgz', tarBuf);
+  // node-tar reports none of these. Each would extract as a partial tree.
+  it.each([
+    ['cut off inside a header', (): Buffer => Buffer.concat([buildEntry('good.txt', 'ok'), Buffer.alloc(256, 0x41)])],
+    ['cut off between two entries', (): Buffer => buildEntry('good.txt', 'ok')],
+    [
+      'with a stray zero block before its last entry',
+      (): Buffer => buildTar([buildEntry('good.txt', 'ok'), Buffer.alloc(512), buildEntry('lost.txt', 'x')]),
+    ],
+    [
+      'joined to a second one',
+      (): Buffer => Buffer.concat([buildTar([buildEntry('good.txt', 'ok')]), buildTar([buildEntry('lost.txt', 'x')])]),
+    ],
+  ])('rejects an archive %s', async (_what, build) => {
+    const archivePath = await writeGzArchive(tempDir, 'partial.tgz', build());
 
-    const result = await extractTarball(archivePath, destDir, DEFAULT_LIMITS);
-
-    expect(result.fileCount).toBe(1);
-    expect(fssync.readFileSync(path.join(destDir, 'good.txt'), 'utf8')).toBe('ok');
+    await expectRejected(extractTarball(archivePath, destDir, DEFAULT_LIMITS), 'invalid_archive');
+    expect(fssync.existsSync(destDir)).toBe(false);
   });
 
   it('rejects an archive with one valid entry and one corrupt-checksum entry, without landing a partial tree', async () => {
@@ -462,6 +471,35 @@ describe('extractTarball', () => {
 
     await expectRejected(extractTarball(archivePath, destDir, DEFAULT_LIMITS), 'invalid_archive');
     expect(fssync.existsSync(destDir)).toBe(false);
+  });
+
+  it('rejects a PAX size that is not a number of bytes, instead of losing the files after it', async () => {
+    const record = '17 size=Infinity\n';
+    const pax = Buffer.concat([
+      buildHeader({ name: 'pax', size: record.length, typeflag: 'x' }),
+      Buffer.from(record.padEnd(512, '\0')),
+    ]);
+    const tarBuf = buildTar([buildEntry('first.txt', '1'), pax, buildEntry('a.txt', 'a'), buildEntry('lost.txt', 'b')]);
+    const archivePath = await writeGzArchive(tempDir, 'pax-size.tgz', tarBuf);
+
+    await expectRejected(extractTarball(archivePath, destDir, DEFAULT_LIMITS), 'invalid_archive');
+    expect(fssync.existsSync(destDir)).toBe(false);
+  });
+
+  it('rejects an archive cut off inside the content of a file', async () => {
+    const whole = buildTar([buildEntry('first.txt', '1'), buildEntry('big.txt', 'x'.repeat(4096))]);
+    const archivePath = await writeGzArchive(tempDir, 'cut.tgz', whole.subarray(0, 1024 + 512 + 1000));
+
+    await expectRejected(extractTarball(archivePath, destDir, DEFAULT_LIMITS), 'invalid_archive');
+    expect(fssync.existsSync(destDir)).toBe(false);
+  });
+
+  it('writes an empty file', async () => {
+    const tarBuf = buildTar([buildHeader({ name: 'empty.txt', size: 0, typeflag: '0' }), buildEntry('b.txt', 'b')]);
+    const archivePath = await writeGzArchive(tempDir, 'zero.tgz', tarBuf);
+
+    expect((await extractTarball(archivePath, destDir, DEFAULT_LIMITS)).fileCount).toBe(2);
+    expect(fssync.readFileSync(path.join(destDir, 'empty.txt'), 'utf8')).toBe('');
   });
 
   it('fires the wall-clock timeout on a slow extraction', async () => {

@@ -53,7 +53,7 @@ describe('GET /apps/:name/source (source download)', () => {
     const file = path.join(tempDir, `dl-${Date.now()}.tar.gz`);
     await fs.writeFile(file, Buffer.from(await res.arrayBuffer()));
     const names: string[] = [];
-    await tar.t({ file, onReadEntry: (e) => names.push(e.path) });
+    await tar.list({ file, onEntry: (e) => void names.push(e.path) });
     return names;
   }
 

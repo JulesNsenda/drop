@@ -40,31 +40,16 @@ function toBuffer(chunks: Uint8Array[]): Buffer {
 
 /** Runs a tar buffer through a real gzip round-trip (mirroring the actual
  * upload pipeline: browser `CompressionStream('gzip')` → POST → server
- * `zlib.createGunzip()`) and then through node-tar's own `Parser`, failing
+ * `zlib.createGunzip()`) and then through node-tar's own reader, failing
  * on any parser warning rather than silently ignoring a dropped entry —
- * exactly the trap `runExtraction`'s own `warn` listener guards against. */
-function parseThroughNodeTar(tarBuf: Buffer): Promise<ParsedEntry[]> {
+ * exactly the trap `runExtraction`'s own `onwarn` guards against. */
+async function parseThroughNodeTar(tarBuf: Buffer): Promise<ParsedEntry[]> {
   const roundTripped = zlib.gunzipSync(zlib.gzipSync(tarBuf));
-
-  return new Promise((resolve, reject) => {
-    const entries: ParsedEntry[] = [];
-    const parser = new tar.Parser();
-
-    parser.on('warn', (code: string, message: string) => {
-      reject(new Error(`node-tar warning (archive rejected by the real backend parser): ${code}: ${message}`));
-    });
-    parser.on('error', reject);
-    parser.on('entry', (entry) => {
-      const chunks: Buffer[] = [];
-      entry.on('data', (chunk: Buffer) => chunks.push(chunk));
-      entry.on('end', () => {
-        entries.push({ path: entry.path, type: entry.type, data: Buffer.concat(chunks) });
-      });
-    });
-    parser.on('end', () => resolve(entries));
-
-    parser.end(roundTripped);
-  });
+  const parsed: ParsedEntry[] = [];
+  for await (const entry of tar.entries(roundTripped, { strict: true })) {
+    parsed.push({ path: entry.path, type: entry.type, data: Buffer.from(await entry.bytes()) });
+  }
+  return parsed;
 }
 
 async function roundTrip(entries: TarEntry[]): Promise<ParsedEntry[]> {
