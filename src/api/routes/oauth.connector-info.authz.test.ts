@@ -22,7 +22,8 @@ import { resetUploadPreflightState } from '../upload-preflight';
 import { createUser, resetAuth } from '../middleware/auth';
 import { __resetAuthCodeStore } from '../oauth/authorization-code';
 
-const PORT = 39482;
+// Below 32768: Linux hands out the ports above it at random to other tests.
+const PORT = 21482;
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 const CLAUDE_REDIRECT_URI = 'https://claude.ai/api/mcp/auth_callback';
 

@@ -27,6 +27,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.10.2] - 2027-01-02
+
+### Changed
+
+- Updated PM2 and the packages it brings in, which had known vulnerabilities.
+- Moved to tar 8. An uploaded archive that is cut off, or has more data after its end, is now
+  refused. Before, DROP could deploy it with files missing.
+
+### Fixed
+
+- A file or folder whose name starts with `@`, such as `@types`, at the top of an app no longer
+  breaks its source download or a deploy through the MCP `deploy_files` tool.
+
 ## [1.10.1] - 2027-01-02
 
 ### Fixed

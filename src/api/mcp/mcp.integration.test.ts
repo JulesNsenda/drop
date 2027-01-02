@@ -22,9 +22,10 @@ import { setPlatformOps, resetPlatformOps, PlatformOps } from '../platform-ops';
 import { makePlatformOpsStub } from '../__testutils__/platform-ops';
 import { resetRateLimits } from '../middleware/rate-limit';
 import { resetUploadPreflightState } from '../upload-preflight';
+import { freePort } from '../../utils/__testutils__/free-port';
 
-const PORT = 39471;
-const MCP_URL = `http://127.0.0.1:${PORT}/api/v1/mcp`;
+/** Set per test: on a shared port, fetch can reuse a connection to the server of the test before. */
+let MCP_URL: string;
 
 // Delegates to the shared stub rather than hand-rolling the object: this copy
 // broke on three separate PlatformOps additions, which is exactly what
@@ -59,7 +60,9 @@ describe('Hosted MCP endpoint (integration)', () => {
     await getStateManager().registerApp('demo-app', path.join(tempDir, 'demo-app'));
     setPlatformOps(makeOps());
 
-    server = new ApiServer({ port: PORT, listen: { role: 'standalone', hosts: ['127.0.0.1'] }, enableAuth: false });
+    const port = await freePort();
+    MCP_URL = `http://127.0.0.1:${port}/api/v1/mcp`;
+    server = new ApiServer({ port, listen: { role: 'standalone', hosts: ['127.0.0.1'] }, enableAuth: false });
     await server.start();
   });
 

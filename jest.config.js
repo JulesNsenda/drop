@@ -7,6 +7,7 @@ module.exports = {
   setupFilesAfterEnv: ['<rootDir>/src/__test-setup__/reset-exit-code.ts'],
   moduleNameMapper: {
     '^jose$': '<rootDir>/src/__mocks__/jose.ts',
+    '^pm2$': '<rootDir>/src/__mocks__/pm2.ts',
     '^@/(.*)$': '<rootDir>/src/$1',
     '^@core/(.*)$': '<rootDir>/src/core/$1',
     '^@managers/(.*)$': '<rootDir>/src/managers/$1',

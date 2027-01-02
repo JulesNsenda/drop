@@ -24,7 +24,6 @@
  */
 
 import * as path from 'path';
-import type { Stats } from 'fs';
 import * as fs from 'fs/promises';
 import { Readable } from 'stream';
 import * as tar from 'tar';
@@ -58,6 +57,9 @@ export async function createSourceArchive(
   const topLevel = (await fs.readdir(sourceDir)).filter((name) => !isExcludedFromSourceArchive(name));
   if (topLevel.length === 0) throw new EmptySourceError(appName);
 
+  // tar only warns when a file vanishes, changes while it is read, or has to be
+  // renamed. The download must fail then, not arrive whole-looking without it.
+  let incomplete: Error | undefined;
   const pack = tar.create(
     {
       gzip: true,
@@ -66,16 +68,32 @@ export async function createSourceArchive(
       portable: true,
       // Explicit, though it is tar's default: archive links as links.
       follow: false,
-      filter: (entryPath: string, stat: Stats | tar.ReadEntry) => {
+      onwarn: (code: string, message: string) => {
+        if (code !== 'TAR_ENTRY_UNSUPPORTED') incomplete ??= new Error(message);
+      },
+      onWriteEntry: (entry) => {
+        entry.path = entry.path.replace(/^\.\//, '');
+      },
+      filter: (entryPath, stat) => {
         if (isExcludedFromSourceArchive(path.normalize(entryPath))) return false;
         if (!('isFile' in stat)) return true;
         return stat.isFile() || stat.isDirectory() || stat.isSymbolicLink();
       },
     },
-    topLevel
+    // tar reads a name that starts with `@` as "add the entries of that
+    // archive", and opens it through a symlink. `./` makes it a plain name;
+    // onWriteEntry takes it off again.
+    topLevel.map((name) => `./${name}`)
   );
-  // tar's Pack is a Minipass stream; as an async iterable it adapts to a Node
-  // Readable, which the route converts to a web stream. A pack error rejects
-  // the iteration and so errors the Readable, aborting the response.
-  return Readable.from(pack as AsyncIterable<Buffer>);
+  // An error rejects the iteration and so errors the Readable, which the route
+  // converts to a web stream: the response is aborted.
+  return Readable.from(
+    (async function* (): AsyncGenerator<Uint8Array> {
+      for await (const chunk of pack as unknown as AsyncIterable<Uint8Array>) {
+        // Before the yield, so the gzip trailer of a bad archive is never sent.
+        if (incomplete) throw incomplete;
+        yield chunk;
+      }
+    })()
+  );
 }

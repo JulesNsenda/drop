@@ -593,7 +593,9 @@ export async function handleDeployFiles(
     }
 
     const entries = await fs.readdir(stagingDir);
-    await tar.create({ gzip: true, portable: true, file: archivePath, cwd: stagingDir }, entries);
+    // strict: a file tar cannot add must fail the deploy, not go missing from it.
+    // `./`: tar reads a bare name that starts with `@` (`@types`) as an archive.
+    await tar.create({ gzip: true, portable: true, strict: true, file: archivePath, cwd: stagingDir }, entries.map((e) => `./${e}`));
 
     const acceptedAt = new Date().toISOString();
     const result = await getUploadDeployService().deploy({
