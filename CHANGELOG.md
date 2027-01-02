@@ -27,6 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The limit on the number of entries in an upload now also counts the folders its paths create.
+
 ## [1.10.2] - 2027-01-02
 
 ### Changed

@@ -24,7 +24,8 @@ import { isVcsMetadataComponent } from '../../utils/upload-paths';
 export interface TarExtractLimits {
   /** Abort once the cumulative decompressed byte count across all entries exceeds this. */
   maxUncompressedBytes: number;
-  /** Abort once the archive's entry count exceeds this (files + directories). */
+  /** Abort once the archive's entry count exceeds this (files + directories,
+   * including parent directories the archive does not list). */
   maxEntries: number;
   /** Wall-clock budget for the whole extraction, in milliseconds. */
   timeoutMs: number;
@@ -212,6 +213,8 @@ async function runExtraction(
   let fileCount = 0;
   let dirCount = 0;
   let entryCount = 0;
+  let fileEntries = 0;
+  const folders = new Set<string>();
   let totalBytes = 0;
   let rawBytes = 0;
   /** The end-of-archive marker was seen in the input. */
@@ -226,6 +229,12 @@ async function runExtraction(
     new ArchiveRejectedError(
       'too_many_bytes',
       `Archive exceeds the maximum of ${limits.maxUncompressedBytes} uncompressed bytes`
+    );
+
+  const tooManyEntries = (): ArchiveRejectedError =>
+    new ArchiveRejectedError(
+      'too_many_entries',
+      `Archive exceeds the maximum of ${limits.maxEntries} files and folders`
     );
 
   // A warning means node-tar skipped something it could not read, or that the
@@ -257,13 +266,20 @@ async function runExtraction(
 
       switch (event.type) {
         case 'entry': {
-          if (++entryCount > limits.maxEntries) {
-            throw new ArchiveRejectedError(
-              'too_many_entries',
-              `Archive exceeds the maximum of ${limits.maxEntries} entries`
-            );
-          }
+          if (++entryCount > limits.maxEntries) throw tooManyEntries();
           const { resolved, isDir } = admitEntry(event.entry, destDir, seenKeys);
+          if (!isDir) fileEntries++;
+          // Every folder this entry makes counts too, once: a few entries with
+          // very deep paths would otherwise create any number of them.
+          for (
+            let dir = isDir ? resolved : path.dirname(resolved);
+            dir !== destDir && !folders.has(dir);
+            dir = path.dirname(dir)
+          ) {
+            folders.add(dir);
+            if (fileEntries + folders.size > limits.maxEntries) throw tooManyEntries();
+          }
+          if (fileEntries + folders.size > limits.maxEntries) throw tooManyEntries();
           if (isDir) {
             await fsp.mkdir(resolved, { recursive: true });
             dirCount++;

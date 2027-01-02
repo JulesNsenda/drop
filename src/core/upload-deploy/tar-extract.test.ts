@@ -318,6 +318,30 @@ describe('extractTarball', () => {
     expect(fssync.existsSync(destDir)).toBe(false);
   });
 
+  it('counts the folders a deep path creates against the entry cap', async () => {
+    const tarBuf = buildTar([buildEntry('a/b/c/d/e/f.txt', 'x')]);
+    const archivePath = await writeGzArchive(tempDir, 'deep.tgz', tarBuf);
+
+    await expectRejected(
+      extractTarball(archivePath, destDir, { ...DEFAULT_LIMITS, maxEntries: 5 }),
+      'too_many_entries'
+    );
+    expect(fssync.existsSync(destDir)).toBe(false);
+    // One file and five folders: exactly at the cap.
+    expect((await extractTarball(archivePath, destDir, { ...DEFAULT_LIMITS, maxEntries: 6 })).fileCount).toBe(1);
+  });
+
+  it('counts each folder once, listed or not', async () => {
+    const tarBuf = buildTar([
+      buildEntry('src/a.txt', 'a'),
+      buildEntry('src/', '', '5'),
+      buildEntry('src/b.txt', 'b'),
+    ]);
+    const archivePath = await writeGzArchive(tempDir, 'once.tgz', tarBuf);
+
+    expect((await extractTarball(archivePath, destDir, { ...DEFAULT_LIMITS, maxEntries: 3 })).fileCount).toBe(2);
+  });
+
   it('rejects a non-gzip payload on magic bytes before any decompression', async () => {
     const archivePath = path.join(tempDir, 'notgzip.tgz');
     await fs.writeFile(archivePath, Buffer.from('this is not a gzip file at all'));
