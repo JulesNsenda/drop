@@ -27,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.10.1] - 2027-01-02
+
 ### Fixed
 
 - Uploaded archives are checked more strictly before they are unpacked.
