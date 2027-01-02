@@ -27,6 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Updated PM2 and the packages it brings in, which had known vulnerabilities.
+
 ## [1.10.1] - 2027-01-02
 
 ### Fixed
