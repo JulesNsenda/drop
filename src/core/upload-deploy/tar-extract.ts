@@ -64,6 +64,12 @@ export class ArchiveRejectedError extends Error {
  * etc. — aborts the whole archive rather than being silently skipped. */
 const REGULAR_FILE_TYPES = new Set(['File', 'OldFile', 'ContiguousFile']);
 
+/** Room for what a tar holds besides file content: headers, padding and long-path
+ * records per entry, and the zero blocks that end it. Generous on purpose — this
+ * bounds the raw stream, `maxUncompressedBytes` still bounds the content. */
+const TAR_OVERHEAD_PER_ENTRY = 4096;
+const TAR_TRAILER_ALLOWANCE = 1024 * 1024;
+
 /**
  * Extract a gzipped tarball at `archivePath` into `destDir` (created if it
  * doesn't exist). Rejects (and cleans up `destDir`) on any hardening
@@ -158,7 +164,12 @@ function runExtraction(
     // Every warning is therefore fatal (settling with the same cleanup path
     // as any other rejection), with one narrow, deliberate carve-out inside
     // the listener itself — see its own comment.
-    const parser = new TarParser();
+    //
+    // zstd/brotli are off because the gunzip above is the only decompression
+    // an upload gets. Left on, the parser would unpack a second zstd layer
+    // itself, before any of our limits see the bytes. It has no such option
+    // for gzip, so `guard` below refuses that one.
+    const parser = new TarParser({ zstd: false, brotli: false });
     parser.on('warn', (code: string, message: string) => {
       // TAR_BAD_ARCHIVE is emitted unconditionally when the parser reaches
       // 'done' having seen no valid entry at all — including a legitimately
@@ -401,6 +412,47 @@ function runExtraction(
       maybeFinish();
     });
 
-    readStream.pipe(gunzip).pipe(parser as unknown as NodeJS.WritableStream);
+    // Everything the parser is given passes through here first. The per-entry
+    // counter above cannot see bytes that belong to no entry, and the parser
+    // keeps whatever follows the end-of-archive marker in memory.
+    const maxRawBytes = limits.maxUncompressedBytes + limits.maxEntries * TAR_OVERHEAD_PER_ENTRY + TAR_TRAILER_ALLOWANCE;
+    let rawBytes = 0;
+    let magic = Buffer.alloc(0);
+    let sawEof = false;
+    parser.on('eof', () => {
+      sawEof = true;
+    });
+    const guard = new Transform({
+      transform(chunk: Buffer, _enc, cb) {
+        if (settled) return cb();
+
+        if (magic.length < 2) {
+          magic = Buffer.concat([magic, chunk.subarray(0, 2 - magic.length)]);
+          if (magic.length === 2 && magic[0] === 0x1f && magic[1] === 0x8b) {
+            settle(new ArchiveRejectedError('invalid_archive', 'Archive is compressed more than once'));
+            return cb();
+          }
+        }
+
+        rawBytes += chunk.length;
+        if (rawBytes > maxRawBytes) {
+          settle(
+            new ArchiveRejectedError(
+              'too_many_bytes',
+              `Archive exceeds the maximum of ${limits.maxUncompressedBytes} uncompressed bytes`
+            )
+          );
+          return cb();
+        }
+
+        // After the marker, drain and count but feed nothing: gunzip still
+        // gets to report a corrupt stream.
+        if (sawEof) return cb();
+        cb(null, chunk);
+      },
+    });
+    guard.on('error', (err) => settle(err));
+
+    readStream.pipe(gunzip).pipe(guard).pipe(parser as unknown as NodeJS.WritableStream);
   });
 }
